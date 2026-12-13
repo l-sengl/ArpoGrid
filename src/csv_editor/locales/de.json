@@ -91,8 +91,10 @@
     "help_recipe_path": "Pfad zur Rezept-Vorlage (.csvrecipe.json)",
     "help_input_path": "Pfad zur Eingabe-CSV",
     "help_output_path": "Pfad zur Ausgabe-CSV (Standard: <input_stem>_processed.csv)",
+    "help_allow_code": "Erlaubt das Ausführen von Python-/Polars-Code-Schritten in der Rezept-Vorlage (nur für vertrauenswürdige Rezepte)",
     "err_recipe_not_found": "Fehler: Rezept-Datei nicht gefunden: {path}",
     "err_input_not_found": "Fehler: Eingabe-CSV nicht gefunden: {path}",
+    "err_code_requires_opt_in": "Sicherheitshinweis: Das Rezept '{path}' enthält ausführbare Python-/Polars-Ausdrücke und wurde NICHT ausgeführt.\n\nEnthaltene Ausdrücke:\n{expressions}\n\nPrüfen Sie den Code sorgfältig und starten Sie bei vertrauenswürdiger Quelle erneut mit `--allow-code`.",
     "done": "Fertig: {path}",
     "err_execution": "Fehler bei Ausführung der Vorlage: {error}"
   },
@@ -192,6 +194,7 @@
     "text_transform_done": "Text-Transformation ({mode}) abgeschlossen.",
     "column_split_done": "Spalte erfolgreich aufgeteilt.",
     "column_calculated": "Spalte '{name}' berechnet.",
+    "formula_error": "Formel-Fehler in {cell} ({code}): {detail}",
     "template_done": "Vorlage abgeschlossen → {name}",
     "computing_stats": "Berechne Statistik ({pct} %)...",
     "stats_count": "Anzahl: {count:,}",
@@ -653,7 +656,15 @@
       "load_error_title": "Fehler beim Laden",
       "load_error_msg": "Vorlage ungültig:\n{error}",
       "pick_input_title": "Eingabe-CSV für Vorlage wählen",
-      "pick_output_title": "Zieldatei für Ausgabe-CSV wählen"
+      "pick_output_title": "Zieldatei für Ausgabe-CSV wählen",
+      "code_warning_banner": "Hinweis: Dieses Rezept enthält {count} ausführbare(n) Python-/Polars-Ausdruck/-Ausdrücke. Vor der Ausführung wird eine Sicherheitsbestätigung abgefragt; in der Headless-CLI ist `--allow-code` erforderlich."
+    },
+    "recipe_security": {
+      "title": "Sicherheitswarnung: Rezept enthält ausführbaren Code",
+      "warning_banner": "<b>Achtung:</b> Das Rezept „{name}“ enthält {count} Schritt(e) mit ausführbaren Python-/Polars-Ausdrücken. Führen Sie solche Rezepte nur aus vertrauenswürdigen Quellen aus!",
+      "intro": "Folgende Ausdrücke werden bei der Ausführung ausgewertet:",
+      "sandbox_note": "Hinweis: Gefährliche Python-Builtins (wie __import__, open, eval, exec) sind standardmäßig deaktiviert. Dies dient der Härtung, ersetzt aber keine vollständige VM-Sandbox – prüfen Sie fremde Rezepte vor dem Ausführen.",
+      "confirm_run": "Vertrauen && ausführen"
     },
     "settings": {
       "title": "Standard-Konfiguration",
@@ -797,7 +808,20 @@
       "unknown_column": "Unbekannte Spalte: {col}",
       "start": "Berechne Spalte '{name}'...",
       "progress": "Berechne '{name}' ({pct} %)...",
-      "done": "Spalte '{name}' berechnet."
+      "done": "Spalte '{name}' berechnet.",
+      "err_unclosed_string": "Nicht geschlossene Zeichenkette (\").",
+      "err_unexpected_char": "Unerwartetes Zeichen '{ch}' in Formel.",
+      "err_missing_paren": "Fehlende schließende Klammer ')'.",
+      "err_unexpected_token": "Unerwartetes Token '{token}' in Formel.",
+      "err_empty_expr": "Unvollständiger Ausdruck in Formel.",
+      "err_div_zero": "Division durch Null.",
+      "err_unknown_func": "Unbekannte Funktion '{name}'.",
+      "err_unknown_name": "Unbekannter Name '{name}'.",
+      "err_invalid_ref": "Ungültiger Zell- oder Bereichsbezug.",
+      "err_invalid_value": "Ungültiger Wert oder Datentyp.",
+      "err_invalid_args": "Ungültige Argumentanzahl für {name}.",
+      "err_invalid_num": "Numerischer Überlauf oder ungültiges Ergebnis.",
+      "blocked_python_symbol": "Aus Sicherheitsgründen ist '{symbol}' in Python-/Polars-Ausdrücken nicht erlaubt."
     },
     "operations": {
       "invalid_regex_detail": "Ungültiger regulärer Ausdruck: {detail}",
@@ -864,7 +888,8 @@
       "prompt_no_steps": "- *(Keine Transformationsschritte aktiv)*",
       "prompt_export_heading": "## Export-Einstellungen",
       "prompt_export_line": "- Encoding: `{encoding}` | Trennzeichen: `{delimiter}` | Quote: `{quote}` | Zeilenende: `{eol!r}` | Header: `{header}`",
-      "prompt_json_heading": "## Maschinenlesbares Rezept-JSON"
+      "prompt_json_heading": "## Maschinenlesbares Rezept-JSON",
+      "err_code_not_allowed": "Das Rezept enthält ausführbare Python-/Polars-Ausdrücke und erfordert eine explizite Freigabe (allow_code=True / --allow-code):\n{expressions}"
     },
     "csv_engine": {
       "new_csv": "Neue CSV",

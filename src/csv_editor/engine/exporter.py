@@ -17,6 +17,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+import polars as pl
 import pyarrow as pa
 import pyarrow.compute as pc
 
@@ -78,7 +80,6 @@ def read_row_ids_slice(
                 cur_idx += 1
                 cur_off = 0
             return out
-
     # General fallback for arbitrary non-uniform batch sizes
     skipped = 0
     for idx in range(num_batches):
@@ -96,6 +97,576 @@ def read_row_ids_slice(
             break
 
     return out
+
+
+def read_row_ids_slice_numpy(
+    row_ids_path: Path,
+    start: int,
+    count: int,
+    temp_store: TempStore,
+) -> np.ndarray:
+    """Read a slice `[start, start + count)` of UInt32 physical row IDs as a NumPy array."""
+    if count <= 0:
+        return np.empty(0, dtype=np.uint32)
+
+    reader = temp_store.open_reader(row_ids_path)
+    num_batches = reader.num_record_batches
+    if num_batches == 0:
+        return np.empty(0, dtype=np.uint32)
+
+    chunks: list[np.ndarray] = []
+    remaining = count
+    pos = start
+
+    batch_idx = pos // BATCH_SIZE
+    offset = pos % BATCH_SIZE
+
+    if batch_idx < num_batches:
+        batch0_rows = reader.get_batch(0).num_rows
+        if num_batches == 1 or batch0_rows == BATCH_SIZE:
+            cur_idx = batch_idx
+            cur_off = offset
+            while remaining > 0 and cur_idx < num_batches:
+                batch = reader.get_batch(cur_idx)
+                avail = batch.num_rows - cur_off
+                if avail <= 0:
+                    break
+                take = min(remaining, avail)
+                arr = batch.column(0).slice(cur_off, take).to_numpy(zero_copy_only=False)
+                if arr.dtype != np.uint32:
+                    arr = arr.astype(np.uint32, copy=False)
+                chunks.append(arr)
+                remaining -= take
+                cur_idx += 1
+                cur_off = 0
+            if not chunks:
+                return np.empty(0, dtype=np.uint32)
+            return chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
+
+    skipped = 0
+    for idx in range(num_batches):
+        batch = reader.get_batch(idx)
+        n = batch.num_rows
+        if skipped + n <= start:
+            skipped += n
+            continue
+        cur_off = max(0, start - skipped)
+        take = min(remaining, n - cur_off)
+        arr = batch.column(0).slice(cur_off, take).to_numpy(zero_copy_only=False)
+        if arr.dtype != np.uint32:
+            arr = arr.astype(np.uint32, copy=False)
+        chunks.append(arr)
+        remaining -= take
+        skipped += n
+        if remaining <= 0:
+            break
+
+    if not chunks:
+        return np.empty(0, dtype=np.uint32)
+    return chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
+
+
+def _null_polars_series(name: str, n_rows: int, dtype: pl.DataType) -> pl.Series:
+    if n_rows <= 0:
+        return pl.Series(name=name, values=[], dtype=dtype)
+    return pl.repeat(None, n_rows, dtype=dtype, eager=True).alias(name)
+
+
+def _arrow_col_to_polars_series(
+    name: str,
+    arrow_obj: pa.Array | pa.ChunkedArray,
+    fallback_dtype: pl.DataType,
+) -> pl.Series:
+    s = pl.from_arrow(arrow_obj)
+    if not isinstance(s, pl.Series):
+        return _null_polars_series(name, len(arrow_obj), fallback_dtype)
+    if s.dtype == pl.Null and fallback_dtype != pl.Null:
+        s = s.cast(fallback_dtype, strict=False)
+    return s.alias(name)
+
+
+def _apply_sparse_overlay_to_series(
+    series: pl.Series,
+    col_edits: Mapping[int, Any],
+    *,
+    is_contiguous: bool,
+    start_id: int,
+    n_rows: int,
+    pids_np: np.ndarray | None,
+    physical_row_ids: Sequence[int] | np.ndarray,
+) -> pl.Series:
+    """Apply sparse `EditOverlay` overrides to a Polars Series without full-column Python copy."""
+    if not col_edits or n_rows <= 0:
+        return series
+
+    hit_positions: list[int] = []
+    hit_values: list[Any] = []
+
+    if is_contiguous:
+        end_id = start_id + n_rows
+        if len(col_edits) <= n_rows:
+            for pid, val in col_edits.items():
+                if start_id <= pid < end_id:
+                    hit_positions.append(pid - start_id)
+                    hit_values.append(val)
+        else:
+            for off in range(n_rows):
+                pid = start_id + off
+                if pid in col_edits:
+                    hit_positions.append(off)
+                    hit_values.append(col_edits[pid])
+    else:
+        if n_rows <= 1024:
+            iter_pids = pids_np.tolist() if pids_np is not None else physical_row_ids
+            for off, pid in enumerate(iter_pids):
+                if pid in col_edits:
+                    hit_positions.append(off)
+                    hit_values.append(col_edits[pid])
+        elif len(col_edits) <= 4096 and pids_np is not None:
+            valid_keys = [k for k in col_edits if 0 <= k <= 0xFFFFFFFF]
+            if valid_keys:
+                edit_keys = np.asarray(valid_keys, dtype=np.uint32)
+                hit_mask = np.isin(pids_np, edit_keys)
+                if np.any(hit_mask):
+                    hit_positions = np.flatnonzero(hit_mask).tolist()
+                    hit_values = [col_edits[int(pids_np[pos])] for pos in hit_positions]
+        else:
+            iter_pids = pids_np.tolist() if pids_np is not None else physical_row_ids
+            for off, pid in enumerate(iter_pids):
+                if pid in col_edits:
+                    hit_positions.append(off)
+                    hit_values.append(col_edits[pid])
+
+    if not hit_positions:
+        return series
+
+    try:
+        if series.dtype.is_numeric() and any(isinstance(v, bool) for v in hit_values):
+            raise TypeError("Boolean edit in numeric column requires String fallback")
+        patch = pl.Series(series.name, hit_values, dtype=series.dtype, strict=True)
+        return series.clone().scatter(hit_positions, patch)
+    except Exception:  # noqa: BLE001
+        if series.dtype == pl.Boolean:
+            str_base = (
+                pl.DataFrame({series.name: series})
+                .select(
+                    pl.when(pl.col(series.name))
+                    .then(pl.lit("True"))
+                    .when(~pl.col(series.name))
+                    .then(pl.lit("False"))
+                    .otherwise(None)
+                    .alias(series.name)
+                )
+                .to_series()
+            )
+        else:
+            str_base = series.cast(pl.String, strict=False)
+        str_vals = [
+            None if v is None else (v if isinstance(v, str) else str(v))
+            for v in hit_values
+        ]
+        patch_str = pl.Series(series.name, str_vals, dtype=pl.String)
+        return str_base.clone().scatter(hit_positions, patch_str)
+
+
+def read_columns_as_polars_frame(
+    columns: Sequence[ColumnRef],
+    physical_row_ids: Sequence[int] | np.ndarray,
+    temp_store: TempStore,
+    overlay: OverlayMapping | None = None,
+    *,
+    use_cache: bool = True,
+    row_id_col: str | None = None,
+) -> pl.DataFrame:
+    """Zero-copy Arrow -> Polars batch reader for engine-internal bulk operations.
+
+    Never converts cell data to Python lists in the standard path:
+    - Contiguous physical ID ranges without overlay hits slice `pa.RecordBatch` arrays
+      directly from `TempStore` into `pl.from_arrow(...)` (0 Python cell objects).
+    - Scattered/sorted/filtered IDs use vectorized NumPy batch grouping + Arrow
+      `pa.compute.take(...)` + `pl.from_arrow(...)`.
+    - Sparse `EditOverlay` overrides and synthetic `INSERTED_ROW_BIT` rows are applied
+      only to affected positions via `Series.scatter(...)` with safe `pl.String` fallback
+      on mixed-type edits.
+
+    NOTE: Engine-internal only! The UI boundary (`CsvEngine.fetch_page`) must continue to
+    use `read_columns_for_physical_ids` returning strictly plain Python lists.
+    """
+    n_rows = len(physical_row_ids)
+
+    # Preserve column order while deduplicating col_ids (pl.DataFrame requires unique names)
+    unique_cols: list[ColumnRef] = []
+    seen_cids: set[str] = set()
+    for col in columns:
+        if col.col_id not in seen_cids:
+            seen_cids.add(col.col_id)
+            unique_cols.append(col)
+
+    def _build_row_id_series(pids_arr: np.ndarray | None) -> pl.Series:
+        assert row_id_col is not None
+        if n_rows == 0:
+            return pl.Series(row_id_col, [], dtype=pl.UInt32)
+        if pids_arr is not None:
+            return pl.Series(row_id_col, pids_arr, dtype=pl.UInt32)
+        if isinstance(physical_row_ids, range):
+            arr = np.arange(
+                physical_row_ids.start,
+                physical_row_ids.stop,
+                physical_row_ids.step,
+                dtype=np.uint32,
+            )
+            return pl.Series(row_id_col, arr, dtype=pl.UInt32)
+        arr = np.asarray(physical_row_ids, dtype=np.uint32)
+        return pl.Series(row_id_col, arr, dtype=pl.UInt32)
+
+    if n_rows == 0:
+        out_empty: list[pl.Series] = []
+        if row_id_col is not None:
+            out_empty.append(pl.Series(row_id_col, [], dtype=pl.UInt32))
+        for col in unique_cols:
+            out_empty.append(pl.Series(col.col_id, [], dtype=col.dtype))
+        return pl.DataFrame(out_empty)
+
+    if not unique_cols:
+        if row_id_col is not None:
+            return pl.DataFrame([_build_row_id_series(None)])
+        return pl.DataFrame()
+
+    # Detect contiguous physical ID range without synthetic INSERTED_ROW_BIT rows
+    pids_np: np.ndarray | None = None
+    if isinstance(physical_row_ids, range):
+        start_id = physical_row_ids.start
+        is_contiguous = (
+            physical_row_ids.step == 1
+            and start_id >= 0
+            and physical_row_ids[-1] < INSERTED_ROW_BIT
+        )
+    elif isinstance(physical_row_ids, np.ndarray):
+        pids_np = (
+            physical_row_ids
+            if physical_row_ids.dtype == np.uint32
+            else physical_row_ids.astype(np.uint32, copy=False)
+        )
+        start_id = int(pids_np[0])
+        last_id = int(pids_np[-1])
+        is_contiguous = (
+            start_id < INSERTED_ROW_BIT
+            and last_id == start_id + n_rows - 1
+            and last_id < INSERTED_ROW_BIT
+        )
+        if is_contiguous and n_rows > 2:
+            is_contiguous = bool(np.all(pids_np[1:] == pids_np[:-1] + np.uint32(1)))
+    else:
+        start_id = int(physical_row_ids[0])
+        last_id = int(physical_row_ids[-1])
+        is_contiguous = (
+            0 <= start_id < INSERTED_ROW_BIT
+            and last_id == start_id + n_rows - 1
+            and last_id < INSERTED_ROW_BIT
+        )
+        if is_contiguous and n_rows > 2:
+            pids_np = np.asarray(physical_row_ids, dtype=np.uint32)
+            is_contiguous = bool(np.all(pids_np[1:] == pids_np[:-1] + np.uint32(1)))
+
+    series_by_id: dict[str, pl.Series] = {}
+    by_path: dict[Path, list[ColumnRef]] = defaultdict(list)
+    for col in unique_cols:
+        if col.ipc_path is None:
+            series_by_id[col.col_id] = _null_polars_series(col.col_id, n_rows, col.dtype)
+        else:
+            by_path[col.ipc_path].append(col)
+
+    if by_path:
+        if is_contiguous:
+            for ipc_path, file_cols in by_path.items():
+                reader = temp_store.open_reader(ipc_path)
+                num_batches = reader.num_record_batches
+                schema = reader.schema
+                col_indices = [schema.get_field_index(c.physical_name) for c in file_cols]
+                first_valid_pos = next((i for i, idx in enumerate(col_indices) if idx >= 0), -1)
+                if first_valid_pos < 0 or num_batches == 0:
+                    for col in file_cols:
+                        series_by_id[col.col_id] = _null_polars_series(
+                            col.col_id, n_rows, col.dtype
+                        )
+                    continue
+
+                first_col = file_cols[first_valid_pos]
+                col_chunks: list[list[pa.Array]] = [[] for _ in file_cols]
+                remaining = n_rows
+                cur_batch_idx = start_id // BATCH_SIZE
+                cur_offset = start_id % BATCH_SIZE
+
+                while remaining > 0 and cur_batch_idx < num_batches:
+                    first_arr = temp_store.get_column_batch(
+                        ipc_path, cur_batch_idx, first_col.physical_name, use_cache=use_cache
+                    )
+                    avail = len(first_arr) - cur_offset
+                    if avail <= 0:
+                        break
+                    take = min(remaining, avail)
+                    for local_i, (col, arrow_col_idx) in enumerate(
+                        zip(file_cols, col_indices, strict=True)
+                    ):
+                        if arrow_col_idx < 0:
+                            continue
+                        col_arr = (
+                            first_arr
+                            if col is first_col
+                            else temp_store.get_column_batch(
+                                ipc_path, cur_batch_idx, col.physical_name, use_cache=use_cache
+                            )
+                        )
+                        sliced = (
+                            col_arr
+                            if (cur_offset == 0 and take == len(col_arr))
+                            else col_arr.slice(cur_offset, take)
+                        )
+                        col_chunks[local_i].append(sliced)
+                    remaining -= take
+                    cur_batch_idx += 1
+                    cur_offset = 0
+
+                for local_i, (col, arrow_col_idx) in enumerate(
+                    zip(file_cols, col_indices, strict=True)
+                ):
+                    chunks = col_chunks[local_i]
+                    if arrow_col_idx < 0 or not chunks:
+                        series_by_id[col.col_id] = _null_polars_series(
+                            col.col_id, n_rows, col.dtype
+                        )
+                        continue
+                    if remaining > 0:
+                        chunks.append(pa.nulls(remaining, type=chunks[0].type))
+                    arrow_obj: pa.Array | pa.ChunkedArray = (
+                        chunks[0] if len(chunks) == 1 else pa.chunked_array(chunks)
+                    )
+                    series_by_id[col.col_id] = _arrow_col_to_polars_series(
+                        col.col_id, arrow_obj, col.dtype
+                    )
+        else:
+            if pids_np is None:
+                pids_np = np.asarray(physical_row_ids, dtype=np.uint32)
+            base_mask = pids_np < np.uint32(INSERTED_ROW_BIT)
+            has_any_base = bool(np.any(base_mask))
+            all_base = bool(np.all(base_mask))
+
+            if not has_any_base:
+                for col in unique_cols:
+                    if col.col_id not in series_by_id:
+                        series_by_id[col.col_id] = _null_polars_series(
+                            col.col_id, n_rows, col.dtype
+                        )
+            else:
+                if all_base:
+                    base_positions = np.arange(n_rows, dtype=np.int32)
+                    base_pids = pids_np
+                else:
+                    base_positions = np.flatnonzero(base_mask).astype(np.int32)
+                    base_pids = pids_np[base_positions]
+
+                batch_ids = base_pids // np.uint32(BATCH_SIZE)
+                local_offs = (base_pids % np.uint32(BATCH_SIZE)).astype(np.int32)
+                first_b = int(batch_ids[0])
+                single_batch_all_base = all_base and bool(np.all(batch_ids == np.uint32(first_b)))
+
+                if single_batch_all_base:
+                    for ipc_path, file_cols in by_path.items():
+                        reader = temp_store.open_reader(ipc_path)
+                        num_batches = reader.num_record_batches
+                        schema = reader.schema
+                        if first_b >= num_batches:
+                            for col in file_cols:
+                                series_by_id[col.col_id] = _null_polars_series(
+                                    col.col_id, n_rows, col.dtype
+                                )
+                            continue
+                        col_indices = [schema.get_field_index(c.physical_name) for c in file_cols]
+                        valid_cols = [
+                            col
+                            for col, arrow_idx in zip(file_cols, col_indices, strict=True)
+                            if arrow_idx >= 0
+                        ]
+                        if not valid_cols:
+                            for col in file_cols:
+                                series_by_id[col.col_id] = _null_polars_series(
+                                    col.col_id, n_rows, col.dtype
+                                )
+                            continue
+                        first_arr = temp_store.get_column_batch(
+                            ipc_path, first_b, valid_cols[0].physical_name, use_cache=use_cache
+                        )
+                        batch_len = len(first_arr)
+                        oob_mask = local_offs >= batch_len
+                        if np.any(oob_mask):
+                            idx_arr = pa.array(local_offs, mask=oob_mask, type=pa.int32())
+                        else:
+                            idx_arr = pa.array(local_offs, type=pa.int32())
+                        for col, arrow_idx in zip(file_cols, col_indices, strict=True):
+                            if arrow_idx < 0:
+                                series_by_id[col.col_id] = _null_polars_series(
+                                    col.col_id, n_rows, col.dtype
+                                )
+                            else:
+                                col_arr = (
+                                    first_arr
+                                    if col is valid_cols[0]
+                                    else temp_store.get_column_batch(
+                                        ipc_path, first_b, col.physical_name, use_cache=use_cache
+                                    )
+                                )
+                                taken = pc.take(col_arr, idx_arr)
+                                series_by_id[col.col_id] = _arrow_col_to_polars_series(
+                                    col.col_id, taken, col.dtype
+                                )
+                else:
+                    # Group base rows by batch_idx in NumPy (zero Python per-row dict inserts)
+                    is_monotonic = (
+                        batch_ids.size <= 1 or bool(np.all(batch_ids[1:] >= batch_ids[:-1]))
+                    )
+                    if is_monotonic:
+                        sorted_b = batch_ids
+                        sorted_pos = base_positions
+                        sorted_offs = local_offs
+                    else:
+                        order = np.argsort(batch_ids, kind="stable")
+                        sorted_b = batch_ids[order]
+                        sorted_pos = base_positions[order]
+                        sorted_offs = local_offs[order]
+
+                    split_pts = np.flatnonzero(sorted_b[1:] != sorted_b[:-1]) + 1
+                    starts = np.empty(split_pts.size + 1, dtype=np.intp)
+                    starts[0] = 0
+                    starts[1:] = split_pts
+                    ends = np.empty(split_pts.size + 1, dtype=np.intp)
+                    ends[:-1] = split_pts
+                    ends[-1] = sorted_b.size
+
+                    groups: list[tuple[int, np.ndarray, np.ndarray]] = [
+                        (
+                            int(sorted_b[s]),
+                            sorted_pos[s:e],
+                            sorted_offs[s:e],
+                        )
+                        for s, e in zip(starts, ends, strict=True)
+                    ]
+
+                    for ipc_path, file_cols in by_path.items():
+                        reader = temp_store.open_reader(ipc_path)
+                        num_batches = reader.num_record_batches
+                        schema = reader.schema
+                        col_indices = [schema.get_field_index(c.physical_name) for c in file_cols]
+                        valid_pairs = [
+                            (local_i, col)
+                            for local_i, (col, arrow_idx) in enumerate(
+                                zip(file_cols, col_indices, strict=True)
+                            )
+                            if arrow_idx >= 0
+                        ]
+                        if not valid_pairs or num_batches == 0:
+                            for col in file_cols:
+                                series_by_id[col.col_id] = _null_polars_series(
+                                    col.col_id, n_rows, col.dtype
+                                )
+                            continue
+
+                        col_taken: list[list[pa.Array]] = [[] for _ in valid_pairs]
+                        valid_group_positions: list[np.ndarray] = []
+                        all_groups_in_file = True
+
+                        for b_idx, g_pos, g_offs in groups:
+                            if b_idx >= num_batches:
+                                all_groups_in_file = False
+                                continue
+                            first_arr = temp_store.get_column_batch(
+                                ipc_path,
+                                b_idx,
+                                valid_pairs[0][1].physical_name,
+                                use_cache=use_cache,
+                            )
+                            batch_len = len(first_arr)
+                            oob_mask = g_offs >= batch_len
+                            if np.any(oob_mask):
+                                idx_arr = pa.array(g_offs, mask=oob_mask, type=pa.int32())
+                            else:
+                                idx_arr = pa.array(g_offs, type=pa.int32())
+                            for vp_idx, (_local_i, col) in enumerate(valid_pairs):
+                                col_arr = (
+                                    first_arr
+                                    if vp_idx == 0
+                                    else temp_store.get_column_batch(
+                                        ipc_path, b_idx, col.physical_name, use_cache=use_cache
+                                    )
+                                )
+                                col_taken[vp_idx].append(pc.take(col_arr, idx_arr))
+                            valid_group_positions.append(g_pos)
+
+                        for col, arrow_idx in zip(file_cols, col_indices, strict=True):
+                            if arrow_idx < 0:
+                                series_by_id[col.col_id] = _null_polars_series(
+                                    col.col_id, n_rows, col.dtype
+                                )
+
+                        if not valid_group_positions:
+                            for _local_i, col in valid_pairs:
+                                series_by_id[col.col_id] = _null_polars_series(
+                                    col.col_id, n_rows, col.dtype
+                                )
+                            continue
+
+                        if all_base and is_monotonic and all_groups_in_file:
+                            for vp_idx, (_local_i, col) in enumerate(valid_pairs):
+                                chunks = col_taken[vp_idx]
+                                arrow_obj = (
+                                    chunks[0] if len(chunks) == 1 else pa.chunked_array(chunks)
+                                )
+                                series_by_id[col.col_id] = _arrow_col_to_polars_series(
+                                    col.col_id, arrow_obj, col.dtype
+                                )
+                        else:
+                            gather_idx = np.zeros(n_rows, dtype=np.int32)
+                            null_mask = np.ones(n_rows, dtype=np.bool_)
+                            cur_off = 0
+                            for g_pos in valid_group_positions:
+                                m = int(g_pos.size)
+                                gather_idx[g_pos] = np.arange(
+                                    cur_off, cur_off + m, dtype=np.int32
+                                )
+                                null_mask[g_pos] = False
+                                cur_off += m
+                            gather_pa = pa.array(gather_idx, mask=null_mask, type=pa.int32())
+                            for vp_idx, (_local_i, col) in enumerate(valid_pairs):
+                                chunks = col_taken[vp_idx]
+                                merged = (
+                                    chunks[0] if len(chunks) == 1 else pa.concat_arrays(chunks)
+                                )
+                                reordered = pc.take(merged, gather_pa)
+                                series_by_id[col.col_id] = _arrow_col_to_polars_series(
+                                    col.col_id, reordered, col.dtype
+                                )
+
+    # Apply sparse EditOverlay overrides only to affected columns/positions
+    if overlay:
+        for col in unique_cols:
+            col_edits = overlay.get(col.col_id)
+            if not col_edits:
+                continue
+            series_by_id[col.col_id] = _apply_sparse_overlay_to_series(
+                series_by_id[col.col_id],
+                col_edits,
+                is_contiguous=is_contiguous,
+                start_id=start_id,
+                n_rows=n_rows,
+                pids_np=pids_np,
+                physical_row_ids=physical_row_ids,
+            )
+
+    out_series: list[pl.Series] = []
+    if row_id_col is not None:
+        out_series.append(_build_row_id_series(pids_np))
+    for col in unique_cols:
+        out_series.append(series_by_id[col.col_id])
+    return pl.DataFrame(out_series)
 
 
 def read_columns_for_physical_ids(

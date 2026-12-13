@@ -21,8 +21,16 @@ import polars as pl
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from csv_editor.engine.dates import build_parse_datetime_expr, detect_date_sort_mode
-from csv_editor.engine.exporter import read_columns_for_physical_ids, read_row_ids_slice
+from csv_editor.engine._out_of_core import (
+    deduplicate_key_batches_hybrid,
+    sort_key_batches_hybrid,
+)
+from csv_editor.engine.exporter import (
+    read_columns_as_polars_frame,
+    read_columns_for_physical_ids,
+    read_row_ids_slice,
+    read_row_ids_slice_numpy,
+)
 from csv_editor.engine.numbers import (
     build_parse_float_expr,
     coerce_value_for_column_dtype,
@@ -394,6 +402,9 @@ def apply_filters_and_sort_op(
     temp_store: TempStore,
     cancel: CancelToken | None = None,
     progress: ProgressCallback = noop_progress,
+    *,
+    ooc_threshold_bytes: int | None = None,
+    ooc_strategy: Literal["auto", "polars_ooc", "run_merge"] = "auto",
 ) -> TableSnapshot:
     """Filter and/or sort `snapshot` into a compact `UInt32` `view_row_ids_XXXX.arrow`."""
     col_map = {c.col_id: c for c in snapshot.columns}
@@ -433,26 +444,25 @@ def apply_filters_and_sort_op(
             sort_col_ids.append(s.col_id)
 
     total_rows = snapshot.total_rows
+    use_batch_cache = temp_store.memory_mode != "eco"
     progress(0, t("engine.operations.filter_sort_start"))
 
     if not sorts:
-        # Pure filter path: stream surviving UInt32 IDs straight to disk (O(1) RAM)
+        # Pure filter path: zero-copy Arrow -> Polars batches, stream surviving UInt32 IDs
         def _filtered_id_chunks() -> Iterator[np.ndarray]:
             processed = 0
             for chunk in _iter_row_id_chunks(snapshot.base_row_ids_path, total_rows, temp_store):
                 if cancel is not None:
                     cancel.raise_if_cancelled()
                 n = int(chunk.size)
-                phys_list = chunk.tolist()
-                col_data = read_columns_for_physical_ids(
-                    ref_cols, phys_list, temp_store, overlay=overlay
+                df = read_columns_as_polars_frame(
+                    ref_cols,
+                    chunk,
+                    temp_store,
+                    overlay=overlay,
+                    use_cache=use_batch_cache,
+                    row_id_col="__row_id__",
                 )
-                series_list = [pl.Series("__row_id__", chunk, dtype=pl.UInt32)]
-                for col in ref_cols:
-                    series_list.append(
-                        _make_polars_series(col.col_id, col_data[col.col_id], col.dtype)
-                    )
-                df = pl.DataFrame(series_list)
                 filtered_ids = _apply_filter_plan(df, polars_filters, py_regex_filters)[
                     "__row_id__"
                 ].to_numpy()
@@ -477,118 +487,52 @@ def apply_filters_and_sort_op(
             cancel=cancel,
         )
     else:
-        # Sort (with optional filter): collect ONLY __row_id__ + sort key columns
-        key_frames: list[pl.DataFrame] = []
-        processed = 0
-        for chunk in _iter_row_id_chunks(snapshot.base_row_ids_path, total_rows, temp_store):
-            if cancel is not None:
-                cancel.raise_if_cancelled()
-            n = int(chunk.size)
-            phys_list = chunk.tolist()
-            col_data = read_columns_for_physical_ids(
-                ref_cols, phys_list, temp_store, overlay=overlay
-            )
-            series_list = [pl.Series("__row_id__", chunk, dtype=pl.UInt32)]
-            for col in ref_cols:
-                series_list.append(_make_polars_series(col.col_id, col_data[col.col_id], col.dtype))
-            df = pl.DataFrame(series_list)
+        # Hybrid RAM-First / Polars-2.2-Out-of-Core Sort (with optional filter)
+        def _stream_sort_key_batches() -> Iterator[pl.DataFrame]:
+            processed = 0
+            for chunk in _iter_row_id_chunks(snapshot.base_row_ids_path, total_rows, temp_store):
+                if cancel is not None:
+                    cancel.raise_if_cancelled()
+                n = int(chunk.size)
+                df = read_columns_as_polars_frame(
+                    ref_cols,
+                    chunk,
+                    temp_store,
+                    overlay=overlay,
+                    use_cache=use_batch_cache,
+                    row_id_col="__row_id__",
+                )
+                if filters:
+                    df = _apply_filter_plan(df, polars_filters, py_regex_filters)
 
-            if filters:
-                df = _apply_filter_plan(df, polars_filters, py_regex_filters)
+                if df.height > 0:
+                    yield df.select(["__row_id__", *sort_col_ids])
 
-            if df.height > 0:
-                key_frames.append(df.select(["__row_id__", *sort_col_ids]))
+                processed += n
+                pct = min(70, int((processed * 70) // max(total_rows, 1)))
+                progress(
+                    pct,
+                    t("engine.operations.reading_sort_keys", processed=processed, total=total_rows),
+                )
 
-            processed += n
-            pct = min(70, int((processed * 70) // max(total_rows, 1)))
-            progress(
-                pct,
-                t("engine.operations.reading_sort_keys", processed=processed, total=total_rows),
-            )
-
-        if cancel is not None:
-            cancel.raise_if_cancelled()
-
-        if key_frames:
-            progress(75, t("engine.operations.sorting_keys"))
-            # Normalize schema if overlay mixed types across batches
-            target_schema: dict[str, pl.DataType] = {"__row_id__": pl.UInt32()}
-            for cid in sort_col_ids:
-                dtypes = {f.schema[cid] for f in key_frames}
-                target_schema[cid] = pl.String() if len(dtypes) > 1 else next(iter(dtypes))
-
-            aligned_frames = [
-                f.cast(target_schema, strict=False) if dict(f.schema) != target_schema else f
-                for f in key_frames
-            ]
-            combined = pl.concat(aligned_frames, rechunk=False)
-            del key_frames, aligned_frames
-
-            # Treat empty strings as null for sorting so empty cells consistently sort last
-            sort_exprs: list[pl.Expr] = []
-            descending_flags: list[bool] = []
-            nulls_last_flags: list[bool] = []
-            for spec in sorts:
-                col_dtype = combined.schema[spec.col_id]
-                orig_dtype = col_map[spec.col_id].dtype
-                if orig_dtype in (pl.Int64, pl.Float64):
-                    if col_dtype in (pl.Int64, pl.Float64):
-                        sort_exprs.append(pl.col(spec.col_id))
-                    else:
-                        # Preserve numeric sort even if EditOverlay introduced a text cell
-                        sort_exprs.append(_numeric_expr(spec.col_id, col_dtype))
-                elif col_dtype == pl.String:
-                    col_series = combined.get_column(spec.col_id)
-                    sample_vals = (
-                        col_series.drop_nulls()
-                        .filter(col_series.drop_nulls().str.strip_chars() != "")
-                        .head(200)
-                        .to_list()
-                    )
-                    date_sort_mode = detect_date_sort_mode(sample_vals)
-                    if date_sort_mode is not None:
-                        sort_exprs.append(
-                            build_parse_datetime_expr(spec.col_id, date_sort_mode).dt.epoch("us")
-                        )
-                    else:
-                        sort_exprs.append(
-                            pl.when(pl.col(spec.col_id) == "")
-                            .then(None)
-                            .otherwise(pl.col(spec.col_id))
-                        )
-                else:
-                    sort_exprs.append(pl.col(spec.col_id))
-                descending_flags.append(spec.descending)
-                nulls_last_flags.append(spec.nulls_last)
-
-            sorted_ids = combined.sort(
-                by=sort_exprs,
-                descending=descending_flags,
-                nulls_last=nulls_last_flags,
-                maintain_order=True,
-            )["__row_id__"].to_numpy()
-            del combined
-
-            progress(90, t("engine.operations.writing_sorted_index"))
-
-            def _sorted_chunks() -> Iterator[np.ndarray]:
-                total_sorted = int(sorted_ids.size)
-                for off in range(0, total_sorted, BATCH_SIZE):
-                    yield sorted_ids[off : off + BATCH_SIZE].astype(np.uint32, copy=False)
-
-            view_path, visible_count = _write_row_id_chunks(
-                _sorted_chunks(),
+        view_path, visible_count, _used_ooc = sort_key_batches_hybrid(
+            key_batches=_stream_sort_key_batches(),
+            sorts=sorts,
+            sort_col_ids=sort_col_ids,
+            col_map=col_map,
+            overlay=overlay,
+            temp_store=temp_store,
+            write_row_ids_fn=lambda chunks: _write_row_id_chunks(
+                chunks,
                 temp_store=temp_store,
                 prefix="view_row_ids",
                 cancel=cancel,
-            )
-        else:
-            view_path, visible_count = _write_row_id_chunks(
-                [],
-                temp_store=temp_store,
-                prefix="view_row_ids",
-                cancel=cancel,
-            )
+            ),
+            cancel=cancel,
+            progress=progress,
+            ooc_threshold_bytes=ooc_threshold_bytes,
+            ooc_strategy=ooc_strategy,
+        )
 
     parts: list[str] = []
     if filters:
@@ -672,10 +616,14 @@ def distinct_column_sample_op(
             for chunk in _iter_row_id_chunks(row_ids_path, vis_rows, temp_store):
                 if cancel is not None:
                     cancel.raise_if_cancelled()
-                col_data = read_columns_for_physical_ids(
-                    (col_ref,), chunk.tolist(), temp_store, overlay=overlay
+                df = read_columns_as_polars_frame(
+                    (col_ref,),
+                    chunk,
+                    temp_store,
+                    overlay=overlay,
+                    use_cache=(temp_store.memory_mode != "eco"),
                 )
-                for val in col_data[col_id]:
+                for val in df.get_column(col_id).unique().to_list():
                     if _add_val(val):
                         break
                 if has_more:
@@ -697,13 +645,13 @@ def distinct_column_sample_op(
         for chunk in _iter_row_id_chunks(snapshot.base_row_ids_path, total_rows, temp_store):
             if cancel is not None:
                 cancel.raise_if_cancelled()
-            col_data = read_columns_for_physical_ids(
-                ref_cols, chunk.tolist(), temp_store, overlay=overlay
+            df = read_columns_as_polars_frame(
+                ref_cols,
+                chunk,
+                temp_store,
+                overlay=overlay,
+                use_cache=(temp_store.memory_mode != "eco"),
             )
-            series_list = [
-                _make_polars_series(c.col_id, col_data[c.col_id], c.dtype) for c in ref_cols
-            ]
-            df = pl.DataFrame(series_list)
             matched_series = _apply_filter_plan(
                 df, other_polars_filters, other_py_regex_filters
             )[col_id]
@@ -729,7 +677,12 @@ def distinct_column_sample_op(
             for b_idx in range(num_batches):
                 if cancel is not None:
                     cancel.raise_if_cancelled()
-                arr = temp_store.get_column_batch(col_ref.ipc_path, b_idx, col_ref.physical_name)
+                arr = temp_store.get_column_batch(
+                    col_ref.ipc_path,
+                    b_idx,
+                    col_ref.physical_name,
+                    use_cache=(temp_store.memory_mode != "eco"),
+                )
                 if arr.null_count > 0 and _add_val(None):
                     break
                 for val in pc.unique(arr).to_pylist():
@@ -747,10 +700,14 @@ def distinct_column_sample_op(
         for chunk in _iter_row_id_chunks(snapshot.base_row_ids_path, total_rows, temp_store):
             if cancel is not None:
                 cancel.raise_if_cancelled()
-            col_data = read_columns_for_physical_ids(
-                (col_ref,), chunk.tolist(), temp_store, overlay=overlay
+            df = read_columns_as_polars_frame(
+                (col_ref,),
+                chunk,
+                temp_store,
+                overlay=overlay,
+                use_cache=(temp_store.memory_mode != "eco"),
             )
-            for val in col_data[col_id]:
+            for val in df.get_column(col_id).unique().to_list():
                 if _add_val(val):
                     break
             if has_more:
@@ -868,8 +825,12 @@ def find_next_op(
         if err is not None:
             raise ValueError(err)
         pattern = re.compile(query, 0 if case_sensitive else re.IGNORECASE)
+        use_polars_match = is_polars_regex_supported(query, case_sensitive=case_sensitive)
+        polars_pattern = query if case_sensitive else f"(?i){query}"
     else:
         pattern = None
+        use_polars_match = True
+        polars_pattern = query
     needle = query if case_sensitive else query.lower()
 
     def _matches(val: Any) -> bool:
@@ -879,6 +840,84 @@ def find_next_op(
         if pattern is not None:
             return pattern.search(text) is not None
         return (needle in text) if case_sensitive else (needle in text.lower())
+
+    def _find_first_in_frame(
+        df: pl.DataFrame,
+        cols_with_idx: Sequence[tuple[int, ColumnRef]],
+        base_vis_row: int,
+        first_row: int,
+        first_min_col: int,
+        max_col: int | None,
+    ) -> tuple[int, str] | None:
+        n_batch = df.height
+        if n_batch == 0:
+            return None
+        best_r: int | None = None
+        best_c: int = -1
+        best_cid: str = ""
+
+        for col_idx, col_ref in cols_with_idx:
+            s = df.get_column(col_ref.col_id)
+            if s.null_count() == n_batch:
+                continue
+            if s.dtype == pl.Boolean and case_sensitive:
+                as_str = (
+                    pl.DataFrame({"_v": s})
+                    .select(
+                        pl.when(pl.col("_v"))
+                        .then(pl.lit("True"))
+                        .when(~pl.col("_v"))
+                        .then(pl.lit("False"))
+                        .otherwise(None)
+                        .alias("_v")
+                    )
+                    .to_series()
+                )
+            elif s.dtype == pl.String:
+                as_str = s
+            else:
+                as_str = s.cast(pl.String, strict=False)
+
+            if regex:
+                matched = as_str.str.contains(polars_pattern, literal=False).fill_null(False)
+            elif case_sensitive:
+                matched = as_str.str.contains(needle, literal=True).fill_null(False)
+            else:
+                matched = (
+                    as_str.str.to_lowercase().str.contains(needle, literal=True).fill_null(False)
+                )
+
+            if not matched.any():
+                continue
+
+            # Compute earliest local row valid under first_row min/max column bounds
+            skip_first_row = (
+                base_vis_row == first_row
+                and (
+                    col_idx < first_min_col
+                    or (max_col is not None and col_idx >= max_col)
+                )
+            )
+            if skip_first_row:
+                if n_batch <= 1:
+                    continue
+                sub = matched.slice(1)
+                if not sub.any():
+                    continue
+                local_r = 1 + int(sub.arg_true()[0])
+            else:
+                local_r = int(matched.arg_true()[0])
+
+            if best_r is None or local_r < best_r or (local_r == best_r and col_idx < best_c):
+                best_r = local_r
+                best_c = col_idx
+                best_cid = col_ref.col_id
+                if best_r == 0 and col_idx == first_min_col:
+                    break
+
+        if best_r is None:
+            return None
+        return (base_vis_row + best_r, best_cid)
 
     n_vis = snapshot.visible_rows
     s_row = max(0, min(start_row, n_vis - 1))
@@ -893,7 +932,16 @@ def find_next_op(
 
     if selection_blocks is not None:
         return _find_in_segments(
-            segments, s_row, s_col, row_ids_path, snapshot, overlay, temp_store, cancel, _matches
+            segments,
+            s_row,
+            s_col,
+            row_ids_path,
+            snapshot,
+            overlay,
+            temp_store,
+            cancel,
+            _matches,
+            _find_first_in_frame if use_polars_match else None,
         )
 
     def _scan_range(r_start: int, r_end: int, first_row_min_col: int) -> tuple[int, str] | None:
@@ -903,22 +951,35 @@ def find_next_op(
                 cancel.raise_if_cancelled()
             take = min(BATCH_SIZE, r_end - pos)
             if row_ids_path is not None:
-                phys_ids: Sequence[int] = read_row_ids_slice(row_ids_path, pos, take, temp_store)
+                phys_ids: Sequence[int] | np.ndarray = read_row_ids_slice_numpy(
+                    row_ids_path, pos, take, temp_store
+                )
             else:
                 phys_ids = range(pos, pos + take)
 
-            col_data = read_columns_for_physical_ids(
-                col_refs, phys_ids, temp_store, overlay=overlay
-            )
-            actual = len(phys_ids)
-            for local_r in range(actual):
-                vis_r = pos + local_r
-                min_c = first_row_min_col if vis_r == r_start else 0
-                for col_idx, col_ref in target_cols:
-                    if col_idx < min_c:
-                        continue
-                    if _matches(col_data[col_ref.col_id][local_r]):
-                        return (vis_r, col_ref.col_id)
+            if use_polars_match:
+                df = read_columns_as_polars_frame(
+                    col_refs, phys_ids, temp_store, overlay=overlay, use_cache=True
+                )
+                hit = _find_first_in_frame(df, target_cols, pos, r_start, first_row_min_col, None)
+                if hit is not None:
+                    return hit
+            else:
+                phys_seq: Sequence[int] = (
+                    phys_ids.tolist() if isinstance(phys_ids, np.ndarray) else phys_ids
+                )
+                col_data = read_columns_for_physical_ids(
+                    col_refs, phys_seq, temp_store, overlay=overlay
+                )
+                actual = len(phys_seq)
+                for local_r in range(actual):
+                    vis_r = pos + local_r
+                    min_c = first_row_min_col if vis_r == r_start else 0
+                    for col_idx, col_ref in target_cols:
+                        if col_idx < min_c:
+                            continue
+                        if _matches(col_data[col_ref.col_id][local_r]):
+                            return (vis_r, col_ref.col_id)
             pos += take
         return None
 
@@ -959,6 +1020,7 @@ def _find_in_segments(
     temp_store: TempStore,
     cancel: CancelToken | None,
     matches: Any,
+    polars_finder: Any = None,
 ) -> tuple[int, str] | None:
     """Reading-order search over selection segments from (s_row, s_col) with wrap-around."""
 
@@ -972,23 +1034,36 @@ def _find_in_segments(
                     cancel.raise_if_cancelled()
                 take = min(BATCH_SIZE, r_end - pos)
                 if row_ids_path is not None:
-                    phys_ids: Sequence[int] = read_row_ids_slice(
+                    phys_ids: Sequence[int] | np.ndarray = read_row_ids_slice_numpy(
                         row_ids_path, pos, take, temp_store
                     )
                 else:
                     phys_ids = range(pos, pos + take)
                 refs = tuple(c for _, c in cols)
-                data = read_columns_for_physical_ids(refs, phys_ids, temp_store, overlay=overlay)
-                for local_r in range(len(phys_ids)):
-                    vis_r = pos + local_r
-                    min_c = first_min_col if vis_r == first_row else 0
-                    for col_idx, ref in cols:
-                        if col_idx < min_c:
-                            continue
-                        if max_col is not None and vis_r == first_row and col_idx >= max_col:
-                            continue
-                        if matches(data[ref.col_id][local_r]):
-                            return (vis_r, ref.col_id)
+                if polars_finder is not None:
+                    df = read_columns_as_polars_frame(
+                        refs, phys_ids, temp_store, overlay=overlay, use_cache=True
+                    )
+                    hit = polars_finder(df, cols, pos, first_row, first_min_col, max_col)
+                    if hit is not None:
+                        return hit
+                else:
+                    phys_seq: Sequence[int] = (
+                        phys_ids.tolist() if isinstance(phys_ids, np.ndarray) else phys_ids
+                    )
+                    data = read_columns_for_physical_ids(
+                        refs, phys_seq, temp_store, overlay=overlay
+                    )
+                    for local_r in range(len(phys_seq)):
+                        vis_r = pos + local_r
+                        min_c = first_min_col if vis_r == first_row else 0
+                        for col_idx, ref in cols:
+                            if col_idx < min_c:
+                                continue
+                            if max_col is not None and vis_r == first_row and col_idx >= max_col:
+                                continue
+                            if matches(data[ref.col_id][local_r]):
+                                return (vis_r, ref.col_id)
                 pos += take
         return None
 
@@ -1137,38 +1212,45 @@ def replace_all_op(
                         and b_idx < src_reader.num_record_batches
                     ):
                         assert col.ipc_path is not None
-                        src_col = temp_store.get_column_batch(
-                            col.ipc_path, b_idx, col.physical_name
-                        )
-                        if len(src_col) > expected_rows:
-                            src_col = src_col.slice(0, expected_rows)
                         batch_edits = edits_by_batch.get(b_idx)
-                        if not batch_edits and len(src_col) == expected_rows:
-                            s = pl.from_arrow(src_col)
-                            if not isinstance(s, pl.Series):
-                                s = pl.Series(physical_name, src_col.to_pylist())
-                            str_series = s.cast(pl.String, strict=False)
+                        if not batch_edits:
+                            src_col = temp_store.get_column_batch(
+                                col.ipc_path,
+                                b_idx,
+                                col.physical_name,
+                                use_cache=(temp_store.memory_mode != "eco"),
+                            )
+                            if len(src_col) > expected_rows:
+                                src_col = src_col.slice(0, expected_rows)
+                            if len(src_col) == expected_rows:
+                                s = pl.from_arrow(src_col)
+                                if not isinstance(s, pl.Series):
+                                    s = pl.Series(physical_name, src_col.to_pylist())
+                                str_series = s.cast(pl.String, strict=False)
+                            else:
+                                str_series = read_columns_as_polars_frame(
+                                    (col,),
+                                    range(b_idx * BATCH_SIZE, b_idx * BATCH_SIZE + expected_rows),
+                                    temp_store,
+                                    overlay=cur_overlay,
+                                    use_cache=(temp_store.memory_mode != "eco"),
+                                )[col.col_id].cast(pl.String, strict=False)
                         else:
-                            vals = src_col.to_pylist()
-                            if len(vals) < expected_rows:
-                                vals.extend([None] * (expected_rows - len(vals)))
-                            if batch_edits:
-                                for off, v in batch_edits:
-                                    if 0 <= off < expected_rows:
-                                        vals[off] = v
-                            str_vals = [
-                                None if v is None else (v if isinstance(v, str) else str(v))
-                                for v in vals
-                            ]
-                            str_series = pl.Series(physical_name, str_vals, dtype=pl.String)
+                            str_series = read_columns_as_polars_frame(
+                                (col,),
+                                range(b_idx * BATCH_SIZE, b_idx * BATCH_SIZE + expected_rows),
+                                temp_store,
+                                overlay=cur_overlay,
+                                use_cache=(temp_store.memory_mode != "eco"),
+                            )[col.col_id].cast(pl.String, strict=False)
                     else:
-                        vals = [None] * expected_rows
-                        batch_edits = edits_by_batch.get(b_idx)
-                        if batch_edits:
-                            for off, v in batch_edits:
-                                if 0 <= off < expected_rows:
-                                    vals[off] = None if v is None else str(v)
-                        str_series = pl.Series(physical_name, vals, dtype=pl.String)
+                        str_series = read_columns_as_polars_frame(
+                            (col,),
+                            range(b_idx * BATCH_SIZE, b_idx * BATCH_SIZE + expected_rows),
+                            temp_store,
+                            overlay=cur_overlay,
+                            use_cache=(temp_store.memory_mode != "eco"),
+                        )[col.col_id].cast(pl.String, strict=False)
 
                     if use_py_regex and py_regex is not None:
                         vals_list = str_series.to_list()
@@ -1483,38 +1565,45 @@ def replace_in_selection_op(
                         and b_idx < src_reader.num_record_batches
                     ):
                         assert col.ipc_path is not None
-                        src_col = temp_store.get_column_batch(
-                            col.ipc_path, b_idx, col.physical_name
-                        )
-                        if len(src_col) > expected_rows:
-                            src_col = src_col.slice(0, expected_rows)
                         batch_edits = edits_by_batch.get(b_idx)
-                        if not batch_edits and len(src_col) == expected_rows:
-                            s = pl.from_arrow(src_col)
-                            if not isinstance(s, pl.Series):
-                                s = pl.Series(physical_name, src_col.to_pylist())
-                            str_series = s.cast(pl.String, strict=False)
+                        if not batch_edits:
+                            src_col = temp_store.get_column_batch(
+                                col.ipc_path,
+                                b_idx,
+                                col.physical_name,
+                                use_cache=(temp_store.memory_mode != "eco"),
+                            )
+                            if len(src_col) > expected_rows:
+                                src_col = src_col.slice(0, expected_rows)
+                            if len(src_col) == expected_rows:
+                                s = pl.from_arrow(src_col)
+                                if not isinstance(s, pl.Series):
+                                    s = pl.Series(physical_name, src_col.to_pylist())
+                                str_series = s.cast(pl.String, strict=False)
+                            else:
+                                str_series = read_columns_as_polars_frame(
+                                    (col,),
+                                    range(b_idx * BATCH_SIZE, b_idx * BATCH_SIZE + expected_rows),
+                                    temp_store,
+                                    overlay=cur_overlay,
+                                    use_cache=(temp_store.memory_mode != "eco"),
+                                )[col.col_id].cast(pl.String, strict=False)
                         else:
-                            vals = src_col.to_pylist()
-                            if len(vals) < expected_rows:
-                                vals.extend([None] * (expected_rows - len(vals)))
-                            if batch_edits:
-                                for off, v in batch_edits:
-                                    if 0 <= off < expected_rows:
-                                        vals[off] = v
-                            str_vals = [
-                                None if v is None else (v if isinstance(v, str) else str(v))
-                                for v in vals
-                            ]
-                            str_series = pl.Series(physical_name, str_vals, dtype=pl.String)
+                            str_series = read_columns_as_polars_frame(
+                                (col,),
+                                range(b_idx * BATCH_SIZE, b_idx * BATCH_SIZE + expected_rows),
+                                temp_store,
+                                overlay=cur_overlay,
+                                use_cache=(temp_store.memory_mode != "eco"),
+                            )[col.col_id].cast(pl.String, strict=False)
                     else:
-                        vals = [None] * expected_rows
-                        batch_edits = edits_by_batch.get(b_idx)
-                        if batch_edits:
-                            for off, v in batch_edits:
-                                if 0 <= off < expected_rows:
-                                    vals[off] = None if v is None else str(v)
-                        str_series = pl.Series(physical_name, vals, dtype=pl.String)
+                        str_series = read_columns_as_polars_frame(
+                            (col,),
+                            range(b_idx * BATCH_SIZE, b_idx * BATCH_SIZE + expected_rows),
+                            temp_store,
+                            overlay=cur_overlay,
+                            use_cache=(temp_store.memory_mode != "eco"),
+                        )[col.col_id].cast(pl.String, strict=False)
 
                     sub_mask = sel_phys_mask[b_start : b_start + expected_rows]
                     if sub_mask.any():
@@ -1805,34 +1894,18 @@ def compute_selection_stats_op(
             if mx is not None:
                 max_val = mx if max_val is None else max(max_val, mx)
 
-    def _accumulate_python(cols: Sequence[ColumnRef], phys_ids: Sequence[int]) -> None:
-        col_data = read_columns_for_physical_ids(
-            cols, phys_ids, temp_store, overlay=overlay
+    def _accumulate_frame(cols: Sequence[ColumnRef], phys_ids: Sequence[int] | np.ndarray) -> None:
+        df = read_columns_as_polars_frame(
+            cols,
+            phys_ids,
+            temp_store,
+            overlay=overlay,
+            use_cache=(temp_store.memory_mode != "eco"),
         )
         for col in cols:
-            vals = col_data[col.col_id]
-            if not vals:
+            s = df.get_column(col.col_id)
+            if len(s) == 0:
                 continue
-            has_overlay = bool(overlay.get(col.col_id))
-            if col.dtype == pl.String and not has_overlay:
-                s = pl.Series("", vals, dtype=pl.String)
-            elif not has_overlay:
-                try:
-                    s = pl.Series("", vals)
-                except (TypeError, ValueError):
-                    s = pl.Series(
-                        "",
-                        [None if v is None else str(v) for v in vals],
-                        dtype=pl.String,
-                    )
-            else:
-                # Overlay batch may mix Python types (e.g. str + int + bool); stringify safely
-                # so bools stay non-empty & non-numeric and no ValueError loop is needed.
-                s = pl.Series(
-                    "",
-                    [None if v is None else str(v) for v in vals],
-                    dtype=pl.String,
-                )
             _merge_partial(*_polars_accumulate_series(s))
 
     # Pre-index overlay physical row IDs per column for O(1) batch-dirty checks
@@ -1870,7 +1943,10 @@ def compute_selection_stats_op(
                         and (dirty_batches is None or b_idx not in dirty_batches)
                     ):
                         arr = temp_store.get_column_batch(
-                            col.ipc_path, b_idx, col.physical_name
+                            col.ipc_path,
+                            b_idx,
+                            col.physical_name,
+                            use_cache=(temp_store.memory_mode != "eco"),
                         )
                         if b_off > 0 or take < len(arr):
                             arr = arr.slice(b_off, min(take, max(0, len(arr) - b_off)))
@@ -1879,7 +1955,7 @@ def compute_selection_stats_op(
                         if len(arr) < take:
                             cell_count += take - len(arr)
                     else:
-                        _accumulate_python([col], range(pos, pos + take))
+                        _accumulate_frame([col], range(pos, pos + take))
 
                     pos += take
                     done_cells += take
@@ -1892,8 +1968,8 @@ def compute_selection_stats_op(
                 if cancel is not None:
                     cancel.raise_if_cancelled()
                 take = min(BATCH_SIZE, stop - pos)
-                pids: Sequence[int] = read_row_ids_slice(row_ids_path, pos, take, temp_store)
-                _accumulate_python(target_cols, pids)
+                pids_arr = read_row_ids_slice_numpy(row_ids_path, pos, take, temp_store)
+                _accumulate_frame(target_cols, pids_arr)
                 pos += take
                 done_cells += take * len(target_cols)
                 pct = min(99, int((done_cells * 100) // total_cell_work))
@@ -1905,13 +1981,13 @@ def compute_selection_stats_op(
                 cancel.raise_if_cancelled()
             chunk_vrows = extra_indices[off : off + BATCH_SIZE]
             if row_ids_path is not None:
-                pids = [
+                pids: Sequence[int] = [
                     read_row_ids_slice(row_ids_path, vr, 1, temp_store)[0]
                     for vr in chunk_vrows
                 ]
             else:
                 pids = chunk_vrows
-            _accumulate_python(target_cols, pids)
+            _accumulate_frame(target_cols, pids)
             done_cells += len(chunk_vrows) * len(target_cols)
             pct = min(99, int((done_cells * 100) // total_cell_work))
             progress(pct, t("engine.operations.stats_progress", pct=pct))
@@ -2237,8 +2313,10 @@ def deduplicate_op(
     temp_store: TempStore,
     cancel: CancelToken | None = None,
     progress: ProgressCallback = noop_progress,
+    *,
+    ooc_threshold_bytes: int | None = None,
 ) -> tuple[TableSnapshot, int]:
-    """Remove duplicate rows by `subset_col_ids` using projection pushdown + Polars unique."""
+    """Remove duplicate rows by `subset_col_ids` via hybrid RAM-First / Polars 2.2 OOC."""
     col_map = {c.col_id: c for c in snapshot.columns}
     target_ids = subset_col_ids if subset_col_ids else [c.col_id for c in snapshot.columns]
     for cid in target_ids:
@@ -2249,66 +2327,52 @@ def deduplicate_op(
 
     dedup_cols = tuple(col_map[cid] for cid in target_ids)
     total_base = snapshot.total_rows
+    use_batch_cache = temp_store.memory_mode != "eco"
     progress(0, t("engine.operations.dedup_start"))
 
-    key_frames: list[pl.DataFrame] = []
-    processed = 0
-    for chunk in _iter_row_id_chunks(snapshot.base_row_ids_path, total_base, temp_store):
-        if cancel is not None:
-            cancel.raise_if_cancelled()
-        col_data = read_columns_for_physical_ids(
-            dedup_cols, chunk.tolist(), temp_store, overlay=overlay
-        )
-        series_list = [pl.Series("__row_id__", chunk, dtype=pl.UInt32)]
-        for col in dedup_cols:
-            series_list.append(_make_polars_series(col.col_id, col_data[col.col_id], col.dtype))
-        key_frames.append(pl.DataFrame(series_list))
-        processed += int(chunk.size)
-        pct = min(70, int((processed * 70) // max(total_base, 1)))
-        progress(
-            pct,
-            t("engine.operations.dedup_read_keys", processed=processed, total=total_base),
-        )
+    def _stream_dedup_key_batches() -> Iterator[pl.DataFrame]:
+        processed = 0
+        for chunk in _iter_row_id_chunks(snapshot.base_row_ids_path, total_base, temp_store):
+            if cancel is not None:
+                cancel.raise_if_cancelled()
+            yield read_columns_as_polars_frame(
+                dedup_cols,
+                chunk,
+                temp_store,
+                overlay=overlay,
+                use_cache=use_batch_cache,
+                row_id_col="__row_id__",
+            )
+            processed += int(chunk.size)
+            pct = min(70, int((processed * 70) // max(total_base, 1)))
+            progress(
+                pct,
+                t("engine.operations.dedup_read_keys", processed=processed, total=total_base),
+            )
 
-    if cancel is not None:
-        cancel.raise_if_cancelled()
-
-    target_schema: dict[str, pl.DataType] = {"__row_id__": pl.UInt32()}
-    for cid in target_ids:
-        dtypes = {f.schema[cid] for f in key_frames}
-        target_schema[cid] = pl.String() if len(dtypes) > 1 else next(iter(dtypes))
-
-    aligned = [
-        f.cast(target_schema, strict=False) if dict(f.schema) != target_schema else f
-        for f in key_frames
-    ]
-    combined = pl.concat(aligned, rechunk=False)
-    del key_frames, aligned
-
-    progress(80, t("engine.operations.dedup_removing"))
-    unique_ids = combined.unique(
-        subset=target_ids,
+    new_base_path, written_base, _used_ooc = deduplicate_key_batches_hybrid(
+        key_batches=_stream_dedup_key_batches(),
+        target_ids=target_ids,
         keep=keep,
-        maintain_order=True,
-    )["__row_id__"].to_numpy()
-    del combined
+        total_base=total_base,
+        col_map=col_map,
+        overlay=overlay,
+        temp_store=temp_store,
+        write_row_ids_fn=lambda chunks: _write_row_id_chunks(
+            chunks,
+            temp_store=temp_store,
+            prefix="rows",
+            cancel=cancel,
+        ),
+        cancel=cancel,
+        progress=progress,
+        ooc_threshold_bytes=ooc_threshold_bytes,
+    )
 
-    surviving_count = int(unique_ids.size)
-    removed_count = total_base - surviving_count
-    if removed_count == 0:
+    removed_count = total_base - written_base
+    if new_base_path is None or removed_count == 0:
         progress(100, t("engine.operations.dedup_none"))
         return snapshot, 0
-
-    def _unique_chunks() -> Iterator[np.ndarray]:
-        for off in range(0, surviving_count, BATCH_SIZE):
-            yield unique_ids[off : off + BATCH_SIZE].astype(np.uint32, copy=False)
-
-    new_base_path, written_base = _write_row_id_chunks(
-        _unique_chunks(),
-        temp_store=temp_store,
-        prefix="rows",
-        cancel=cancel,
-    )
 
     new_view_path: Path | None = None
     new_visible = written_base
@@ -2446,42 +2510,40 @@ def transform_text_op(
 
                     expected_rows = min(BATCH_SIZE, phys_count - b_idx * BATCH_SIZE)
                     batch_edits = edits_by_batch.get(b_idx)
+                    use_batch_cache = temp_store.memory_mode != "eco"
                     if (
                         src_reader is not None
                         and src_col_idx >= 0
                         and b_idx < src_reader.num_record_batches
+                        and not batch_edits
                     ):
                         assert col.ipc_path is not None
                         src_col = temp_store.get_column_batch(
-                            col.ipc_path, b_idx, col.physical_name
+                            col.ipc_path, b_idx, col.physical_name, use_cache=use_batch_cache
                         )
                         if len(src_col) > expected_rows:
                             src_col = src_col.slice(0, expected_rows)
-                        if not batch_edits and len(src_col) == expected_rows:
+                        if len(src_col) == expected_rows:
                             s = pl.from_arrow(src_col)
                             if not isinstance(s, pl.Series):
                                 s = pl.Series(physical_name, src_col.to_pylist())
                             str_series = s.cast(pl.String, strict=False)
                         else:
-                            vals = src_col.to_pylist()
-                            if len(vals) < expected_rows:
-                                vals.extend([None] * (expected_rows - len(vals)))
-                            if batch_edits:
-                                for off, v in batch_edits:
-                                    if 0 <= off < expected_rows:
-                                        vals[off] = v
-                            str_vals = [
-                                None if v is None else (v if isinstance(v, str) else str(v))
-                                for v in vals
-                            ]
-                            str_series = pl.Series(physical_name, str_vals, dtype=pl.String)
+                            str_series = read_columns_as_polars_frame(
+                                (col,),
+                                range(b_idx * BATCH_SIZE, b_idx * BATCH_SIZE + expected_rows),
+                                temp_store,
+                                overlay=cur_overlay,
+                                use_cache=use_batch_cache,
+                            )[col.col_id].cast(pl.String, strict=False)
                     else:
-                        vals = [None] * expected_rows
-                        if batch_edits:
-                            for off, v in batch_edits:
-                                if 0 <= off < expected_rows:
-                                    vals[off] = None if v is None else str(v)
-                        str_series = pl.Series(physical_name, vals, dtype=pl.String)
+                        str_series = read_columns_as_polars_frame(
+                            (col,),
+                            range(b_idx * BATCH_SIZE, b_idx * BATCH_SIZE + expected_rows),
+                            temp_store,
+                            overlay=cur_overlay,
+                            use_cache=use_batch_cache,
+                        )[col.col_id].cast(pl.String, strict=False)
 
                     transformed = _apply_polars_text_transform(str_series, mode)
                     arr = transformed.to_arrow().cast(pa.string())
@@ -2571,41 +2633,34 @@ def split_text_to_columns_op(
     def _read_str_batch(b_idx: int) -> pl.Series:
         expected_rows = min(BATCH_SIZE, phys_count - b_idx * BATCH_SIZE)
         batch_edits = edits_by_batch.get(b_idx)
+        use_batch_cache = temp_store.memory_mode != "eco"
         if (
             src_reader is not None
             and src_col_ref.ipc_path is not None
             and src_arrow_idx >= 0
             and b_idx < src_reader.num_record_batches
+            and not batch_edits
         ):
             src_col = temp_store.get_column_batch(
-                src_col_ref.ipc_path, b_idx, src_col_ref.physical_name
+                src_col_ref.ipc_path,
+                b_idx,
+                src_col_ref.physical_name,
+                use_cache=use_batch_cache,
             )
             if len(src_col) > expected_rows:
                 src_col = src_col.slice(0, expected_rows)
-            if not batch_edits and len(src_col) == expected_rows:
+            if len(src_col) == expected_rows:
                 s = pl.from_arrow(src_col)
                 if not isinstance(s, pl.Series):
                     s = pl.Series("src", src_col.to_pylist())
                 return s.cast(pl.String, strict=False)
-            vals = src_col.to_pylist()
-            if len(vals) < expected_rows:
-                vals.extend([None] * (expected_rows - len(vals)))
-            if batch_edits:
-                for off, v in batch_edits:
-                    if 0 <= off < expected_rows:
-                        vals[off] = v
-            str_vals = [
-                None if v is None else (v if isinstance(v, str) else str(v))
-                for v in vals
-            ]
-            return pl.Series("src", str_vals, dtype=pl.String)
-
-        vals = [None] * expected_rows
-        if batch_edits:
-            for off, v in batch_edits:
-                if 0 <= off < expected_rows:
-                    vals[off] = None if v is None else str(v)
-        return pl.Series("src", vals, dtype=pl.String)
+        return read_columns_as_polars_frame(
+            (src_col_ref,),
+            range(b_idx * BATCH_SIZE, b_idx * BATCH_SIZE + expected_rows),
+            temp_store,
+            overlay=overlay,
+            use_cache=use_batch_cache,
+        )[src_col_ref.col_id].cast(pl.String, strict=False)
 
     progress(0, t("engine.operations.split_analyze", col=src_col_ref.name))
 

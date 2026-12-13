@@ -54,6 +54,12 @@ def _run_headless_cli(cli_args: list[str]) -> int:
         default=None,
         help=t("cli.help_output_path"),
     )
+    parser.add_argument(
+        "--allow-code",
+        action="store_true",
+        default=False,
+        help=t("cli.help_allow_code"),
+    )
 
     try:
         parsed = parser.parse_args(cli_args)
@@ -86,11 +92,22 @@ def _run_headless_cli(cli_args: list[str]) -> int:
 
     try:
         recipe = Recipe.load(recipe_path)
+        if recipe.contains_code_steps() and not parsed.allow_code:
+            print(
+                t(
+                    "cli.err_code_requires_opt_in",
+                    path=recipe_path,
+                    expressions=recipe.format_code_steps_preview(),
+                ),
+                file=sys.stderr,
+            )
+            return 2
         result_path = RecipeRunner.run(
             recipe=recipe,
             input_path=input_path,
             output_path=output_path,
             progress_cb=_on_progress,
+            allow_code=bool(parsed.allow_code),
         )
         print(t("cli.done", path=result_path))
         return 0

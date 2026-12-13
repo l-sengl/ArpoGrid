@@ -30,6 +30,7 @@ from csv_editor.engine.dates import (
 )
 from csv_editor.engine.exporter import (
     export_snapshot_to_csv,
+    read_columns_as_polars_frame,
     read_columns_for_physical_ids,
     read_row_ids_slice,
 )
@@ -39,6 +40,9 @@ from csv_editor.engine.formulas import (
     _eval_batch_polars_expr,
     _infer_arrow_type_from_sample,
     apply_expression_column_op,
+    collect_referenced_col_ids,
+    diagnose_calc_formula,
+    eval_batch_polars_series,
     evaluate_calc_formula,
     preview_expression_op,
     shift_calc_formula,
@@ -55,7 +59,9 @@ from csv_editor.engine.mojibake import (
 from csv_editor.engine.numbers import (
     apply_column_type_conversion_op,
     coerce_value_for_column_dtype,
+    infer_arrow_type_from_series,
     preview_column_type_conversion_from_snapshot,
+    safe_series_to_sidecar_batch,
     safe_values_to_sidecar_batch,
 )
 from csv_editor.engine.operations import (
@@ -269,6 +275,34 @@ class CsvEngine:
                     self._pinned_snapshots.remove(snapshot)
                 except ValueError:
                     pass
+
+    @contextmanager
+    def _pin_snapshot_with_formulas(
+        self,
+    ) -> Iterator[tuple[TableSnapshot, EditOverlay, dict[str, dict[int, str]]]]:
+        """Pin the active snapshot along with its immutable overlay and formula references."""
+        with self._lock:
+            snapshot = self.current_snapshot
+            overlay = self._get_overlay_for(snapshot)
+            formulas = self._get_formulas_for(snapshot)
+            self._pinned_snapshots.append(snapshot)
+        try:
+            yield snapshot, overlay, formulas
+        finally:
+            with self._lock:
+                try:
+                    self._pinned_snapshots.remove(snapshot)
+                except ValueError:
+                    pass
+
+    def _reserve_inserted_row_ids(self, count: int) -> np.ndarray:
+        """Atomically allocate `count` synthetic `INSERTED_ROW_BIT` UInt32 row IDs."""
+        with self._lock:
+            start_idx = self._next_inserted_row_idx
+            self._next_inserted_row_idx = start_idx + count
+        return np.arange(start_idx, start_idx + count, dtype=np.uint32) | np.uint32(
+            INSERTED_ROW_BIT
+        )
 
     @staticmethod
     def _drop_formulas_for_columns(
@@ -521,8 +555,7 @@ class CsvEngine:
         col_ids: list[str] | None = None,
     ) -> dict[str, list[Any]]:
         """Fetch a slice of visual rows as plain Python lists (never expose live Arrow buffers)."""
-        with self._lock:
-            snapshot = self.current_snapshot
+        with self._pin_snapshot() as (snapshot, overlay):
             if col_ids is None:
                 target_cols = snapshot.columns
             else:
@@ -552,13 +585,73 @@ class CsvEngine:
             else:
                 phys_ids = range(start, start + actual_count)
 
-            overlay = self._get_overlay_for(snapshot)
             return read_columns_for_physical_ids(
                 target_cols,
                 phys_ids,
                 self._temp_store,
                 overlay=overlay,
             )
+
+    def fetch_page_formulas(
+        self,
+        start_visual_row: int,
+        count: int,
+        col_ids: list[str] | None = None,
+    ) -> dict[tuple[int, str], str]:
+        """Fetch session-cached Calc formulas for a visual row slice (background-thread safe)."""
+        with self._lock:
+            if self._current_snapshot is None:
+                return {}
+            snapshot = self._current_snapshot
+            formulas = self._get_formulas_for(snapshot)
+            if not formulas or count <= 0 or snapshot.visible_rows <= 0:
+                return {}
+            start = max(0, start_visual_row)
+            if start >= snapshot.visible_rows:
+                return {}
+            self._pinned_snapshots.append(snapshot)
+
+        try:
+            allowed_cols = (
+                [c.col_id for c in snapshot.columns if c.col_id in formulas]
+                if col_ids is None
+                else [cid for cid in col_ids if cid in formulas]
+            )
+            if not allowed_cols:
+                return {}
+
+            actual_count = min(count, snapshot.visible_rows - start)
+            row_ids_path = (
+                snapshot.view_row_ids_path
+                if snapshot.view_row_ids_path is not None
+                else snapshot.base_row_ids_path
+            )
+            if row_ids_path is not None:
+                phys_ids: Sequence[int] = read_row_ids_slice(
+                    row_ids_path,
+                    start,
+                    actual_count,
+                    self._temp_store,
+                )
+            else:
+                phys_ids = range(start, start + actual_count)
+
+            out: dict[tuple[int, str], str] = {}
+            for cid in allowed_cols:
+                col_fmap = formulas.get(cid)
+                if not col_fmap:
+                    continue
+                for off, pid in enumerate(phys_ids):
+                    f_str = col_fmap.get(pid)
+                    if f_str is not None:
+                        out[(start + off, cid)] = f_str
+            return out
+        finally:
+            with self._lock:
+                try:
+                    self._pinned_snapshots.remove(snapshot)
+                except ValueError:
+                    pass
 
     def get_cell_formula(self, visual_row: int, col_id: str) -> str | None:
         """Return the session-cached formula string (e.g. '=B2*1.19') if entered in this session."""
@@ -568,12 +661,48 @@ class CsvEngine:
             snapshot = self._current_snapshot
             if visual_row < 0 or visual_row >= snapshot.visible_rows:
                 return None
-            formulas = self._get_formulas_for(snapshot)
-            col_formulas = formulas.get(col_id)
+            col_formulas = self._get_formulas_for(snapshot).get(col_id)
             if not col_formulas:
                 return None
+            self._pinned_snapshots.append(snapshot)
+        try:
             pid = self._resolve_visual_rows(snapshot, [visual_row])[0]
             return col_formulas.get(pid)
+        finally:
+            with self._lock:
+                try:
+                    self._pinned_snapshots.remove(snapshot)
+                except ValueError:
+                    pass
+
+    def get_cell_formula_error(self, visual_row: int, col_id: str) -> str | None:
+        """Return a localized diagnostic message if the cell's cached Calc formula fails."""
+        with self._lock:
+            if self._current_snapshot is None:
+                return None
+            snapshot = self._current_snapshot
+            if visual_row < 0 or visual_row >= snapshot.visible_rows:
+                return None
+            col_formulas = self._get_formulas_for(snapshot).get(col_id)
+            if not col_formulas:
+                return None
+            overlay = self._get_overlay_for(snapshot)
+            self._pinned_snapshots.append(snapshot)
+        try:
+            pid = self._resolve_visual_rows(snapshot, [visual_row])[0]
+            formula = col_formulas.get(pid)
+            if not formula:
+                return None
+            _val, err_detail = diagnose_calc_formula(
+                formula, snapshot, overlay, self._temp_store
+            )
+            return err_detail
+        finally:
+            with self._lock:
+                try:
+                    self._pinned_snapshots.remove(snapshot)
+                except ValueError:
+                    pass
 
     def can_undo(self) -> bool:
         """Return True if at least one previous TableSnapshot is available."""
@@ -790,12 +919,7 @@ class CsvEngine:
         if extra_rows <= 0:
             return snapshot.base_row_ids_path, snapshot.view_row_ids_path, []
 
-        start_idx = self._next_inserted_row_idx
-        new_ids = np.arange(
-            start_idx,
-            start_idx + extra_rows,
-            dtype=np.uint32,
-        ) | np.uint32(INSERTED_ROW_BIT)
+        new_ids = self._reserve_inserted_row_ids(extra_rows)
         appended_pids = [int(x) for x in new_ids.tolist()]
 
         created_paths: list[Path] = []
@@ -835,7 +959,6 @@ class CsvEngine:
                 self._temp_store.remove_file(p)
             raise
 
-        self._next_inserted_row_idx = start_idx + extra_rows
         return new_base_path, new_view_path, appended_pids
 
     def _resolve_visual_rows(
@@ -1032,8 +1155,7 @@ class CsvEngine:
         description: str = "Zellen bearbeiten",
     ) -> TableSnapshot:
         """Apply cell edits given as (visual_row, col_id, value_or_formula) tuples."""
-        with self._lock:
-            snapshot = self.current_snapshot
+        with self._pin_snapshot_with_formulas() as (snapshot, cur_overlay, cur_formulas):
             if not edits:
                 return snapshot
 
@@ -1050,8 +1172,6 @@ class CsvEngine:
                 visual_rows.append(vrow)
 
             phys_ids = self._resolve_visual_rows(snapshot, visual_rows)
-            cur_overlay = self._get_overlay_for(snapshot)
-            cur_formulas = self._get_formulas_for(snapshot)
             new_formulas: dict[str, dict[int, str]] | None = None
 
             edits_by_col: dict[str, dict[int, Any]] = {}
@@ -1091,18 +1211,19 @@ class CsvEngine:
                 if description == "Zellen bearbeiten"
                 else description
             )
-            new_ver = self._alloc_overlay_version()
-            new_snap = replace(
-                snapshot,
-                description=effective_desc,
-                columns=new_cols,
-                overlay_version=new_ver,
-            )
-            return self._push_snapshot(
-                new_snap,
-                overlay=new_overlay,
-                formulas=new_formulas if new_formulas is not None else cur_formulas,
-            )
+            with self._lock:
+                new_ver = self._alloc_overlay_version()
+                new_snap = replace(
+                    snapshot,
+                    description=effective_desc,
+                    columns=new_cols,
+                    overlay_version=new_ver,
+                )
+                return self._push_snapshot(
+                    new_snap,
+                    overlay=new_overlay,
+                    formulas=new_formulas if new_formulas is not None else cur_formulas,
+                )
 
     def materialize_and_set_cells(
         self,
@@ -1120,8 +1241,7 @@ class CsvEngine:
         synthetic rows (`INSERTED_ROW_BIT`), cell values, Calc formulas (`=...`), and
         `insert_column` recipe steps are committed in a SINGLE Undo snapshot.
         """
-        with self._lock:
-            snapshot = self.current_snapshot
+        with self._pin_snapshot_with_formulas() as (snapshot, cur_overlay, cur_formulas):
             if cancel is not None:
                 cancel.raise_if_cancelled()
 
@@ -1177,8 +1297,6 @@ class CsvEngine:
                     visible_rows=new_visible_rows,
                 )
 
-                cur_overlay = self._get_overlay_for(snapshot)
-                cur_formulas = self._get_formulas_for(snapshot)
                 new_formulas: dict[str, dict[int, str]] | None = None
 
                 # Bulk-resolve existing row IDs; new rows come from appended_pids
@@ -1232,29 +1350,30 @@ class CsvEngine:
                     progress=progress,
                 )
 
-                new_ver = (
-                    self._alloc_overlay_version()
-                    if (edits_by_col or new_formulas is not None)
-                    else snapshot.overlay_version
-                )
                 effective_desc = (
                     t("engine.csv_engine.edit_cells")
                     if description == "Zellen bearbeiten"
                     else description
                 )
                 progress(100, t("engine.csv_engine.cells_updated"))
-                new_snap = replace(
-                    expanded_snap,
-                    description=effective_desc,
-                    columns=final_cols,
-                    overlay_version=new_ver,
-                )
-                return self._push_snapshot(
-                    new_snap,
-                    overlay=new_overlay if new_ver != snapshot.overlay_version else None,
-                    formulas=new_formulas if new_formulas is not None else cur_formulas,
-                    recipe_steps=col_steps,
-                )
+                with self._lock:
+                    new_ver = (
+                        self._alloc_overlay_version()
+                        if (edits_by_col or new_formulas is not None)
+                        else snapshot.overlay_version
+                    )
+                    new_snap = replace(
+                        expanded_snap,
+                        description=effective_desc,
+                        columns=final_cols,
+                        overlay_version=new_ver,
+                    )
+                    return self._push_snapshot(
+                        new_snap,
+                        overlay=new_overlay if new_ver != snapshot.overlay_version else None,
+                        formulas=new_formulas if new_formulas is not None else cur_formulas,
+                        recipe_steps=col_steps,
+                    )
             except BaseException:
                 for p in created_row_paths:
                     self._temp_store.remove_file(p)
@@ -1269,8 +1388,7 @@ class CsvEngine:
         progress: ProgressCallback = noop_progress,
     ) -> TableSnapshot:
         """Atomically materialize phantom columns/rows and fill a rectangular selection."""
-        with self._lock:
-            snapshot = self.current_snapshot
+        with self._pin_snapshot_with_formulas() as (snapshot, cur_overlay, cur_formulas):
             unique_col_indices = sorted({c for c in col_indices if c >= 0})
             if not unique_col_indices:
                 return snapshot
@@ -1365,6 +1483,8 @@ class CsvEngine:
                     value_or_formula=value_or_formula,
                     cancel=cancel,
                     progress=progress,
+                    cur_overlay=cur_overlay,
+                    cur_formulas=cur_formulas,
                 )
                 if fill_res is None:
                     for p in created_row_paths:
@@ -1391,8 +1511,7 @@ class CsvEngine:
         progress: ProgressCallback = noop_progress,
     ) -> TableSnapshot:
         """Overwrite a rectangular multi-cell selection with a value or formula."""
-        with self._lock:
-            snapshot = self.current_snapshot
+        with self._pin_snapshot_with_formulas() as (snapshot, cur_overlay, cur_formulas):
             result = self._fill_selection_on_snapshot(
                 snapshot=snapshot,
                 row_slice=row_slice,
@@ -1400,11 +1519,13 @@ class CsvEngine:
                 value_or_formula=value_or_formula,
                 cancel=cancel,
                 progress=progress,
+                cur_overlay=cur_overlay,
+                cur_formulas=cur_formulas,
             )
             if result is None:
                 return snapshot
-            new_snap, cur_overlay, new_formulas = result
-            return self._push_snapshot(new_snap, overlay=cur_overlay, formulas=new_formulas)
+            new_snap, new_overlay, new_formulas = result
+            return self._push_snapshot(new_snap, overlay=new_overlay, formulas=new_formulas)
 
     def _fill_selection_on_snapshot(
         self,
@@ -1414,6 +1535,9 @@ class CsvEngine:
         value_or_formula: str,
         cancel: CancelToken | None = None,
         progress: ProgressCallback = noop_progress,
+        *,
+        cur_overlay: EditOverlay | None = None,
+        cur_formulas: dict[str, dict[int, str]] | None = None,
     ) -> tuple[TableSnapshot, EditOverlay, dict[str, dict[int, str]]] | None:
         """Core fill_selection implementation returning `(new_snap, overlay, formulas)`."""
         start, stop, step = row_slice.indices(snapshot.visible_rows)
@@ -1433,8 +1557,12 @@ class CsvEngine:
                 unique_col_ids.append(cid)
 
         progress(0, t("engine.csv_engine.filling_selection"))
-        cur_overlay = self._get_overlay_for(snapshot)
-        cur_formulas = self._get_formulas_for(snapshot)
+        if cur_overlay is None or cur_formulas is None:
+            with self._lock:
+                if cur_overlay is None:
+                    cur_overlay = self._get_overlay_for(snapshot)
+                if cur_formulas is None:
+                    cur_formulas = self._get_formulas_for(snapshot)
         new_formulas = {k: dict(v) for k, v in cur_formulas.items()}
         row_ids_path = self._active_row_ids_path(snapshot)
         updated_cols = list(snapshot.columns)
@@ -1519,12 +1647,20 @@ class CsvEngine:
                         phys_mask=pmask,
                         cancel=cancel,
                         progress=progress,
+                        err_expr=compiled.err_expr,
+                        normalize_int=compiled.normalize_int,
                     )
                     updated_cols[c_idx] = new_ref
                     new_formulas.pop(cid, None)
                     if ins_pids:
                         ins_vals = _eval_batch_polars_expr(
-                            compiled.expr, ref_cols, ins_pids, cur_overlay, self._temp_store
+                            compiled.expr,
+                            ref_cols,
+                            ins_pids,
+                            cur_overlay,
+                            self._temp_store,
+                            err_expr=compiled.err_expr,
+                            normalize_int=compiled.normalize_int,
                         )
                         cur_overlay = cur_overlay.with_edits(
                             {cid: dict(zip(ins_pids, ins_vals, strict=True))}
@@ -1546,7 +1682,13 @@ class CsvEngine:
                 if compiled is not None:
                     ref_cols = tuple(col_map[rcid] for rcid in compiled.referenced_col_ids)
                     comp_vals = _eval_batch_polars_expr(
-                        compiled.expr, ref_cols, cached_pids, cur_overlay, self._temp_store
+                        compiled.expr,
+                        ref_cols,
+                        cached_pids,
+                        cur_overlay,
+                        self._temp_store,
+                        err_expr=compiled.err_expr,
+                        normalize_int=compiled.normalize_int,
                     )
                     cur_overlay = cur_overlay.with_edits(
                         {cid: dict(zip(cached_pids, comp_vals, strict=True))}
@@ -1554,20 +1696,25 @@ class CsvEngine:
                     for vrow, pid in zip(cached_vlist, cached_pids, strict=True):
                         col_fmap[pid] = shift_calc_formula(col_formula, vrow - start)
                 else:
+                    refs_self = cid in collect_referenced_col_ids(col_formula, snapshot)
                     col_updates: dict[int, Any] = {}
+                    eval_overlay = cur_overlay
                     for idx_r, (vrow, pid) in enumerate(
                         zip(cached_vlist, cached_pids, strict=True)
                     ):
                         if (idx_r & 1023) == 0 and cancel is not None:
                             cancel.raise_if_cancelled()
                         delta = vrow - start
-                        col_updates[pid] = evaluate_calc_formula(
+                        val_r = evaluate_calc_formula(
                             col_formula,
                             snapshot,
-                            cur_overlay,
+                            eval_overlay,
                             self._temp_store,
                             row_shift=delta,
                         )
+                        col_updates[pid] = val_r
+                        if refs_self:
+                            eval_overlay = eval_overlay.with_edits({cid: {pid: val_r}})
                         if target_count <= 10_000:
                             col_fmap[pid] = shift_calc_formula(col_formula, delta)
                     cur_overlay = cur_overlay.with_edits({cid: col_updates})
@@ -1649,7 +1796,8 @@ class CsvEngine:
         )
 
         progress(100, t("engine.csv_engine.selection_filled"))
-        new_ver = self._alloc_overlay_version()
+        with self._lock:
+            new_ver = self._alloc_overlay_version()
         new_snap = replace(
             snapshot,
             description=t("engine.csv_engine.fill_selection"),
@@ -1669,6 +1817,8 @@ class CsvEngine:
         phys_mask: np.ndarray | None,
         cancel: CancelToken | None = None,
         progress: ProgressCallback = noop_progress,
+        err_expr: pl.Expr | None = None,
+        normalize_int: bool = False,
     ) -> tuple[ColumnRef, EditOverlay]:
         """Stream a compiled Polars formula expr into a new sidecar `.arrow` in 65k batches."""
         phys_count = snapshot.physical_row_count
@@ -1700,20 +1850,50 @@ class CsvEngine:
                     and (contiguous_range[1] <= b_start or contiguous_range[0] >= b_end)
                 )
 
+                use_batch_cache = self._temp_store.memory_mode != "eco"
+                batch_series: pl.Series | None = None
+                vals: list[Any] | None = None
+
                 if full_overwrite:
-                    vals = _eval_batch_polars_expr(
-                        expr, ref_cols, pids, overlay, self._temp_store
+                    res = eval_batch_polars_series(
+                        expr,
+                        ref_cols,
+                        pids,
+                        overlay,
+                        self._temp_store,
+                        err_expr=err_expr,
+                        normalize_int=normalize_int,
+                        use_cache=use_batch_cache,
                     )
+                    if isinstance(res, pl.Series):
+                        batch_series = res
+                    else:
+                        vals = res
                 elif no_overlap:
-                    vals = read_columns_for_physical_ids(
-                        (col_ref,), pids, self._temp_store, overlay=overlay
+                    batch_series = read_columns_as_polars_frame(
+                        (col_ref,),
+                        pids,
+                        self._temp_store,
+                        overlay=overlay,
+                        use_cache=use_batch_cache,
                     )[col_ref.col_id]
                 else:
                     orig_vals = read_columns_for_physical_ids(
-                        (col_ref,), pids, self._temp_store, overlay=overlay
+                        (col_ref,),
+                        pids,
+                        self._temp_store,
+                        overlay=overlay,
+                        use_cache=use_batch_cache,
                     )[col_ref.col_id]
                     comp_vals = _eval_batch_polars_expr(
-                        expr, ref_cols, pids, overlay, self._temp_store
+                        expr,
+                        ref_cols,
+                        pids,
+                        overlay,
+                        self._temp_store,
+                        err_expr=err_expr,
+                        normalize_int=normalize_int,
+                        use_cache=use_batch_cache,
                     )
                     vals = orig_vals
                     if contiguous_range is not None:
@@ -1726,22 +1906,45 @@ class CsvEngine:
                         for off in np.flatnonzero(sub_mask):
                             vals[int(off)] = comp_vals[int(off)]
 
-                if writer is None:
-                    target_arrow_type = _infer_arrow_type_from_sample(vals)
-                    schema = pa.schema([pa.field(physical_name, target_arrow_type)])
-                    writer = self._temp_store.create_writer(sidecar_path, schema)
+                if batch_series is not None:
+                    if writer is None:
+                        target_arrow_type = infer_arrow_type_from_series(batch_series)
+                        schema = pa.schema([pa.field(physical_name, target_arrow_type)])
+                        writer = self._temp_store.create_writer(sidecar_path, schema)
 
-                assert schema is not None
-                sidecar_path, schema, writer, target_arrow_type = safe_values_to_sidecar_batch(
-                    vals,
-                    physical_name,
-                    sidecar_path,
-                    schema,
-                    writer,
-                    target_arrow_type,
-                    self._temp_store,
-                    cancel=cancel,
-                )
+                    assert schema is not None
+                    sidecar_path, schema, writer, target_arrow_type = (
+                        safe_series_to_sidecar_batch(
+                            batch_series,
+                            physical_name,
+                            sidecar_path,
+                            schema,
+                            writer,
+                            target_arrow_type,
+                            self._temp_store,
+                            cancel=cancel,
+                        )
+                    )
+                else:
+                    assert vals is not None
+                    if writer is None:
+                        target_arrow_type = _infer_arrow_type_from_sample(vals)
+                        schema = pa.schema([pa.field(physical_name, target_arrow_type)])
+                        writer = self._temp_store.create_writer(sidecar_path, schema)
+
+                    assert schema is not None
+                    sidecar_path, schema, writer, target_arrow_type = (
+                        safe_values_to_sidecar_batch(
+                            vals,
+                            physical_name,
+                            sidecar_path,
+                            schema,
+                            writer,
+                            target_arrow_type,
+                            self._temp_store,
+                            cancel=cancel,
+                        )
+                    )
 
                 pct = min(99, int(((b_idx + 1) * 100) // max(num_batches, 1)))
                 progress(
@@ -1780,8 +1983,7 @@ class CsvEngine:
         With `copy_only=True` (Ctrl + drag) number/date series detection is skipped and
         the source values are copied / repeated unchanged.
         """
-        with self._lock:
-            orig_snapshot = self.current_snapshot
+        with self._pin_snapshot_with_formulas() as (orig_snapshot, cur_overlay, cur_formulas):
             s_start, s_stop, s_step = source_rows.indices(orig_snapshot.visible_rows)
             src_vrows = list(range(s_start, s_stop, s_step))
             if not src_vrows or not col_ids:
@@ -1844,8 +2046,6 @@ class CsvEngine:
                         unique_col_ids.append(cid)
 
                 progress(0, t("engine.csv_engine.autofill_running"))
-                cur_overlay = self._get_overlay_for(snapshot)
-                cur_formulas = self._get_formulas_for(snapshot)
                 new_formulas = {k: dict(v) for k, v in cur_formulas.items()}
                 updated_cols = list(snapshot.columns)
                 col_idx_map = {c.col_id: idx for idx, c in enumerate(updated_cols)}
@@ -1905,10 +2105,16 @@ class CsvEngine:
                     col_ref = updated_cols[c_idx]
                     src_vals = src_data[cid]
 
-                    # 1. Check if single source cell has a Calc formula
-                    src_formula: str | None = None
-                    if len(src_vrows) == 1:
-                        src_formula = cur_formulas.get(cid, {}).get(src_pids[0])
+                    # 1. Check if source cell(s) contain Calc formulas
+                    col_src_fmap = cur_formulas.get(cid, {})
+                    src_formulas_list = [col_src_fmap.get(spid) for spid in src_pids]
+                    src_formula: str | None = (
+                        src_formulas_list[0] if len(src_vrows) == 1 else None
+                    )
+                    all_src_formulas = (
+                        len(src_vrows) > 1
+                        and all(f is not None for f in src_formulas_list)
+                    )
 
                     if src_formula is not None:
                         compiled = compiler.try_compile(src_formula, source_row=src_vrows[0])
@@ -1935,6 +2141,8 @@ class CsvEngine:
                                     phys_mask=pmask,
                                     cancel=cancel,
                                     progress=progress,
+                                    err_expr=compiled.err_expr,
+                                    normalize_int=compiled.normalize_int,
                                 )
                                 updated_cols[c_idx] = new_ref
                                 new_formulas.pop(cid, None)
@@ -1945,6 +2153,8 @@ class CsvEngine:
                                         ins_pids,
                                         cur_overlay,
                                         self._temp_store,
+                                        err_expr=compiled.err_expr,
+                                        normalize_int=compiled.normalize_int,
                                     )
                                     cur_overlay = cur_overlay.with_edits(
                                         {cid: dict(zip(ins_pids, ins_vals, strict=True))}
@@ -1960,6 +2170,8 @@ class CsvEngine:
                                 tgt_pids,
                                 cur_overlay,
                                 self._temp_store,
+                                err_expr=compiled.err_expr,
+                                normalize_int=compiled.normalize_int,
                             )
                             cur_overlay = cur_overlay.with_edits(
                                 {cid: dict(zip(tgt_pids, comp_vals, strict=True))}
@@ -1972,25 +2184,71 @@ class CsvEngine:
                             continue
 
                         # Non-vectorizable formula fallback: row-by-row batch evaluation
+                        # (handles cross-row refs, ranges, upward/downward running totals).
                         tgt_vlist = list(tgt_vrows_range)
                         tgt_pids = self._resolve_visual_rows(snapshot, tgt_vlist)
+                        refs_self = cid in collect_referenced_col_ids(src_formula, snapshot)
+                        pairs = list(zip(tgt_vlist, tgt_pids, strict=True))
+                        if refs_self and t_start < src_vrows[0] and t_stop <= src_vrows[-1] + 1:
+                            pairs.reverse()
                         col_updates: dict[int, Any] = {}
                         col_fmap = new_formulas.setdefault(cid, {})
-                        for idx_r, (vrow, pid) in enumerate(
-                            zip(tgt_vlist, tgt_pids, strict=True)
-                        ):
+                        eval_overlay = cur_overlay
+                        for idx_r, (vrow, pid) in enumerate(pairs):
                             if (idx_r & 1023) == 0 and cancel is not None:
                                 cancel.raise_if_cancelled()
                             delta = vrow - src_vrows[0]
-                            col_updates[pid] = evaluate_calc_formula(
+                            val_r = evaluate_calc_formula(
                                 src_formula,
                                 snapshot,
-                                cur_overlay,
+                                eval_overlay,
                                 self._temp_store,
                                 row_shift=delta,
                             )
+                            col_updates[pid] = val_r
+                            if refs_self:
+                                eval_overlay = eval_overlay.with_edits({cid: {pid: val_r}})
                             if target_count <= 10_000:
                                 col_fmap[pid] = shift_calc_formula(src_formula, delta)
+                            else:
+                                col_fmap.pop(pid, None)
+                        cur_overlay = cur_overlay.with_edits({cid: col_updates})
+                        continue
+
+                    if all_src_formulas:
+                        tgt_vlist = list(tgt_vrows_range)
+                        tgt_pids = self._resolve_visual_rows(snapshot, tgt_vlist)
+                        pat_len = len(src_vrows)
+                        refs_self = any(
+                            cid in collect_referenced_col_ids(f, snapshot)
+                            for f in src_formulas_list
+                            if f is not None
+                        )
+                        pairs = list(zip(tgt_vlist, tgt_pids, strict=True))
+                        if refs_self and t_start < src_vrows[0] and t_stop <= src_vrows[-1] + 1:
+                            pairs.reverse()
+                        col_updates = {}
+                        col_fmap = new_formulas.setdefault(cid, {})
+                        eval_overlay = cur_overlay
+                        for idx_r, (vrow, pid) in enumerate(pairs):
+                            if (idx_r & 1023) == 0 and cancel is not None:
+                                cancel.raise_if_cancelled()
+                            pat_idx = (vrow - src_vrows[0]) % pat_len
+                            base_f = src_formulas_list[pat_idx]
+                            assert base_f is not None
+                            delta = vrow - src_vrows[pat_idx]
+                            val_r = evaluate_calc_formula(
+                                base_f,
+                                snapshot,
+                                eval_overlay,
+                                self._temp_store,
+                                row_shift=delta,
+                            )
+                            col_updates[pid] = val_r
+                            if refs_self:
+                                eval_overlay = eval_overlay.with_edits({cid: {pid: val_r}})
+                            if target_count <= 10_000:
+                                col_fmap[pid] = shift_calc_formula(base_f, delta)
                             else:
                                 col_fmap.pop(pid, None)
                         cur_overlay = cur_overlay.with_edits({cid: col_updates})
@@ -2123,16 +2381,17 @@ class CsvEngine:
                 )
 
                 progress(100, t("engine.csv_engine.autofill_done"))
-                new_ver = self._alloc_overlay_version()
-                new_snap = replace(
-                    snapshot,
-                    description=t("engine.csv_engine.autofill_desc"),
-                    columns=final_cols,
-                    overlay_version=new_ver,
-                )
-                return self._push_snapshot(
-                    new_snap, overlay=cur_overlay, formulas=new_formulas, recipe_steps=[step]
-                )
+                with self._lock:
+                    new_ver = self._alloc_overlay_version()
+                    new_snap = replace(
+                        snapshot,
+                        description=t("engine.csv_engine.autofill_desc"),
+                        columns=final_cols,
+                        overlay_version=new_ver,
+                    )
+                    return self._push_snapshot(
+                        new_snap, overlay=cur_overlay, formulas=new_formulas, recipe_steps=[step]
+                    )
             except BaseException:
                 for p in created_row_paths:
                     self._temp_store.remove_file(p)
@@ -2147,8 +2406,7 @@ class CsvEngine:
         progress: ProgressCallback = noop_progress,
     ) -> TableSnapshot:
         """Parse RFC-4180 TSV clipboard data (Calc/Excel compatible) and write into the grid."""
-        with self._lock:
-            snapshot = self.current_snapshot
+        with self._pin_snapshot_with_formulas() as (snapshot, cur_overlay, cur_formulas):
             if not tsv_text:
                 return snapshot
 
@@ -2240,8 +2498,6 @@ class CsvEngine:
                         else:
                             col_dict[pid] = coerced_v
 
-                cur_overlay = self._get_overlay_for(snapshot)
-                cur_formulas = self._get_formulas_for(snapshot)
                 cleaned_formulas = self._drop_formulas_for_edits(cur_formulas, edits_by_col)
                 new_overlay = cur_overlay.with_edits(edits_by_col)
                 new_cols, new_overlay = promote_oversized_columns(
@@ -2255,23 +2511,24 @@ class CsvEngine:
                 )
 
                 progress(100, t("engine.csv_engine.pasting_done", count=total_paste_rows))
-                new_ver = self._alloc_overlay_version()
-                new_snap = replace(
-                    snapshot,
-                    description=t("engine.csv_engine.paste_tsv"),
-                    columns=new_cols,
-                    base_row_ids_path=new_base_path,
-                    total_rows=new_total_rows,
-                    view_row_ids_path=new_view_path,
-                    visible_rows=new_visible_rows,
-                    overlay_version=new_ver,
-                )
-                return self._push_snapshot(
-                    new_snap,
-                    overlay=new_overlay,
-                    formulas=cleaned_formulas if cleaned_formulas is not None else cur_formulas,
-                    recipe_steps=col_steps,
-                )
+                with self._lock:
+                    new_ver = self._alloc_overlay_version()
+                    new_snap = replace(
+                        snapshot,
+                        description=t("engine.csv_engine.paste_tsv"),
+                        columns=new_cols,
+                        base_row_ids_path=new_base_path,
+                        total_rows=new_total_rows,
+                        view_row_ids_path=new_view_path,
+                        visible_rows=new_visible_rows,
+                        overlay_version=new_ver,
+                    )
+                    return self._push_snapshot(
+                        new_snap,
+                        overlay=new_overlay,
+                        formulas=cleaned_formulas if cleaned_formulas is not None else cur_formulas,
+                        recipe_steps=col_steps,
+                    )
             except BaseException:
                 for p in created_row_paths:
                     self._temp_store.remove_file(p)
@@ -2279,18 +2536,12 @@ class CsvEngine:
 
     def insert_rows(self, visual_row: int, count: int = 1) -> TableSnapshot:
         """Insert empty rows at visual_row using synthetic row IDs without rewriting IPC files."""
-        with self._lock:
-            snapshot = self.current_snapshot
+        with self._pin_snapshot() as (snapshot, _overlay):
             if count <= 0:
                 return snapshot
 
             pos = max(0, min(visual_row, snapshot.visible_rows))
-            new_ids = np.arange(
-                self._next_inserted_row_idx,
-                self._next_inserted_row_idx + count,
-                dtype=np.uint32,
-            ) | np.uint32(INSERTED_ROW_BIT)
-            self._next_inserted_row_idx += count
+            new_ids = self._reserve_inserted_row_ids(count)
 
             if snapshot.view_row_ids_path is None:
                 new_base_path = self._insert_into_row_ids(
@@ -2307,12 +2558,16 @@ class CsvEngine:
                     pos,
                     new_ids,
                 )
-                new_base_path = self._insert_into_row_ids(
-                    snapshot.base_row_ids_path,
-                    snapshot.total_rows,
-                    snapshot.total_rows,
-                    new_ids,
-                )
+                try:
+                    new_base_path = self._insert_into_row_ids(
+                        snapshot.base_row_ids_path,
+                        snapshot.total_rows,
+                        snapshot.total_rows,
+                        new_ids,
+                    )
+                except BaseException:
+                    self._temp_store.remove_file(new_view_path)
+                    raise
 
             new_snap = replace(
                 snapshot,
@@ -2331,8 +2586,7 @@ class CsvEngine:
         progress: ProgressCallback = noop_progress,
     ) -> TableSnapshot:
         """Delete one or more visual row slices by updating base_row_ids."""
-        with self._lock:
-            snapshot = self.current_snapshot
+        with self._pin_snapshot() as (snapshot, _overlay):
             if not row_ranges or snapshot.visible_rows <= 0:
                 return snapshot
 
@@ -3210,8 +3464,7 @@ class CsvEngine:
         progress: ProgressCallback = noop_progress,
     ) -> TableSnapshot:
         """Copy/shift values and Calc formulas from `src_col_id` into `dst_col_ids`."""
-        with self._lock:
-            snapshot = self.current_snapshot
+        with self._pin_snapshot_with_formulas() as (snapshot, cur_overlay, cur_formulas):
             start, stop, step = row_slice.indices(snapshot.visible_rows)
             tgt_vrows = range(start, stop, step)
             target_count = len(tgt_vrows)
@@ -3232,8 +3485,6 @@ class CsvEngine:
                 else [col_idx_map[cid] - src_idx for cid in dst_col_ids]
             )
 
-            cur_overlay = self._get_overlay_for(snapshot)
-            cur_formulas = self._get_formulas_for(snapshot)
             src_fmap = cur_formulas.get(src_col_id) or {}
             new_formulas = {k: dict(v) for k, v in cur_formulas.items()}
             src_col_ref = snapshot.columns[src_idx]
@@ -3328,15 +3579,16 @@ class CsvEngine:
                     cur_overlay = cur_overlay.without_physical_edits(dst_cid, phys_count)
                     new_formulas.pop(dst_cid, None)
 
-                new_ver = self._alloc_overlay_version()
-                new_snap = replace(
-                    snapshot,
-                    description=t("engine.csv_engine.fill_right_desc"),
-                    columns=tuple(updated_cols),
-                    overlay_version=new_ver,
-                )
-                progress(100, t("engine.csv_engine.fill_right_done"))
-                return self._push_snapshot(new_snap, overlay=cur_overlay, formulas=new_formulas)
+                with self._lock:
+                    new_ver = self._alloc_overlay_version()
+                    new_snap = replace(
+                        snapshot,
+                        description=t("engine.csv_engine.fill_right_desc"),
+                        columns=tuple(updated_cols),
+                        overlay_version=new_ver,
+                    )
+                    progress(100, t("engine.csv_engine.fill_right_done"))
+                    return self._push_snapshot(new_snap, overlay=cur_overlay, formulas=new_formulas)
 
             # Standard chunked overlay path (+ automatic sidecar promotion if > 100k)
             edits_by_col: dict[str, dict[int, Any]] = {cid: {} for cid in dst_col_ids}
@@ -3354,12 +3606,14 @@ class CsvEngine:
                 for pid, sval in zip(chunk_pids, src_vals, strict=True):
                     f_str = src_fmap.get(pid)
                     if f_str is not None:
+                        eval_overlay = cur_overlay
                         for dst_cid, c_delta in zip(dst_col_ids, deltas, strict=True):
                             shifted_f = shift_calc_formula(f_str, row_delta=0, col_delta=c_delta)
                             c_val = evaluate_calc_formula(
-                                shifted_f, snapshot, cur_overlay, self._temp_store
+                                shifted_f, snapshot, eval_overlay, self._temp_store
                             )
                             edits_by_col[dst_cid][pid] = c_val
+                            eval_overlay = eval_overlay.with_edits({dst_cid: {pid: c_val}})
                             new_formulas.setdefault(dst_cid, {})[pid] = shifted_f
                     else:
                         for dst_cid in dst_col_ids:
@@ -3381,14 +3635,15 @@ class CsvEngine:
                 progress=progress,
             )
             progress(100, t("engine.csv_engine.fill_right_done"))
-            new_ver = self._alloc_overlay_version()
-            new_snap = replace(
-                snapshot,
-                description=t("engine.csv_engine.fill_right_desc"),
-                columns=new_cols,
-                overlay_version=new_ver,
-            )
-            return self._push_snapshot(new_snap, overlay=new_overlay, formulas=new_formulas)
+            with self._lock:
+                new_ver = self._alloc_overlay_version()
+                new_snap = replace(
+                    snapshot,
+                    description=t("engine.csv_engine.fill_right_desc"),
+                    columns=new_cols,
+                    overlay_version=new_ver,
+                )
+                return self._push_snapshot(new_snap, overlay=new_overlay, formulas=new_formulas)
 
     # ------------------------------------------------------------------
     # Filtering, Multi-Column Sorting, Search/Replace & Stats (Phase 4)

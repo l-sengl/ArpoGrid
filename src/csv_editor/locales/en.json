@@ -91,8 +91,10 @@
     "help_recipe_path": "Path to the recipe template (.csvrecipe.json)",
     "help_input_path": "Path to the input CSV file",
     "help_output_path": "Path to the output CSV file (default: <input_stem>_processed.csv)",
+    "help_allow_code": "Allow executing Python/Polars code steps in the recipe template (only for trusted recipes)",
     "err_recipe_not_found": "Error: Recipe file not found: {path}",
     "err_input_not_found": "Error: Input CSV not found: {path}",
+    "err_code_requires_opt_in": "Security notice: Recipe '{path}' contains executable Python/Polars expressions and was NOT executed.\n\nDetected expressions:\n{expressions}\n\nReview the code carefully and re-run with `--allow-code` if you trust its source.",
     "done": "Done: {path}",
     "err_execution": "Error running template: {error}"
   },
@@ -192,6 +194,7 @@
     "text_transform_done": "Text transformation ({mode}) completed.",
     "column_split_done": "Column split successfully.",
     "column_calculated": "Column '{name}' calculated.",
+    "formula_error": "Formula error in {cell} ({code}): {detail}",
     "template_done": "Template finished → {name}",
     "computing_stats": "Computing statistics ({pct} %)...",
     "stats_count": "Count: {count:,}",
@@ -653,7 +656,15 @@
       "load_error_title": "Load Error",
       "load_error_msg": "Invalid template:\n{error}",
       "pick_input_title": "Select Input CSV for Template",
-      "pick_output_title": "Select Output CSV File"
+      "pick_output_title": "Select Output CSV File",
+      "code_warning_banner": "Notice: This recipe contains {count} executable Python/Polars expression(s). Confirmation will be requested before running; headless CLI requires `--allow-code`."
+    },
+    "recipe_security": {
+      "title": "Security Warning: Recipe Contains Executable Code",
+      "warning_banner": "<b>Warning:</b> Recipe \"{name}\" contains {count} step(s) with executable Python/Polars expressions. Only run recipes from trusted sources!",
+      "intro": "The following expressions will be evaluated when running this recipe:",
+      "sandbox_note": "Note: Dangerous Python builtins (such as __import__, open, eval, exec) are disabled by default. This provides practical hardening, not a full VM sandbox — always review untrusted recipes before running.",
+      "confirm_run": "Trust && Run"
     },
     "settings": {
       "title": "Default Configuration",
@@ -797,7 +808,20 @@
       "unknown_column": "Unknown column: {col}",
       "start": "Calculating column '{name}'...",
       "progress": "Calculating '{name}' ({pct} %)...",
-      "done": "Column '{name}' calculated."
+      "done": "Column '{name}' calculated.",
+      "err_unclosed_string": "Unclosed string literal (\").",
+      "err_unexpected_char": "Unexpected character '{ch}' in formula.",
+      "err_missing_paren": "Missing closing parenthesis ')'.",
+      "err_unexpected_token": "Unexpected token '{token}' in formula.",
+      "err_empty_expr": "Incomplete expression in formula.",
+      "err_div_zero": "Division by zero.",
+      "err_unknown_func": "Unknown function '{name}'.",
+      "err_unknown_name": "Unknown name '{name}'.",
+      "err_invalid_ref": "Invalid cell or range reference.",
+      "err_invalid_value": "Invalid value or data type.",
+      "err_invalid_args": "Invalid number of arguments for {name}.",
+      "err_invalid_num": "Numeric overflow or invalid result.",
+      "blocked_python_symbol": "For security reasons, '{symbol}' is not permitted in Python/Polars expressions."
     },
     "operations": {
       "invalid_regex_detail": "Invalid regular expression: {detail}",
@@ -864,7 +888,8 @@
       "prompt_no_steps": "- *(No active transformation steps)*",
       "prompt_export_heading": "## Export Settings",
       "prompt_export_line": "- Encoding: `{encoding}` | Delimiter: `{delimiter}` | Quote: `{quote}` | Line ending: `{eol!r}` | Header: `{header}`",
-      "prompt_json_heading": "## Machine-Readable Recipe JSON"
+      "prompt_json_heading": "## Machine-Readable Recipe JSON",
+      "err_code_not_allowed": "Recipe contains executable Python/Polars expressions and requires explicit approval (allow_code=True / --allow-code):\n{expressions}"
     },
     "csv_engine": {
       "new_csv": "New CSV",

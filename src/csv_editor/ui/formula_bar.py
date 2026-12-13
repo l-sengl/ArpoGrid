@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QEvent, QObject, Qt, Signal
+from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
@@ -21,10 +22,14 @@ class FormulaBar(QWidget):
 
     # (mode: 'fx' | 'py', text: str)
     commit_requested = Signal(str, str)
+    # (mode: 'fx' | 'py', text: str, col_delta: int) — emitted on Tab (+1) / Shift+Tab (-1)
+    commit_and_advance_requested = Signal(str, str, int)
+    cancel_requested = Signal()
     open_python_dialog_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self._original_text: str = ""
         layout = QHBoxLayout(self)
         layout.setContentsMargins(4, 3, 4, 3)
         layout.setSpacing(6)
@@ -45,6 +50,7 @@ class FormulaBar(QWidget):
 
         self.input_edit = QLineEdit(self)
         self.input_edit.returnPressed.connect(self._on_commit)
+        self.input_edit.installEventFilter(self)
 
         self.apply_btn = QPushButton("✓", self)
         self.apply_btn.setFixedWidth(28)
@@ -71,10 +77,42 @@ class FormulaBar(QWidget):
         """Update the cell address badge and input field when the active cell changes."""
         if row < 0 or col < 0:
             self.address_label.setText("—")
+            self._original_text = ""
             self.input_edit.setText("")
+            self.set_error_hint(None)
             return
         self.address_label.setText(f"{excel_col_name(col)}{row + 1}")
+        self._original_text = display_or_formula
         self.input_edit.setText(display_or_formula)
+
+    def set_error_hint(self, message: str | None) -> None:
+        """Highlight the formula input and show a clear tooltip when a formula has an error."""
+        if message:
+            self.input_edit.setStyleSheet("QLineEdit { border: 1px solid #C62828; }")
+            self.input_edit.setToolTip(message)
+        else:
+            self.input_edit.setStyleSheet("")
+            self.input_edit.setToolTip("")
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
+        if obj is self.input_edit and event.type() == QEvent.Type.KeyPress:
+            if isinstance(event, QKeyEvent):
+                key = event.key()
+                if key == Qt.Key.Key_Escape:
+                    self.input_edit.setText(self._original_text)
+                    self.cancel_requested.emit()
+                    return True
+                if key == Qt.Key.Key_Tab:
+                    self.commit_and_advance_requested.emit(
+                        self.current_mode, self.input_edit.text(), 1
+                    )
+                    return True
+                if key == Qt.Key.Key_Backtab:
+                    self.commit_and_advance_requested.emit(
+                        self.current_mode, self.input_edit.text(), -1
+                    )
+                    return True
+        return super().eventFilter(obj, event)
 
     def _update_placeholder(self) -> None:
         if self.current_mode == "py":

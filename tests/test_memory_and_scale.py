@@ -26,6 +26,7 @@ _TOOLS_DIR = Path(__file__).resolve().parents[1] / "tools"
 if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
+from benchmark_suite import PeakRssSampler  # noqa: E402
 from generate_torture_csv import generate_torture_csv  # noqa: E402
 
 RSS_HARD_LIMIT_MB: float = 750.0
@@ -36,7 +37,11 @@ def _rss_mb() -> float:
 
 
 def test_memory_and_scale_full_pipeline_under_750mb(tmp_path: Path) -> None:
-    """Full pipeline on TORTURE_ROWS (default 1,000,000; stress 5,000,000) staying < 750 MB RSS."""
+    """Full pipeline on TORTURE_ROWS (default 1M; stress 5M) staying < 750 MB Peak RSS.
+
+    Uses continuous 25 ms background Peak-RSS sampling *during* every operation so transient
+    in-flight memory spikes cannot hide behind post-operation `gc.collect()`.
+    """
     rows = int(os.environ.get("TORTURE_ROWS", "1000000"))
     csv_path = tmp_path / f"torture_{rows}.csv"
     export_path = tmp_path / f"export_{rows}.csv"
@@ -45,16 +50,20 @@ def test_memory_and_scale_full_pipeline_under_750mb(tmp_path: Path) -> None:
     generate_torture_csv(csv_path, rows=rows, delimiter=b";", inject_chaos=True)
     assert csv_path.exists()
 
-    rss_log: list[tuple[str, float]] = []
+    rss_log: list[tuple[str, float, float]] = []
 
-    def _check_rss(stage: str) -> None:
-        gc.collect()
-        rss = _rss_mb()
-        rss_log.append((stage, rss))
-        assert rss < RSS_HARD_LIMIT_MB, (
-            f"RSS limit exceeded at stage {stage!r}: {rss:.1f} MB >= {RSS_HARD_LIMIT_MB:.1f} MB "
-            f"(history: {rss_log})"
+    def _run_checked(stage: str, fn):
+        with PeakRssSampler(interval_s=0.025) as sampler:
+            res = fn()
+        peak_mb = sampler.peak_rss_mb
+        end_mb = sampler.end_rss_mb
+        rss_log.append((stage, round(peak_mb, 1), round(end_mb, 1)))
+        assert peak_mb < RSS_HARD_LIMIT_MB, (
+            f"Continuous Peak-RSS limit exceeded during stage {stage!r}: "
+            f"peak={peak_mb:.1f} MB (end={end_mb:.1f} MB) >= {RSS_HARD_LIMIT_MB:.1f} MB "
+            f"(samples={sampler.samples_count}, history={rss_log})"
         )
+        return res
 
     engine = CsvEngine(temp_root=temp_root)
     session_dir = engine._temp_store.session_dir
@@ -62,11 +71,18 @@ def test_memory_and_scale_full_pipeline_under_750mb(tmp_path: Path) -> None:
 
     try:
         # 1. Streaming import of torture CSV
-        snap_loaded = engine.load_csv(
-            CsvImportConfig(path=csv_path, delimiter=";", encoding="utf-8", line_terminator="auto")
+        snap_loaded = _run_checked(
+            "load_csv",
+            lambda: engine.load_csv(
+                CsvImportConfig(
+                    path=csv_path,
+                    delimiter=";",
+                    encoding="utf-8",
+                    line_terminator="auto",
+                )
+            ),
         )
         assert snap_loaded.total_rows == rows
-        _check_rss("load_csv")
 
         # Resolve key column IDs from torture CSV:
         # 0:id, 1:artikel_nr, 2:kunde, 3:land, 4:netto_preis (col E), 5:menge, 6:status
@@ -77,51 +93,61 @@ def test_memory_and_scale_full_pipeline_under_750mb(tmp_path: Path) -> None:
         snap_with_brutto = engine.insert_column(len(snap_loaded.columns), "brutto_calc")
         brutto_cid = snap_with_brutto.columns[-1].col_id
         engine.set_cells([(0, brutto_cid, "=WENN(E1>50; RUNDEN(E1*1.19; 2); 0)")])
-        snap_filled = engine.auto_fill(
-            source_rows=slice(0, 1),
-            target_rows=slice(0, snap_with_brutto.visible_rows),
-            col_ids=[brutto_cid],
+        snap_filled = _run_checked(
+            "auto_fill",
+            lambda: engine.auto_fill(
+                source_rows=slice(0, 1),
+                target_rows=slice(0, snap_with_brutto.visible_rows),
+                col_ids=[brutto_cid],
+            ),
         )
         assert snap_filled.columns[-1].ipc_path is not None
-        _check_rss("auto_fill")
 
         # 3. Filter status == "FEHLER" + sort by netto_preis DESC
-        snap_filtered = engine.apply_filters_and_sort(
-            filters=[FilterCondition(col_id=col_status_id, op="equals", value="FEHLER")],
-            sorts=[SortSpec(col_id=col_price_id, descending=True, nulls_last=True)],
+        snap_filtered = _run_checked(
+            "apply_filters_and_sort",
+            lambda: engine.apply_filters_and_sort(
+                filters=[FilterCondition(col_id=col_status_id, op="equals", value="FEHLER")],
+                sorts=[SortSpec(col_id=col_price_id, descending=True, nulls_last=True)],
+            ),
         )
         assert 0 < snap_filtered.visible_rows < rows
-        _check_rss("apply_filters_and_sort")
 
         # 4. Delete filtered rows via UInt32 row mask (no string column rewrite!)
-        snap_deleted = engine.delete_filtered_rows(keep_instead_of_delete=False)
+        snap_deleted = _run_checked(
+            "delete_filtered_rows",
+            lambda: engine.delete_filtered_rows(keep_instead_of_delete=False),
+        )
         assert snap_deleted.total_rows == rows - snap_filtered.visible_rows
         assert snap_deleted.active_filters == ()
-        _check_rss("delete_filtered_rows")
 
         # 5. Undo & Redo in O(1)
-        snap_undo = engine.undo()
+        snap_undo = _run_checked("undo", engine.undo)
         assert snap_undo.total_rows == rows
-        _check_rss("undo")
 
-        snap_redo = engine.redo()
+        snap_redo = _run_checked("redo", engine.redo)
         assert snap_redo.total_rows == snap_deleted.total_rows
-        _check_rss("redo")
 
         # 6. Streaming CSV export
-        engine.export_csv(
-            CsvExportConfig(path=export_path, delimiter=";", line_terminator="\n"),
-            only_visible=False,
+        _run_checked(
+            "export_csv",
+            lambda: engine.export_csv(
+                CsvExportConfig(path=export_path, delimiter=";", line_terminator="\n"),
+                only_visible=False,
+            ),
         )
         assert export_path.exists() and export_path.stat().st_size > 0
-        _check_rss("export_csv")
     finally:
         # 7. Deterministic close -> 0 open handles and session temp dir completely deleted
         engine.close()
 
     assert engine._temp_store.open_reader_count == 0
     assert not session_dir.exists(), f"Session temp dir leaked on disk: {session_dir}"
-    _check_rss("close")
+    gc.collect()
+    final_rss = _rss_mb()
+    assert final_rss < RSS_HARD_LIMIT_MB, (
+        f"Post-close RSS exceeded limit: {final_rss:.1f} MB >= {RSS_HARD_LIMIT_MB:.1f} MB"
+    )
 
 
 def test_temp_store_cleanup_stale_sessions(tmp_path: Path) -> None:

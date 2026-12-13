@@ -52,6 +52,10 @@ RecipeStepKind = Literal[
 ]
 
 
+class RecipeCodeNotAllowedError(PermissionError):
+    """Raised when a recipe contains executable Python/Polars code without opt-in approval."""
+
+
 @dataclass(frozen=True, slots=True)
 class RecipeStep:
     """Single JSON-serializable, human-readable transformation step."""
@@ -60,6 +64,25 @@ class RecipeStep:
     params: dict[str, Any]
     label: str
     enabled: bool = True
+
+    def is_code_step(self) -> bool:
+        """Return True if this step executes Python or Polars expression code."""
+        if self.kind not in ("formula_column", "expression_column"):
+            return False
+        raw_mode = str(self.params.get("mode", "calc")).strip().lower()
+        return raw_mode not in ("calc", "formula")
+
+    def code_mode(self) -> str | None:
+        """Return the normalized code mode (`'python'`, `'polars'`, ...) or `None`."""
+        if not self.is_code_step():
+            return None
+        return str(self.params.get("mode", "python")).strip().lower() or "python"
+
+    def code_expression(self) -> str | None:
+        """Return the raw expression text for code steps, or `None` for non-code steps."""
+        if not self.is_code_step():
+            return None
+        return str(self.params.get("expr_text", ""))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -136,6 +159,39 @@ class Recipe:
     def load(cls, path: Path) -> Recipe:
         return cls.from_json(Path(path).read_text(encoding="utf-8"))
 
+    def code_steps(self, include_disabled: bool = False) -> tuple[RecipeStep, ...]:
+        """Return all recipe steps containing executable Python/Polars expressions."""
+        return tuple(
+            step
+            for step in self.steps
+            if (include_disabled or step.enabled) and step.is_code_step()
+        )
+
+    def contains_code_steps(self, include_disabled: bool = False) -> bool:
+        """Return True if the recipe has any active (or any) Python/Polars code step."""
+        return bool(self.code_steps(include_disabled=include_disabled))
+
+    def format_code_steps_preview(self, include_disabled: bool = False) -> str:
+        """Format all detected code steps with step number, mode, target, and exact code."""
+        lines: list[str] = []
+        for idx, step in enumerate(self.steps, start=1):
+            if not (include_disabled or step.enabled) or not step.is_code_step():
+                continue
+            mode = (step.code_mode() or "python").upper()
+            target = str(
+                step.params.get("overwrite_col")
+                or step.params.get("target_col_name")
+                or ""
+            )
+            expr_text = step.code_expression() or ""
+            header = f"[{idx}] {mode}"
+            if target:
+                header = f"{header} -> {target}"
+            elif step.label:
+                header = f"{header} ({step.label})"
+            lines.append(f"{header}:\n    {expr_text}")
+        return "\n\n".join(lines)
+
 
 # ---------------------------------------------------------------------------
 # RecipeRunner: Headless Out-of-Core Execution via Isolated CsvEngine
@@ -164,9 +220,18 @@ class RecipeRunner:
         progress_cb: ProgressCallback | None = None,
         cancel_token: CancelToken | None = None,
         temp_root: Path | None = None,
+        allow_code: bool = False,
     ) -> Path:
         """Run `recipe` on `input_path` and stream-export the result to `output_path`."""
         from csv_editor.engine.csv_engine import CsvEngine
+
+        if not allow_code and recipe.contains_code_steps():
+            raise RecipeCodeNotAllowedError(
+                t(
+                    "engine.recipe.err_code_not_allowed",
+                    expressions=recipe.format_code_steps_preview(),
+                )
+            )
 
         progress = progress_cb if progress_cb is not None else noop_progress
         in_path = Path(input_path)

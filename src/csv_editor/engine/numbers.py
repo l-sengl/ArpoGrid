@@ -439,6 +439,112 @@ def safe_values_to_sidecar_batch(
     return cur_path, cur_schema, cur_writer, cur_arrow_type
 
 
+def infer_arrow_type_from_series(series: pl.Series) -> pa.DataType:
+    """Infer target sidecar Arrow type from a Polars Series without Python-list conversion."""
+    if len(series) == 0 or series.null_count() == len(series):
+        if series.dtype == pl.Boolean:
+            return pa.bool_()
+        if series.dtype in (pl.Float32, pl.Float64):
+            return pa.float64()
+        if series.dtype in (
+            pl.Int8,
+            pl.Int16,
+            pl.Int32,
+            pl.Int64,
+            pl.UInt8,
+            pl.UInt16,
+            pl.UInt32,
+        ):
+            return pa.int64()
+        return pa.string()
+    if series.dtype == pl.Boolean:
+        return pa.bool_()
+    if series.dtype in (
+        pl.Int8,
+        pl.Int16,
+        pl.Int32,
+        pl.Int64,
+        pl.UInt8,
+        pl.UInt16,
+        pl.UInt32,
+    ):
+        return pa.int64()
+    if series.dtype in (pl.Float32, pl.Float64):
+        non_null = series.drop_nulls()
+        if len(non_null) == 0 or bool(non_null.is_finite().all()):
+            return pa.float64()
+        return pa.string()
+    return pa.string()
+
+
+def safe_series_to_sidecar_batch(
+    series: pl.Series,
+    physical_name: str,
+    cur_path: Path,
+    cur_schema: pa.Schema,
+    cur_writer: ManagedIpcWriter,
+    cur_arrow_type: pa.DataType,
+    temp_store: TempStore,
+    cancel: CancelToken | None = None,
+) -> tuple[Path, pa.Schema, ManagedIpcWriter, pa.DataType]:
+    """Write a Polars Series directly to `cur_writer` via Arrow, widening type if needed."""
+    n = len(series)
+    if n == 0 or series.null_count() == n:
+        arr = pa.nulls(n, type=cur_arrow_type)
+        cur_writer.write_batch(pa.RecordBatch.from_arrays([arr], schema=cur_schema))
+        return cur_path, cur_schema, cur_writer, cur_arrow_type
+
+    batch_type = infer_arrow_type_from_series(series)
+    if pa.types.is_string(cur_arrow_type) or batch_type == cur_arrow_type:
+        needed_type = cur_arrow_type
+    elif (pa.types.is_int64(cur_arrow_type) and pa.types.is_float64(batch_type)) or (
+        pa.types.is_float64(cur_arrow_type) and pa.types.is_int64(batch_type)
+    ):
+        needed_type = pa.float64()
+    else:
+        needed_type = pa.string()
+
+    if needed_type != cur_arrow_type:
+        cur_path, cur_schema, cur_writer = widen_single_col_sidecar(
+            old_path=cur_path,
+            old_writer=cur_writer,
+            physical_name=physical_name,
+            new_arrow_type=needed_type,
+            temp_store=temp_store,
+            cancel=cancel,
+        )
+        cur_arrow_type = needed_type
+
+    if pa.types.is_string(cur_arrow_type):
+        if series.dtype == pl.Boolean:
+            str_s = (
+                pl.DataFrame({"_v": series})
+                .select(
+                    pl.when(pl.col("_v"))
+                    .then(pl.lit("True"))
+                    .when(~pl.col("_v"))
+                    .then(pl.lit("False"))
+                    .otherwise(None)
+                    .alias("_v")
+                )
+                .to_series()
+            )
+            arr = str_s.to_arrow().cast(pa.string())
+        else:
+            arr = series.cast(pl.String, strict=False).to_arrow().cast(pa.string())
+    elif pa.types.is_float64(cur_arrow_type):
+        arr = series.cast(pl.Float64, strict=False).to_arrow().cast(pa.float64())
+    elif pa.types.is_int64(cur_arrow_type):
+        arr = series.cast(pl.Int64, strict=False).to_arrow().cast(pa.int64())
+    elif pa.types.is_boolean(cur_arrow_type):
+        arr = series.cast(pl.Boolean, strict=False).to_arrow().cast(pa.bool_())
+    else:
+        arr = series.to_arrow().cast(cur_arrow_type)
+
+    cur_writer.write_batch(pa.RecordBatch.from_arrays([arr], schema=cur_schema))
+    return cur_path, cur_schema, cur_writer, cur_arrow_type
+
+
 # ---------------------------------------------------------------------------
 # Preview & Out-of-Core Column Type Conversion Operation
 # ---------------------------------------------------------------------------

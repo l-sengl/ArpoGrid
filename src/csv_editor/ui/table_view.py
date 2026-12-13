@@ -138,6 +138,20 @@ class _SpreadsheetItemDelegate(QStyledItemDelegate):
         if event.type() == QEvent.Type.KeyPress and isinstance(event, QKeyEvent):
             key = event.key()
             mods = event.modifiers()
+            if key == Qt.Key.Key_Tab:
+                if isinstance(obj, QWidget):
+                    self.commitData.emit(obj)
+                    self.closeEditor.emit(
+                        obj, QStyledItemDelegate.EndEditHint.EditNextItem
+                    )
+                    return True
+            if key == Qt.Key.Key_Backtab:
+                if isinstance(obj, QWidget):
+                    self.commitData.emit(obj)
+                    self.closeEditor.emit(
+                        obj, QStyledItemDelegate.EndEditHint.EditPreviousItem
+                    )
+                    return True
             if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
                 if mods & Qt.KeyboardModifier.AltModifier:
                     if isinstance(obj, QLineEdit):
@@ -154,6 +168,9 @@ class _SpreadsheetItemDelegate(QStyledItemDelegate):
                     self._table_view.fill_selection_with_value(text)
                     return True
                 if isinstance(obj, QWidget):
+                    self._table_view._pending_commit_row_delta = (  # noqa: SLF001
+                        -1 if (mods & Qt.KeyboardModifier.ShiftModifier) else 1
+                    )
                     self.commitData.emit(obj)
                     self.closeEditor.emit(
                         obj, QStyledItemDelegate.EndEditHint.SubmitModelCache
@@ -402,7 +419,13 @@ class _FrozenOverlayTableView(QTableView):
     ) -> None:
         super().closeEditor(editor, hint)
         if hint == QStyledItemDelegate.EndEditHint.SubmitModelCache:
-            self._parent_table._move_current(row_delta=1, col_delta=0)  # noqa: SLF001
+            delta = self._parent_table._pending_commit_row_delta  # noqa: SLF001
+            self._parent_table._pending_commit_row_delta = 1  # noqa: SLF001
+            self._parent_table._move_current(row_delta=delta, col_delta=0)  # noqa: SLF001
+        elif hint == QStyledItemDelegate.EndEditHint.EditNextItem:
+            self._parent_table._move_current(row_delta=0, col_delta=1)  # noqa: SLF001
+        elif hint == QStyledItemDelegate.EndEditHint.EditPreviousItem:
+            self._parent_table._move_current(row_delta=0, col_delta=-1)  # noqa: SLF001
 
     def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
         super().paintEvent(event)
@@ -499,6 +522,7 @@ class SpreadsheetTableView(QTableView):
         self._fill_dragging: bool = False
         self._fill_source_bounds: tuple[int, int, int, int] | None = None
         self._fill_target_row: int = -1
+        self._pending_commit_row_delta: int = 1
         self._nav_anchor: tuple[int, int] | None = None
         self._last_duplicate_dir: str = "right"
         self._last_move_dir: str = "right"
@@ -869,6 +893,14 @@ class SpreadsheetTableView(QTableView):
                         right_col=s_right,
                         copy_only=is_ctrl,
                     )
+                elif target_row < s_top:
+                    self._run_auto_fill(
+                        source_rows=slice(s_top, s_bot + 1),
+                        target_rows=slice(target_row, s_bot + 1),
+                        left_col=s_left,
+                        right_col=s_right,
+                        copy_only=is_ctrl,
+                    )
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -1197,7 +1229,13 @@ class SpreadsheetTableView(QTableView):
     ) -> None:
         super().closeEditor(editor, hint)
         if hint == QStyledItemDelegate.EndEditHint.SubmitModelCache:
-            self._move_current(row_delta=1, col_delta=0)
+            delta = self._pending_commit_row_delta
+            self._pending_commit_row_delta = 1
+            self._move_current(row_delta=delta, col_delta=0)
+        elif hint == QStyledItemDelegate.EndEditHint.EditNextItem:
+            self._move_current(row_delta=0, col_delta=1)
+        elif hint == QStyledItemDelegate.EndEditHint.EditPreviousItem:
+            self._move_current(row_delta=0, col_delta=-1)
 
     @staticmethod
     def _is_cell_filled(value: Any) -> bool:

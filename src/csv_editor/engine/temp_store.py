@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import gc
 import os
+import posixpath
 import re
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -30,9 +32,12 @@ import pyarrow.ipc as pa_ipc
 from csv_editor.engine.types import MemoryMode, MemoryStatus
 
 _SESSION_DIR_RE = re.compile(r"^csv_editor_(\d+)_[0-9a-fA-F]+$")
+_MOUNT_OCTAL_RE = re.compile(r"\\([0-7]{3})")
 STALE_SESSION_MIN_AGE_SECONDS: float = 24 * 3600.0
+OS_RAM_RESERVE_BYTES: int = 512 * 1024 * 1024
 ECO_CACHE_BUDGET_BYTES: int = 128 * 1024 * 1024
 MIN_CACHE_BUDGET_BYTES: int = 1 * 1024 * 1024
+_TMPFS_FS_TYPES: frozenset[str] = frozenset({"tmpfs", "ramfs"})
 _PROC_HANDLE = psutil.Process(os.getpid())
 
 
@@ -43,30 +48,158 @@ def _lz4_ipc_write_options() -> pa_ipc.IpcWriteOptions:
     return pa_ipc.IpcWriteOptions(compression=None)
 
 
+def _unescape_mount_path(raw: str) -> str:
+    """Decode octal escape sequences (e.g. `\\040` for space) in `/proc/mounts` paths."""
+    return _MOUNT_OCTAL_RE.sub(lambda m: chr(int(m.group(1), 8)), raw)
+
+
+def _normalize_mount_check_path(path: Path, *, use_posix_raw: bool) -> str:
+    raw = str(path)
+    if use_posix_raw:
+        return posixpath.normpath(raw.replace("\\", "/"))
+    try:
+        resolved = os.path.realpath(raw)
+    except OSError:
+        resolved = os.path.abspath(raw)
+    return posixpath.normpath(resolved.replace("\\", "/"))
+
+
+def _match_mount_fstype(target_norm: str, mounts: list[tuple[str, str]]) -> str | None:
+    """Return the filesystem type of the longest matching mountpoint prefix for `target_norm`."""
+    best_len = -1
+    best_fs: str | None = None
+    for mp_raw, fstype in mounts:
+        mp = posixpath.normpath(mp_raw)
+        if mp == "/":
+            matched = target_norm.startswith("/")
+            mp_len = 1
+        else:
+            mp_clean = mp.rstrip("/")
+            matched = target_norm == mp_clean or target_norm.startswith(mp_clean + "/")
+            mp_len = len(mp_clean)
+        if matched and mp_len > best_len:
+            best_len = mp_len
+            best_fs = fstype
+    return best_fs
+
+
+def is_tmpfs_path(
+    path: Path,
+    *,
+    proc_mounts_path: Path | None = None,
+) -> bool:
+    """Return True if `path` resides on a RAM-backed Linux `tmpfs`/`ramfs` mount."""
+    use_posix_raw = proc_mounts_path is not None and not sys.platform.startswith("linux")
+    target_norm = _normalize_mount_check_path(path, use_posix_raw=use_posix_raw)
+    mounts_file = proc_mounts_path if proc_mounts_path is not None else Path("/proc/mounts")
+
+    mounts: list[tuple[str, str]] = []
+    try:
+        with open(mounts_file, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 3:
+                    mounts.append((_unescape_mount_path(parts[1]), parts[2].lower()))
+    except OSError:
+        if proc_mounts_path is not None:
+            return False
+        try:
+            for part in psutil.disk_partitions(all=True):
+                mounts.append((part.mountpoint.replace("\\", "/"), (part.fstype or "").lower()))
+        except Exception:  # noqa: BLE001
+            return False
+
+    fstype = _match_mount_fstype(target_norm, mounts)
+    return fstype in _TMPFS_FS_TYPES
+
+
+def resolve_default_temp_root(
+    temp_root: Path | None = None,
+    *,
+    platform_name: str | None = None,
+    proc_mounts_path: Path | None = None,
+    default_temp_dir: Path | None = None,
+    linux_fallback_candidates: tuple[Path, ...] | None = None,
+) -> Path:
+    """Resolve the TempStore root directory, avoiding Linux RAM-backed `tmpfs` `/tmp` mounts."""
+    if temp_root is not None:
+        return Path(temp_root)
+
+    base_tmp = (
+        Path(default_temp_dir)
+        if default_temp_dir is not None
+        else Path(tempfile.gettempdir())
+    )
+    plat = sys.platform if platform_name is None else platform_name
+    if not plat.startswith("linux"):
+        return base_tmp
+
+    if not is_tmpfs_path(base_tmp, proc_mounts_path=proc_mounts_path):
+        return base_tmp
+
+    if linux_fallback_candidates is not None:
+        candidates = linux_fallback_candidates
+    else:
+        xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
+        cache_base = Path(xdg_cache) if xdg_cache else (Path.home() / ".cache")
+        candidates = (cache_base / "PolarsGrid" / "tmp", Path("/var/tmp"))
+
+    for cand in candidates:
+        if is_tmpfs_path(cand, proc_mounts_path=proc_mounts_path):
+            continue
+        # Only create/test disk writability when running on real Linux or explicit test dirs
+        if proc_mounts_path is not None and not sys.platform.startswith("linux"):
+            return cand
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+            if os.access(cand, os.W_OK):
+                return cand
+        except OSError:
+            continue
+
+    return base_tmp
+
+
 def compute_cache_budget_bytes(
     mode: MemoryMode,
     custom_budget_mb: int | None = None,
+    *,
+    available_bytes: int | None = None,
 ) -> int:
-    """Calculate the byte budget for the RAM-First store and LRU block cache."""
-    if mode == "eco":
-        if custom_budget_mb is not None and custom_budget_mb > 0:
-            return min(ECO_CACHE_BUDGET_BYTES, custom_budget_mb * 1024 * 1024)
-        return ECO_CACHE_BUDGET_BYTES
+    """Calculate the byte budget from *currently available* RAM minus a 512 MB OS reserve.
 
-    try:
-        avail = int(psutil.virtual_memory().available)
-    except Exception:  # noqa: BLE001
-        avail = 2 * 1024 * 1024 * 1024
+    - `"eco"`: conservative budget (`<= 128 MB` and `<= 35 %` of available RAM), strictly
+      bounded by `available - 512 MB` (unless overridden smaller via `custom_budget_mb`).
+    - `"auto"`: ~60 % of available RAM, strictly leaving at least `512 MB` OS reserve.
+    - `"turbo"`: ~78 % of available RAM (leaving `>= 512 MB` OS reserve), or the user's
+      explicit `custom_budget_mb` override when configured.
+    """
+    if available_bytes is not None:
+        avail = max(0, int(available_bytes))
+    else:
+        try:
+            avail = int(psutil.virtual_memory().available)
+        except Exception:  # noqa: BLE001
+            avail = 2 * 1024 * 1024 * 1024
+
+    safe_avail = max(0, avail - OS_RAM_RESERVE_BYTES)
+
+    if mode == "eco":
+        eco_dynamic = min(ECO_CACHE_BUDGET_BYTES, int(avail * 0.35), safe_avail)
+        if custom_budget_mb is not None and custom_budget_mb > 0:
+            requested = max(MIN_CACHE_BUDGET_BYTES, custom_budget_mb * 1024 * 1024)
+            return min(ECO_CACHE_BUDGET_BYTES, requested)
+        return max(MIN_CACHE_BUDGET_BYTES, eco_dynamic)
 
     if mode == "turbo":
         if custom_budget_mb is not None and custom_budget_mb > 0:
             return max(MIN_CACHE_BUDGET_BYTES, custom_budget_mb * 1024 * 1024)
-        return max(ECO_CACHE_BUDGET_BYTES, int(avail * 0.70))
+        target = int(avail * 0.78)
+        return max(MIN_CACHE_BUDGET_BYTES, min(target, safe_avail))
 
-    # "auto": 50% of currently available RAM, at least 128 MB, capped at 75% of available
-    target = int(avail * 0.50)
-    capped = int(avail * 0.75)
-    return max(ECO_CACHE_BUDGET_BYTES, min(target, capped))
+    # "auto": ~60% of currently available RAM while always reserving >= 512 MB for the OS
+    target = int(avail * 0.60)
+    return max(MIN_CACHE_BUDGET_BYTES, min(target, safe_avail))
 
 
 def _pid_is_alive(pid: int) -> bool:
@@ -94,7 +227,7 @@ def cleanup_stale_sessions(
     min_age_seconds: float = STALE_SESSION_MIN_AGE_SECONDS,
 ) -> list[Path]:
     """Remove orphaned `csv_editor_<dead_pid>_*` session directories left by crashes."""
-    base_root = Path(temp_root) if temp_root is not None else Path(tempfile.gettempdir())
+    base_root = resolve_default_temp_root(temp_root)
     if not base_root.exists():
         return []
 
@@ -166,10 +299,18 @@ class ManagedIpcReader:
 class ManagedIpcWriter:
     """Write-back Arrow RecordBatch writer: buffers in RAM up to budget, else spills via LZ4."""
 
-    def __init__(self, store: TempStore, resolved_path: Path, schema: pa.Schema) -> None:
+    def __init__(
+        self,
+        store: TempStore,
+        resolved_path: Path,
+        schema: pa.Schema,
+        *,
+        force_disk: bool = False,
+    ) -> None:
         self._store = store
         self._path = resolved_path
         self._schema = schema
+        self._force_disk = bool(force_disk)
         self._ram_batches: list[pa.RecordBatch] = []
         self._reserved_bytes: int = 0
         self._out_file: pa.OSFile | None = None
@@ -214,7 +355,7 @@ class ManagedIpcWriter:
             self._store._record_disk_write()  # noqa: SLF001
             return
 
-        if self._store.memory_mode == "eco":
+        if self._force_disk or self._store.memory_mode == "eco":
             self._switch_to_disk_spill()
             assert self._ipc_writer is not None
             self._ipc_writer.write_batch(batch)
@@ -239,7 +380,7 @@ class ManagedIpcWriter:
             return
         self._closed = True
 
-        if self._ipc_writer is None and self._store.memory_mode == "eco":
+        if self._ipc_writer is None and (self._force_disk or self._store.memory_mode == "eco"):
             self._switch_to_disk_spill()
 
         if self._ipc_writer is not None:
@@ -306,13 +447,15 @@ class TempStore:
         memory_mode: MemoryMode = "eco",
         custom_budget_mb: int | None = None,
     ) -> None:
-        base_root = Path(temp_root) if temp_root is not None else Path(tempfile.gettempdir())
+        base_root = resolve_default_temp_root(temp_root)
         base_root.mkdir(parents=True, exist_ok=True)
         if cleanup_stale:
             cleanup_stale_sessions(temp_root=base_root)
         session_name = f"csv_editor_{os.getpid()}_{uuid.uuid4().hex[:12]}"
         self._session_dir = (base_root / session_name).resolve()
         self._session_dir.mkdir(parents=True, exist_ok=True)
+        self._polars_temp_dir = (self._session_dir / "_polars_ooc").resolve()
+        self._polars_temp_dir.mkdir(parents=True, exist_ok=True)
 
         self._lock = threading.RLock()
         self._counter = 0
@@ -327,6 +470,9 @@ class TempStore:
         self._memory_mode: MemoryMode = memory_mode
         self._custom_budget_mb: int | None = custom_budget_mb
         self._cache_budget_bytes: int = compute_cache_budget_bytes(memory_mode, custom_budget_mb)
+        self._saved_polars_env: dict[str, str | None] = {}
+        self._applied_polars_env: dict[str, str] = {}
+        self._configure_polars_ooc_env_locked()
 
         # Unspilled files living 100% in RAM: path -> (schema, batches, total_bytes, reader)
         self._in_memory_files: OrderedDict[
@@ -384,6 +530,31 @@ class TempStore:
         with self._lock:
             return len(self._in_memory_files)
 
+    def _configure_polars_ooc_env_locked(self) -> None:
+        """Direct Polars 2.2 temp/OOC spill files to real disk inside this session folder."""
+        ooc_budget_mb = max(128, int(self._cache_budget_bytes // (1024 * 1024)))
+        desired = {
+            "POLARS_TEMP_DIR": str(self._polars_temp_dir),
+            "POLARS_OOC_SPILL_DIR": str(self._polars_temp_dir),
+            "POLARS_OOC_MEMORY_BUDGET_MB": str(ooc_budget_mb),
+        }
+        for key, val in desired.items():
+            if key not in self._saved_polars_env:
+                self._saved_polars_env[key] = os.environ.get(key)
+            os.environ[key] = val
+            self._applied_polars_env[key] = val
+
+    def _restore_polars_ooc_env_locked(self) -> None:
+        """Restore Polars env vars on close if no newer TempStore has replaced them."""
+        for key, prev_val in self._saved_polars_env.items():
+            if os.environ.get(key) == self._applied_polars_env.get(key):
+                if prev_val is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = prev_val
+        self._applied_polars_env.clear()
+        self._saved_polars_env.clear()
+
     def set_memory_mode(
         self,
         mode: MemoryMode,
@@ -395,11 +566,14 @@ class TempStore:
             self._memory_mode = mode
             self._custom_budget_mb = custom_budget_mb
             self._cache_budget_bytes = new_budget
+            self._configure_polars_ooc_env_locked()
             if mode == "eco":
                 while self._in_memory_files:
                     oldest = next(iter(self._in_memory_files))
                     self._spill_in_memory_file_locked(oldest)
             self._evict_to_budget_locked()
+            if mode == "eco":
+                pa.default_memory_pool().release_unused()
             return self.get_memory_status()
 
     def get_memory_status(self) -> MemoryStatus:
@@ -548,14 +722,34 @@ class TempStore:
     # Public Writer, Reader & Column-Batch Access
     # ------------------------------------------------------------------
 
-    def create_writer(self, path: Path, schema: pa.Schema) -> ManagedIpcWriter:
-        """Create a RAM-First / LZ4-spillable RecordBatch writer for `path`."""
+    def create_writer(
+        self,
+        path: Path,
+        schema: pa.Schema,
+        *,
+        force_disk: bool = False,
+    ) -> ManagedIpcWriter:
+        """Create a RAM-First / LZ4-spillable RecordBatch writer for `path`.
+
+        Pass `force_disk=True` for out-of-core scratch files that must be physically
+        written on disk (e.g. for Polars `pl.scan_ipc(...)`).
+        """
         resolved = path.resolve()
         with self._lock:
             if self._closed:
                 raise RuntimeError("TempStore has already been closed.")
             self._tracked_files.add(resolved)
-        return ManagedIpcWriter(self, resolved, schema)
+        return ManagedIpcWriter(self, resolved, schema, force_disk=force_disk)
+
+    def ensure_on_disk(self, path: Path) -> Path:
+        """Guarantee `path` is physically flushed to disk as an LZ4 Arrow IPC file."""
+        resolved = path.resolve()
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("TempStore has already been closed.")
+            if resolved in self._in_memory_files:
+                self._spill_in_memory_file_locked(resolved)
+            return resolved
 
     def get_column_batch(
         self,
@@ -619,6 +813,11 @@ class TempStore:
     def session_dir(self) -> Path:
         """Return the unique session temporary directory."""
         return self._session_dir
+
+    @property
+    def polars_temp_dir(self) -> Path:
+        """Return the dedicated session subdirectory used for Polars OOC spill files."""
+        return self._polars_temp_dir
 
     @property
     def open_reader_count(self) -> int:
@@ -729,6 +928,8 @@ class TempStore:
                 self._spilled_files.discard(path)
                 self._tracked_files.discard(path)
 
+        if removed:
+            pa.default_memory_pool().release_unused()
         return removed
 
     def close_all(self) -> None:
@@ -745,9 +946,11 @@ class TempStore:
             self._open_readers.clear()
             self._spilled_files.clear()
             self._tracked_files.clear()
+            self._restore_polars_ooc_env_locked()
             self._closed = True
 
         gc.collect()
+        pa.default_memory_pool().release_unused()
         shutil.rmtree(self._session_dir, ignore_errors=True)
 
     def __enter__(self) -> TempStore:

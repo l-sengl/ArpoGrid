@@ -182,11 +182,13 @@ class _PageFetchRunnable(QRunnable):
         try:
             start_row = self._page_idx * self._page_size
             data = self._engine.fetch_page(start_row, self._page_size)
+            formulas = self._engine.fetch_page_formulas(start_row, self._page_size)
+            payload: object = (data, formulas)
         except Exception:  # noqa: BLE001
             # Engine may have been reset or closed while fetch was queued
-            data = None
-        if data is not None:
-            self._signals.loaded.emit(self._generation, self._page_idx, data)
+            payload = None
+        if payload is not None:
+            self._signals.loaded.emit(self._generation, self._page_idx, payload)
         self._signals.done.emit(self._generation, self._page_idx, self._signals)
 
 

@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal, TextIO
 
@@ -55,6 +55,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from csv_editor.engine.calc_parser import is_calc_error_value
 from csv_editor.engine.csv_engine import CsvEngine
 from csv_editor.engine.file_lock import (
     DocumentLockManager,
@@ -76,6 +77,7 @@ from csv_editor.engine.types import (
     SelectionStats,
     SortSpec,
     TableSnapshot,
+    excel_col_name,
 )
 from csv_editor.engine.user_config import (
     UserConfig,
@@ -106,7 +108,10 @@ from csv_editor.ui.dialogs.mass_ops import (
 )
 from csv_editor.ui.dialogs.mojibake_repair import MojibakeRepairDialog
 from csv_editor.ui.dialogs.python_calc import PythonCalcDialog
-from csv_editor.ui.dialogs.recipe_panel import RecipePanelDialog
+from csv_editor.ui.dialogs.recipe_panel import (
+    RecipePanelDialog,
+    confirm_recipe_code_execution,
+)
 from csv_editor.ui.dialogs.settings_dialog import SettingsDialog
 from csv_editor.ui.dialogs.sort_dialog import SortDialog
 from csv_editor.ui.dialogs.text_to_cols import TextToColumnsDialog
@@ -379,6 +384,7 @@ class MainWindow(QMainWindow):
         self._model = VirtualCsvTableModel(self._engine, parent=self)
         self._model.set_task_runner(self._run_table_task)
         self._model.snapshot_changed.connect(self._on_snapshot_changed)
+        self._model.dataChanged.connect(self._on_model_data_changed)
         self._table_view = SpreadsheetTableView(
             self._engine,
             parent=self,
@@ -399,6 +405,10 @@ class MainWindow(QMainWindow):
 
         self._formula_bar = FormulaBar(self)
         self._formula_bar.commit_requested.connect(self._on_formula_bar_commit)
+        self._formula_bar.commit_and_advance_requested.connect(
+            self._on_formula_bar_commit_and_advance
+        )
+        self._formula_bar.cancel_requested.connect(self._on_formula_bar_cancel)
         self._formula_bar.open_python_dialog_requested.connect(self.open_python_calc_dialog)
 
         central = QWidget(self)
@@ -463,6 +473,7 @@ class MainWindow(QMainWindow):
         if self._find_dialog is not None and self._model.snapshot is not None:
             self._find_dialog.set_columns(self._model.snapshot.columns)
         self._schedule_selection_stats()
+        self._sync_formula_bar_from_current_cell()
 
     def _run_table_task(
         self,
@@ -2512,7 +2523,72 @@ class MainWindow(QMainWindow):
     # Phase 6: Formula Bar & Python/Polars Calculated Column Dialog
     # ------------------------------------------------------------------
 
-    def _on_current_cell_changed(self, row: int, col: int) -> None:
+    def _on_model_data_changed(
+        self,
+        top_left: Any,
+        bottom_right: Any,
+        roles: Sequence[int] = (),
+    ) -> None:
+        if not top_left.isValid():
+            return
+        if (
+            top_left == bottom_right
+            and (not roles or int(Qt.ItemDataRole.EditRole) in roles)
+        ):
+            self._report_formula_error_for_cell(
+                top_left.row(), top_left.column(), show_status=True
+            )
+            return
+        # When a background page arrives covering the active cell, refresh the formula bar
+        # unless the user is actively typing inside it.
+        if (
+            (not roles or int(Qt.ItemDataRole.EditRole) in roles)
+            and not self._formula_bar.input_edit.hasFocus()
+        ):
+            cur = self._table_view.currentIndex()
+            if (
+                cur.isValid()
+                and top_left.row() <= cur.row() <= bottom_right.row()
+                and top_left.column() <= cur.column() <= bottom_right.column()
+            ):
+                self._on_current_cell_changed(cur.row(), cur.column(), report_error=False)
+
+    def _sync_formula_bar_from_current_cell(self, report_error: bool = False) -> None:
+        cur = self._table_view.currentIndex()
+        if cur.isValid():
+            self._on_current_cell_changed(cur.row(), cur.column(), report_error=report_error)
+        else:
+            self._formula_bar.set_cell_context(-1, -1, "")
+
+    def _report_formula_error_for_cell(
+        self,
+        row: int,
+        col: int,
+        show_status: bool = True,
+    ) -> None:
+        snap = self._model.snapshot
+        if snap is None or not (0 <= row < snap.visible_rows and 0 <= col < len(snap.columns)):
+            self._formula_bar.set_error_hint(None)
+            return
+        idx = self._model.index(row, col)
+        disp = self._model.data(idx, Qt.ItemDataRole.DisplayRole)
+        if not is_calc_error_value(disp):
+            self._formula_bar.set_error_hint(None)
+            return
+        col_id = snap.columns[col].col_id
+        detail = self._engine.get_cell_formula_error(row, col_id)
+        if not detail:
+            self._formula_bar.set_error_hint(None)
+            return
+        cell_addr = f"{excel_col_name(col)}{row + 1}"
+        msg = t("status.formula_error", cell=cell_addr, code=disp, detail=detail)
+        self._formula_bar.set_error_hint(msg)
+        if show_status:
+            self.statusBar().showMessage(msg, 8000)
+
+    def _on_current_cell_changed(
+        self, row: int, col: int, report_error: bool = False
+    ) -> None:
         snap = self._model.snapshot
         if (
             snap is None
@@ -2527,6 +2603,13 @@ class MainWindow(QMainWindow):
         idx = self._model.index(row, col)
         val = self._model.data(idx, Qt.ItemDataRole.EditRole)
         self._formula_bar.set_cell_context(row, col, "" if val is None else str(val))
+        self._report_formula_error_for_cell(row, col, show_status=report_error)
+
+    def _on_formula_bar_cancel(self) -> None:
+        self._table_view.setFocus()
+        cur = self._table_view.currentIndex()
+        if cur.isValid():
+            self._report_formula_error_for_cell(cur.row(), cur.column(), show_status=False)
 
     def _on_formula_bar_commit(self, mode: str, text: str) -> None:
         snap = self._model.snapshot
@@ -2539,7 +2622,29 @@ class MainWindow(QMainWindow):
         if not cur.isValid():
             return
         self._model.setData(cur, text, Qt.ItemDataRole.EditRole)
-        self._on_current_cell_changed(cur.row(), cur.column())
+        self._on_current_cell_changed(cur.row(), cur.column(), report_error=True)
+
+    def _on_formula_bar_commit_and_advance(
+        self, mode: str, text: str, col_delta: int
+    ) -> None:
+        snap = self._model.snapshot
+        if snap is None:
+            return
+        if mode == "py":
+            self.open_python_calc_dialog(initial_mode="python", initial_expr=text)
+            return
+        cur = self._table_view.currentIndex()
+        if not cur.isValid():
+            return
+        row, col = cur.row(), cur.column()
+        self._model.setData(cur, text, Qt.ItemDataRole.EditRole)
+        self._report_formula_error_for_cell(row, col, show_status=True)
+        new_col = max(0, min(self._model.columnCount() - 1, col + col_delta))
+        target = self._model.index(row, new_col)
+        if target.isValid():
+            self._table_view.setCurrentIndex(target)
+            self._table_view.scrollTo(target)
+        self._table_view.setFocus()
 
     def open_python_calc_dialog(
         self,
@@ -2632,6 +2737,10 @@ class MainWindow(QMainWindow):
             return
         self.execute_recipe_async(recipe, in_path, Path(out_name))
 
+    def _confirm_recipe_code_execution(self, recipe: Recipe) -> bool:
+        """Ask the user for explicit approval before executing Python/Polars recipe code."""
+        return confirm_recipe_code_execution(recipe, parent=self)
+
     def execute_recipe_async(
         self,
         recipe: Recipe,
@@ -2639,6 +2748,11 @@ class MainWindow(QMainWindow):
         output_path: Path,
     ) -> None:
         """Run a `Recipe` on `input_path` -> `output_path` in the background worker pool."""
+        allow_code = False
+        if recipe.contains_code_steps():
+            if not self._confirm_recipe_code_execution(recipe):
+                return
+            allow_code = True
 
         def _on_done(out_p: Path) -> None:
             self.statusBar().showMessage(t("status.template_done", name=out_p.name), 6000)
@@ -2657,6 +2771,7 @@ class MainWindow(QMainWindow):
                 output_path=output_path,
                 progress_cb=progress,
                 cancel_token=cancel,
+                allow_code=allow_code,
             ),
             on_finished=_on_done,
         )

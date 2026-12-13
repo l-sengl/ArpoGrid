@@ -28,6 +28,73 @@ from csv_editor.engine.recipe import Recipe, RecipeStep, format_recipe_as_prompt
 from csv_editor.i18n import t
 
 
+class RecipeCodeWarningDialog(QDialog):
+    """Security confirmation dialog displaying all Python/Polars expressions in a recipe."""
+
+    def __init__(self, recipe: Recipe, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._recipe = recipe
+        self.setWindowTitle(t("dialogs.recipe_security.title"))
+        self.resize(680, 420)
+        self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
+
+        root = QVBoxLayout(self)
+        root.setSpacing(10)
+
+        banner = QLabel(
+            t(
+                "dialogs.recipe_security.warning_banner",
+                name=recipe.name,
+                count=len(recipe.code_steps()),
+            ),
+            self,
+        )
+        banner.setWordWrap(True)
+        banner.setStyleSheet(
+            "QLabel { background-color: #FFF3CD; color: #5C3D00; "
+            "border: 1px solid #FFCA2C; border-radius: 4px; padding: 8px; }"
+        )
+        root.addWidget(banner)
+
+        intro = QLabel(t("dialogs.recipe_security.intro"), self)
+        intro.setWordWrap(True)
+        root.addWidget(intro)
+
+        self.code_preview = QPlainTextEdit(self)
+        self.code_preview.setReadOnly(True)
+        self.code_preview.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
+        self.code_preview.setPlainText(recipe.format_code_steps_preview())
+        root.addWidget(self.code_preview, 1)
+
+        note = QLabel(t("dialogs.recipe_security.sandbox_note"), self)
+        note.setWordWrap(True)
+        note.setStyleSheet("QLabel { color: palette(mid); font-size: 11px; }")
+        root.addWidget(note)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        self.btn_cancel = QPushButton(t("common.cancel"), self)
+        self.btn_cancel.setDefault(True)
+        self.btn_cancel.setAutoDefault(True)
+        self.btn_cancel.clicked.connect(self.reject)
+
+        self.btn_proceed = QPushButton(t("dialogs.recipe_security.confirm_run"), self)
+        self.btn_proceed.setAutoDefault(False)
+        self.btn_proceed.clicked.connect(self.accept)
+
+        btn_row.addWidget(self.btn_cancel)
+        btn_row.addWidget(self.btn_proceed)
+        root.addLayout(btn_row)
+
+
+def confirm_recipe_code_execution(recipe: Recipe, parent: QWidget | None = None) -> bool:
+    """Prompt the user to review and explicitly approve executable Python/Polars recipe steps."""
+    if not recipe.contains_code_steps():
+        return True
+    dlg = RecipeCodeWarningDialog(recipe, parent=parent)
+    return dlg.exec() == QDialog.DialogCode.Accepted
+
+
 class _TemplateDropZone(QLabel):
     """Drag-&-Drop target accepting CSV files to immediately execute the active recipe."""
 
@@ -108,6 +175,16 @@ class RecipePanelDialog(QDialog):
         # Import / Export summary line
         self.io_summary_label = QLabel("", self)
         root.addWidget(self.io_summary_label)
+
+        # Security notice banner when recipe contains Python/Polars expressions
+        self.code_warning_label = QLabel("", self)
+        self.code_warning_label.setWordWrap(True)
+        self.code_warning_label.setStyleSheet(
+            "QLabel { background-color: #FFF3CD; color: #5C3D00; "
+            "border: 1px solid #FFCA2C; border-radius: 4px; padding: 6px 8px; }"
+        )
+        self.code_warning_label.setVisible(False)
+        root.addWidget(self.code_warning_label)
 
         # Splitter: left = step checklist, right = CLI one-liner + AI-Prompt / JSON spec
         splitter = QSplitter(Qt.Orientation.Horizontal, self)
@@ -252,12 +329,23 @@ class RecipePanelDialog(QDialog):
 
     def _build_cli_command(self, recipe: Recipe) -> str:
         safe_name = recipe.name.replace('"', "").replace(" ", "_")
-        return f'csv-editor run "{safe_name}.csvrecipe.json" --input input.csv --output output.csv'
+        cmd = f'csv-editor run "{safe_name}.csvrecipe.json" --input input.csv --output output.csv'
+        if recipe.contains_code_steps():
+            cmd += " --allow-code"
+        return cmd
 
     def _refresh_previews(self) -> None:
         recipe = self.build_recipe()
         self.cli_edit.setText(self._build_cli_command(recipe))
         self.spec_preview.setPlainText(format_recipe_as_prompt(recipe))
+        code_count = len(recipe.code_steps())
+        if code_count > 0:
+            self.code_warning_label.setText(
+                t("dialogs.recipe_panel.code_warning_banner", count=code_count)
+            )
+            self.code_warning_label.setVisible(True)
+        else:
+            self.code_warning_label.setVisible(False)
 
     def _on_copy_cli(self) -> None:
         cb = QApplication.clipboard()
