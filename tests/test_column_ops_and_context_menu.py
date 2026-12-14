@@ -14,7 +14,13 @@ from PySide6.QtWidgets import QApplication
 
 from csv_editor.engine.csv_engine import CsvEngine
 from csv_editor.engine.recipe import RecipeRunner
-from csv_editor.engine.types import CsvExportConfig, CsvImportConfig, FilterCondition
+from csv_editor.engine.types import (
+    CsvExportConfig,
+    CsvImportConfig,
+    FilterCondition,
+    SortSpec,
+)
+from csv_editor.ui.main_window import MainWindow
 from csv_editor.ui.table_model import VirtualCsvTableModel
 from csv_editor.ui.table_view import SpreadsheetTableView, _SmartActionMenu
 
@@ -420,3 +426,140 @@ def test_vectorized_selection_stats_german_decimals_overlay_and_progress(tmp_pat
         assert stats_flt.non_empty_count == 4
         assert stats_flt.numeric_count == 3  # rows 0 (10), 2 (1234.5), 3 (100); row 4 is True
         assert stats_flt.sum_val == pytest.approx(10.0 + 1234.5 + 100.0)
+
+
+# ---------------------------------------------------------------------------
+# Phase 34b Regressions: Deleting Filtered / Sorted Columns
+# ---------------------------------------------------------------------------
+
+
+def test_delete_filtered_column_prunes_filters_recomputes_view_and_undo_redo(
+    tmp_path: Path,
+) -> None:
+    """Deleting a filtered column must never leave orphaned col_ids in `active_filters`."""
+    p = tmp_path / "filt_del.csv"
+    p.write_text(
+        "id;cat;flag;val\n"
+        "1;A;yes;10\n"
+        "2;B;yes;20\n"
+        "3;A;no;30\n"
+        "4;B;no;40\n",
+        encoding="utf-8",
+    )
+    with CsvEngine(temp_root=tmp_path / "tmp") as engine:
+        snap0 = engine.load_csv(CsvImportConfig(path=p, delimiter=";", all_as_text=True))
+        c_id, c_cat, c_flag, c_val = (c.col_id for c in snap0.columns)
+
+        # (a1) Single active filter on deleted column -> view resets cleanly to all rows (0 ms I/O)
+        snap_f1 = engine.apply_filters_and_sort(
+            [FilterCondition(col_id=c_flag, op="equals", value="yes")], []
+        )
+        assert snap_f1.visible_rows == 2
+        snap_del1 = engine.delete_columns([c_flag])
+        assert snap_del1.active_filters == ()
+        assert snap_del1.active_sorts == ()
+        assert snap_del1.view_row_ids_path is None
+        assert snap_del1.visible_rows == 4
+
+        # Subsequent filter & sort on remaining columns must work without KeyError
+        snap_next = engine.apply_filters_and_sort(
+            [FilterCondition(col_id=c_cat, op="equals", value="A")],
+            [SortSpec(col_id=c_val, descending=True)],
+        )
+        assert snap_next.visible_rows == 2
+        assert engine.fetch_page(0, 2, [c_id])[c_id] == ["3", "1"]
+
+        # Undo restores deleted column & its filter/view cleanly, Redo re-applies
+        engine.undo()  # undo snap_next
+        snap_undone = engine.undo()  # undo delete_columns
+        assert c_flag in {c.col_id for c in snap_undone.columns}
+        assert len(snap_undone.active_filters) == 1
+        assert snap_undone.active_filters[0].col_id == c_flag
+        assert snap_undone.visible_rows == 2
+
+        # (a2) Multiple active filters (cat == 'A' AND flag == 'yes') -> delete `flag`
+        # Remaining filter `cat == 'A'` must stay active and recompute visible rows (1 -> 2 rows!)
+        snap_f2 = engine.apply_filters_and_sort(
+            [
+                FilterCondition(col_id=c_cat, op="equals", value="A"),
+                FilterCondition(col_id=c_flag, op="equals", value="yes"),
+            ],
+            [],
+        )
+        assert snap_f2.visible_rows == 1
+        snap_del2 = engine.delete_columns([c_flag])
+        assert [f.col_id for f in snap_del2.active_filters] == [c_cat]
+        assert snap_del2.visible_rows == 2
+        assert engine.fetch_page(0, 2, [c_id])[c_id] == ["1", "3"]
+
+        # Undo restores both filters & 1 visible row; Redo re-applies 1 filter & 2 visible rows
+        snap_u2 = engine.undo()
+        assert snap_u2.visible_rows == 1
+        assert {f.col_id for f in snap_u2.active_filters} == {c_cat, c_flag}
+        snap_r2 = engine.redo()
+        assert snap_r2.visible_rows == 2
+        assert [f.col_id for f in snap_r2.active_filters] == [c_cat]
+
+
+def test_delete_sorted_column_prunes_sorts_and_syncs_ui(qtbot, tmp_path: Path) -> None:
+    """Deleting a sorted/filtered column updates `active_sorts`, view order, and MainWindow UI."""
+    p = tmp_path / "sort_del.csv"
+    p.write_text(
+        "id;grp;score\n"
+        "1;B;30\n"
+        "2;A;10\n"
+        "3;B;20\n"
+        "4;A;40\n",
+        encoding="utf-8",
+    )
+    with CsvEngine(temp_root=tmp_path / "tmp") as engine:
+        snap0 = engine.load_csv(CsvImportConfig(path=p, delimiter=";", all_as_text=False))
+        c_id, c_grp, c_score = (c.col_id for c in snap0.columns)
+
+        # (b1) Single sort on `score` -> delete `score` resets view to original order
+        engine.apply_filters_and_sort([], [SortSpec(col_id=c_score, descending=True)])
+        assert engine.fetch_page(0, 4, [c_id])[c_id] == [4, 1, 3, 2]
+        snap_d1 = engine.delete_columns([c_score])
+        assert snap_d1.active_sorts == ()
+        assert snap_d1.view_row_ids_path is None
+        assert engine.fetch_page(0, 4, [c_id])[c_id] == [1, 2, 3, 4]
+
+        # Undo restores `score` & descending sort order
+        engine.undo()
+        assert engine.fetch_page(0, 4, [c_id])[c_id] == [4, 1, 3, 2]
+
+        # (b2) Multi-column sort (grp ASC, score DESC) -> delete `grp` preserves `score DESC`
+        engine.apply_filters_and_sort(
+            [],
+            [
+                SortSpec(col_id=c_grp, descending=False),
+                SortSpec(col_id=c_score, descending=True),
+            ],
+        )
+        assert engine.fetch_page(0, 4, [c_id])[c_id] == [4, 2, 1, 3]
+        snap_d2 = engine.delete_columns([c_grp])
+        assert [s.col_id for s in snap_d2.active_sorts] == [c_score]
+        assert engine.fetch_page(0, 4, [c_id])[c_id] == [4, 1, 3, 2]
+
+        # (b3) UI sync in MainWindow: delete filtered column clears reset-filter UI state
+        engine.undo()
+        win = MainWindow(
+            engine=engine,
+            confirm_unsaved_on_close=False,
+            config_path=tmp_path / "cfg.json",
+        )
+        qtbot.addWidget(win)
+        snap_flt = engine.apply_filters_and_sort(
+            [FilterCondition(col_id=c_grp, op="equals", value="A")], []
+        )
+        win.table_model.set_snapshot(snap_flt)
+        assert win.action_reset_filters.isEnabled() is True
+        assert win.table_model.is_column_filtered(1) is True
+
+        win.table_view.delete_column_at(1)
+        assert win.table_model.snapshot is not None
+        assert win.table_model.snapshot.active_filters == ()
+        assert win.table_model.snapshot.visible_rows == 4
+        assert win.action_reset_filters.isEnabled() is False
+        assert win.reset_filters_button.isVisible() is False
+        assert win.table_model.is_column_filtered(1) is False

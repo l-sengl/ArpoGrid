@@ -21,6 +21,7 @@ from csv_editor.engine.mojibake import (
     MojibakeRepairConfig,
     collect_non_ascii_sample_from_snapshot,
 )
+from csv_editor.engine.operations import reconcile_view_after_column_drop
 from csv_editor.engine.overlay import EditOverlay
 from csv_editor.engine.recipe import RecipeStep, RecipeStepKind
 from csv_editor.engine.temp_store import TempStore
@@ -33,9 +34,11 @@ from csv_editor.engine.types import (
     DateConversionConfig,
     ExpressionMode,
     FilterCondition,
+    ProgressCallback,
     SortSpec,
     TableSnapshot,
     TextTransformMode,
+    noop_progress,
 )
 from csv_editor.i18n import t
 
@@ -146,9 +149,20 @@ def delete_columns_op(
     col_ids: list[str],
     cur_overlay: EditOverlay,
     cur_formulas: dict[str, dict[int, str]],
-    alloc_overlay_version: Callable[[], int],
-) -> tuple[TableSnapshot, EditOverlay | None, dict[str, dict[int, str]] | None, RecipeStep] | None:
-    """Remove columns from the snapshot metadata in O(1)."""
+    temp_store: TempStore,
+    cancel: CancelToken | None = None,
+    progress: ProgressCallback = noop_progress,
+) -> (
+    tuple[
+        TableSnapshot,
+        EditOverlay | None,
+        dict[str, dict[int, str]] | None,
+        RecipeStep,
+        bool,
+    ]
+    | None
+):
+    """Remove columns from the snapshot metadata and reconcile active filters/sorts."""
     remove_set = set(col_ids)
     if not remove_set:
         return None
@@ -166,26 +180,29 @@ def delete_columns_op(
     )
     new_overlay = cur_overlay.without_columns(remove_set)
     cleaned_formulas = drop_formulas_for_columns(cur_formulas, remove_set)
-    if new_overlay is cur_overlay and cleaned_formulas is None:
-        new_snap = replace(
-            snapshot,
-            description=t("engine.csv_engine.delete_cols_desc", count=removed_count),
-            columns=remaining,
-        )
-        return new_snap, None, None, step
+    needs_new_ver = (new_overlay is not cur_overlay) or (cleaned_formulas is not None)
 
-    new_ver = alloc_overlay_version()
-    new_snap = replace(
+    candidate_snap = replace(
         snapshot,
         description=t("engine.csv_engine.delete_cols_desc", count=removed_count),
         columns=remaining,
-        overlay_version=new_ver,
     )
+    reconciled_snap = reconcile_view_after_column_drop(
+        candidate_snap,
+        new_overlay,
+        temp_store,
+        cancel=cancel,
+        progress=progress,
+    )
+    if not needs_new_ver:
+        return reconciled_snap, None, None, step, False
+
     return (
-        new_snap,
+        reconciled_snap,
         new_overlay,
         cleaned_formulas if cleaned_formulas is not None else cur_formulas,
         step,
+        True,
     )
 
 

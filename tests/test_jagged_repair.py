@@ -45,6 +45,7 @@ from csv_editor.engine.types import (
     ImportDiagnostics,
     MemoryMode,
     OperationCancelledError,
+    SortSpec,
 )
 from csv_editor.engine.user_config import UserConfig, load_user_config
 from csv_editor.ui.dialogs.import_wizard import ImportWizardDialog
@@ -946,3 +947,348 @@ def test_import_wizard_jagged_repair_dialog_and_context_menu_ui(
         win.open_collapse_overlong_dialog()
         assert win.table_model.snapshot is not None
         assert len(win.table_model.snapshot.columns) == 6
+
+
+# ---------------------------------------------------------------------------
+# 6. Phase 34b Regression: Filter/Sort on Overhang Column -> Collapse Rows
+# ---------------------------------------------------------------------------
+
+
+def test_phase34b_filter_on_overhang_then_collapse_rows_and_undo_redo(
+    qtbot, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Filtering overhang col `c7` -> Collapse Rows dropping `c6..c8` -> further filter/sort."""
+    cfg = CsvImportConfig(path=FIX_DELIMITERS, delimiter=";", all_as_text=True)
+    with CsvEngine(temp_root=tmp_path / "temp", memory_mode="eco") as engine:
+        snap0 = engine.load_csv(cfg)
+        assert len(snap0.columns) == 9
+        c_id = snap0.columns[0].col_id
+        c_kat = snap0.columns[4].col_id
+        c_oh7 = snap0.columns[7].col_id  # overhang column `c7`
+
+        # (c1) Filter ONLY on overhang col `c7` (not_empty -> 3 rows: 1003, 1007, 1009)
+        snap_f = engine.apply_filters_and_sort(
+            [FilterCondition(col_id=c_oh7, op="not_empty")],
+            [SortSpec(col_id=c_oh7, descending=False)],
+        )
+        assert snap_f.visible_rows == 3
+
+        # Collapse all overlong rows to header width 6 & drop empty overhang columns `c6..c8`
+        snap_col, modified, dropped = engine.collapse_cells_and_shift_left(
+            mode="to_target_width",
+            start_col_idx=2,
+            target_col_count=6,
+            scope="all",
+            joiner=";",
+            drop_empty_overhang_cols=True,
+        )
+        assert modified == 5
+        assert dropped == 3
+        assert len(snap_col.columns) == 6
+        assert snap_col.active_filters == ()
+        assert snap_col.active_sorts == ()
+        assert snap_col.view_row_ids_path is None
+        assert snap_col.visible_rows == 10
+
+        # Subsequent filtering & sorting on remaining columns must NOT raise KeyError
+        snap_after = engine.apply_filters_and_sort(
+            [FilterCondition(col_id=c_kat, op="equals", value="G")],
+            [SortSpec(col_id=c_id, descending=True)],
+        )
+        assert snap_after.visible_rows == 4
+        assert engine.fetch_page(0, 4, [c_id])[c_id] == ["1009", "1007", "1003", "1002"]
+
+        # (d) Undo back to pre-collapse restores `c7`, its filter/sort, and 3 visible rows!
+        engine.undo()  # undo snap_after
+        snap_undone = engine.undo()  # undo collapse
+        assert len(snap_undone.columns) == 9
+        assert [f.col_id for f in snap_undone.active_filters] == [c_oh7]
+        assert [s.col_id for s in snap_undone.active_sorts] == [c_oh7]
+        assert snap_undone.visible_rows == 3
+
+        # Redo re-applies collapse & pruned filters cleanly
+        snap_redone = engine.redo()
+        assert len(snap_redone.columns) == 6
+        assert snap_redone.active_filters == ()
+        assert snap_redone.visible_rows == 10
+
+        # (c2) Combined filter on surviving col (`c_id` starts_with '100') + overhang `c7`
+        engine.undo()  # back to 9 cols
+        snap_combo = engine.apply_filters_and_sort(
+            [
+                FilterCondition(col_id=c_id, op="starts_with", value="100"),
+                FilterCondition(col_id=c_oh7, op="not_empty"),
+            ],
+            [SortSpec(col_id=c_id, descending=True)],
+        )
+        assert snap_combo.visible_rows == 3
+        snap_col2, _m2, dropped2 = engine.collapse_cells_and_shift_left(
+            mode="to_target_width",
+            start_col_idx=2,
+            target_col_count=6,
+            scope="all",
+            joiner=";",
+            drop_empty_overhang_cols=True,
+        )
+        assert dropped2 == 3
+        assert [f.col_id for f in snap_col2.active_filters] == [c_id]
+        assert [s.col_id for s in snap_col2.active_sorts] == [c_id]
+        # Rows 1001..1009 match starts_with("100") (9 rows, sorted descending!)
+        assert snap_col2.visible_rows == 9
+        assert engine.fetch_page(0, 2, [c_id])[c_id] == ["1009", "1008"]
+
+        # (UI) Verify MainWindow status bar & filter controls reset after Collapse Rows
+        engine.undo()  # back to 9 cols with c7 filter
+        win = MainWindow(
+            engine=engine,
+            confirm_unsaved_on_close=False,
+            config_path=tmp_path / "cfg_34b.json",
+        )
+        qtbot.addWidget(win)
+        snap_only_c7 = engine.apply_filters_and_sort(
+            [FilterCondition(col_id=c_oh7, op="not_empty")], []
+        )
+        win.table_model.set_snapshot(snap_only_c7)
+        assert win.action_reset_filters.isEnabled() is True
+
+        sel = win.table_view.selectionModel()
+        assert sel is not None
+        idx_c = win.table_model.index(0, 2)
+        sel.select(QItemSelection(idx_c, idx_c), QItemSelectionModel.SelectionFlag.ClearAndSelect)
+        win.table_view.setCurrentIndex(idx_c)
+
+        def _accept_width_collapse(self_dlg: CollapseOverlongDialog) -> int:
+            self_dlg.radio_target_width.setChecked(True)
+            return int(QDialog.DialogCode.Accepted)
+
+        monkeypatch.setattr(CollapseOverlongDialog, "exec", _accept_width_collapse)
+        win.open_collapse_overlong_dialog()
+
+        assert win.table_model.snapshot is not None
+        assert len(win.table_model.snapshot.columns) == 6
+        assert win.table_model.snapshot.active_filters == ()
+        assert win.table_model.snapshot.visible_rows == 10
+        assert win.action_reset_filters.isEnabled() is False
+        assert win.reset_filters_button.isVisible() is False
+
+        # Triggering a subsequent sort directly via MainWindow must succeed cleanly
+        win.sort_by_column(0, True)
+        qtbot.waitUntil(
+            lambda: win.table_model.snapshot is not None
+            and len(win.table_model.snapshot.active_sorts) == 1
+            and win.table_model.snapshot.active_sorts[0].col_id == c_id,
+            timeout=5000,
+        )
+
+
+# ---------------------------------------------------------------------------
+# 7. Weg 2 Combined M>=N Fallback, Stop-Guards & Newlines-First Strategy
+# ---------------------------------------------------------------------------
+
+
+def test_weg2_auto_combined_delimiter_and_newline_m_ge_n_and_stop_guard(
+    tmp_path: Path,
+) -> None:
+    """Auto mode solves combined delimiter + newline splits even when M >= N, without swallowing."""
+    csv_path = tmp_path / "combined_m_ge_n.csv"
+    csv_path.write_text(
+        "Datum,Vorname,Nachname,Adresse,PLZ,Telefon,Versicherung\n"
+        # M0 = 8 > 7 (2 unquoted commas + 1 unquoted newline in Telefon)
+        "06.09.2026,Hannes,Schulz,Hauptstr. 56, Gebaeude D,40213,0341 9610899, Zentrale\n"
+        "mobil 0176 7796195,Gesetzlich\n"
+        # M0 = 7 == 7 (1 unquoted comma + 1 unquoted newline in Telefon -> anchors fail on row0)
+        "07.09.2026,Clara,Koch,Marktplatz 1, Eingang B,10115,030 5551234\n"
+        "mobil 0170 111222,Privat\n"
+        # Broken M0 = 8 (invalid PLZ 'ABCDE') followed by self-contained overlong Anna Becker:
+        # Stop-Guard MUST prevent swallowing Anna into Max!
+        "08.09.2026,Max,Muster,Weg 1, Block C,ABCDE,040 999,Gesetzlich\n"
+        "09.09.2026,Anna,Becker,Ring 4, Hinterhaus,80331,089 12345,Privat\n"
+        # Intact clean row followed by orphaned short fragment: auto mode stays conservative!
+        "10.09.2026,Tim,Wolf,Allee 7,50667,0221 777,Gesetzlich\n"
+        "verwaiste Zeile\n",
+        encoding="utf-8",
+    )
+
+    import_cfg = CsvImportConfig(path=csv_path, delimiter=",", all_as_text=True)
+    repair_cfg = JaggedRepairConfig(
+        column_rules=(
+            ColumnRepairRule(col_idx=0, anchor_kind="date_time", anchor_param="TT.MM.JJJJ"),
+            ColumnRepairRule(col_idx=3, is_freetext=True),
+            ColumnRepairRule(col_idx=4, anchor_kind="integer"),
+            ColumnRepairRule(col_idx=5, is_freetext=True),
+            ColumnRepairRule(
+                col_idx=6, anchor_kind="value_list", anchor_param="Gesetzlich, Privat"
+            ),
+        ),
+        max_lookahead=5,
+        repair_strategy="auto",
+    )
+
+    prev = preview_jagged_repair(import_cfg, repair_cfg)
+    assert prev.summary.clean_count == 1  # Tim Wolf
+    assert prev.summary.repaired_count == 3  # Hannes, Clara, Anna
+    assert prev.summary.ambiguous_count == 0
+    assert prev.summary.unresolved_count == 2  # Max (bad PLZ) + orphaned fragment
+
+    with CsvEngine(temp_root=tmp_path / "temp") as engine:
+        snap, summary = engine.load_csv_repaired(import_cfg, repair_cfg)
+        assert summary.repaired_count == 3
+        assert summary.unresolved_count == 2
+        assert snap.total_rows == 6
+        rows = _fetch_all_rows(engine)
+        assert rows[0][:7] == [
+            "06.09.2026",
+            "Hannes",
+            "Schulz",
+            "Hauptstr. 56, Gebaeude D",
+            "40213",
+            "0341 9610899, Zentrale\nmobil 0176 7796195",
+            "Gesetzlich",
+        ]
+        assert rows[1][:7] == [
+            "07.09.2026",
+            "Clara",
+            "Koch",
+            "Marktplatz 1, Eingang B",
+            "10115",
+            "030 5551234\nmobil 0170 111222",
+            "Privat",
+        ]
+        # Row 2 (Max) remained honestly unresolved without swallowing Anna
+        assert rows[2][1] == "Max"
+        assert rows[2][5] == "ABCDE"
+        # Row 3 (Anna) was cleanly repaired on her own
+        assert rows[3][:7] == [
+            "09.09.2026",
+            "Anna",
+            "Becker",
+            "Ring 4, Hinterhaus",
+            "80331",
+            "089 12345",
+            "Privat",
+        ]
+        # Row 4 (Tim) remained clean; Row 5 remained orphaned
+        assert rows[4][:7] == [
+            "10.09.2026",
+            "Tim",
+            "Wolf",
+            "Allee 7",
+            "50667",
+            "0221 777",
+            "Gesetzlich",
+        ]
+        assert rows[5][0] == "verwaiste Zeile"
+
+
+def test_weg2_newlines_first_trailing_freetext_and_typo_col0_protection(
+    tmp_path: Path,
+) -> None:
+    """Newlines-first merges trailing free-text continuations while guarding bad-date full rows."""
+    csv_path = tmp_path / "trailing_ft.csv"
+    csv_path.write_text(
+        "Datum;Vorname;PLZ;Notiz\n"
+        # Intact M==4 line followed by 2 wrapped continuation lines in trailing free-text Notiz
+        "06.09.2026;Hannes;40213;Zeile 1\n"
+        "Zeile 2\n"
+        "Zeile 3\n"
+        # Clean Anna followed by full-width Max with typo in Datum (06.99.2026, valid PLZ 80331):
+        # MUST NOT swallow Max into Anna's Notiz!
+        "07.09.2026;Anna;10115;OK\n"
+        "06.99.2026;Max;80331;Hallo\n"
+        "08.09.2026;Lea;50667;Fertig\n",
+        encoding="utf-8",
+    )
+
+    import_cfg = CsvImportConfig(path=csv_path, delimiter=";", all_as_text=True)
+    rules = (
+        ColumnRepairRule(col_idx=0, anchor_kind="date_time", anchor_param="TT.MM.JJJJ"),
+        ColumnRepairRule(col_idx=2, anchor_kind="integer"),
+        ColumnRepairRule(col_idx=3, is_freetext=True),
+    )
+
+    # 1. Conservative auto mode leaves Hannes intact and flags wrapped lines as unresolved
+    prev_auto = preview_jagged_repair(
+        import_cfg, JaggedRepairConfig(column_rules=rules, repair_strategy="auto")
+    )
+    assert prev_auto.summary.clean_count == 3  # Hannes, Anna, Lea
+    assert prev_auto.summary.repaired_count == 0
+    assert prev_auto.summary.unresolved_count == 3  # Zeile 2, Zeile 3, Max
+
+    # 2. Newlines-first mode bundles Zeile 1..3 into Hannes, while keeping Anna & Max separate!
+    cfg_nf = JaggedRepairConfig(
+        column_rules=rules, max_lookahead=5, repair_strategy="newlines_first"
+    )
+    prev_nf = preview_jagged_repair(import_cfg, cfg_nf)
+    assert prev_nf.summary.repaired_count == 1  # Hannes (3 lines joined)
+    assert prev_nf.summary.clean_count == 2  # Anna, Lea
+    assert prev_nf.summary.unresolved_count == 1  # Max (bad Datum)
+
+    with CsvEngine(temp_root=tmp_path / "temp") as engine:
+        snap, summary = engine.load_csv_repaired(import_cfg, cfg_nf)
+        assert summary.repaired_count == 1
+        assert summary.unresolved_count == 1
+        assert snap.total_rows == 4
+        rows = _fetch_all_rows(engine)
+        assert rows[0] == ["06.09.2026", "Hannes", "40213", "Zeile 1\nZeile 2\nZeile 3"]
+        assert rows[1] == ["07.09.2026", "Anna", "10115", "OK"]
+        assert rows[2] == ["06.99.2026", "Max", "80331", "Hallo"]
+        assert rows[3] == ["08.09.2026", "Lea", "50667", "Fertig"]
+
+    # 3. Programmatic fallback: newlines_first without any Column 1 anchor degrades safely to auto
+    rules_no_col0 = (
+        ColumnRepairRule(col_idx=2, anchor_kind="integer"),
+        ColumnRepairRule(col_idx=3, is_freetext=True),
+    )
+    prev_fallback = preview_jagged_repair(
+        import_cfg, JaggedRepairConfig(column_rules=rules_no_col0, repair_strategy="newlines_first")
+    )
+    assert prev_fallback.summary.clean_count == 4
+    assert prev_fallback.summary.repaired_count == 0
+    assert prev_fallback.summary.unresolved_count == 2
+
+
+def test_weg2_dialog_strategy_combo_gated_on_col0_anchor(qtbot, tmp_path: Path) -> None:
+    """'Line breaks first' strategy in JaggedRepairDialog is enabled only with a Column 1 anchor."""
+    csv_path = tmp_path / "dlg_strat.csv"
+    csv_path.write_text(
+        "Datum;Vorname;PLZ;Notiz\n"
+        "06.09.2026;Hannes;40213;Erste Zeile\n"
+        "Zweite Zeile\n"
+        "07.09.2026;Anna;10115;OK\n",
+        encoding="utf-8",
+    )
+    import_cfg = CsvImportConfig(path=csv_path, delimiter=";", all_as_text=True)
+
+    dlg = JaggedRepairDialog(import_cfg)
+    qtbot.addWidget(dlg)
+
+    # Without Column 1 anchor: strategy selector is disabled and fixed to 'auto'
+    assert dlg.strategy_combo.isEnabled() is False
+    assert dlg.strategy_combo.currentData() == "auto"
+    assert dlg.get_repair_config().repair_strategy == "auto"
+
+    # Setting anchors on OTHER columns does NOT enable the strategy selector
+    dlg.set_column_rule(2, anchor_kind="integer", refresh=False)
+    dlg.set_column_rule(3, is_freetext=True, refresh=True)
+    assert dlg.strategy_combo.isEnabled() is False
+    assert dlg.get_repair_config().repair_strategy == "auto"
+
+    # Setting ANY anchor on Column 1 unlocks the strategy selector
+    dlg.set_column_rule(0, anchor_kind="date_time", anchor_param="TT.MM.JJJJ", refresh=True)
+    assert dlg.strategy_combo.isEnabled() is True
+    assert dlg.last_preview is not None
+    assert dlg.last_preview.summary.repaired_count == 0
+    assert dlg.last_preview.summary.unresolved_count == 1
+
+    # Switching to 'newlines_first' immediately resolves the trailing free-text continuation
+    dlg.set_repair_strategy("newlines_first", refresh=True)
+    assert dlg.get_repair_config().repair_strategy == "newlines_first"
+    assert dlg.last_preview is not None
+    assert dlg.last_preview.summary.repaired_count == 1
+    assert dlg.last_preview.summary.unresolved_count == 0
+
+    # Clearing Column 1 anchor resets strategy back to 'auto' and disables selector again
+    dlg.set_column_rule(0, anchor_kind="none", refresh=True)
+    assert dlg.strategy_combo.isEnabled() is False
+    assert dlg.strategy_combo.currentData() == "auto"
+    assert dlg.get_repair_config().repair_strategy == "auto"

@@ -673,17 +673,14 @@ class CsvEngine:
             return self._push_snapshot(new_snap, recipe_steps=[step])
 
     def delete_columns(self, col_ids: list[str]) -> TableSnapshot:
-        with self._lock:
-            snap = self.current_snapshot
-            res = _columns.delete_columns_op(
-                snap, col_ids, self._get_overlay_for(snap),
-                self._get_formulas_for(snap), self._alloc_overlay_version,
-            )
+        with self._pin_snapshot_with_formulas() as (snap, cur_ov, cur_f):
+            res = _columns.delete_columns_op(snap, col_ids, cur_ov, cur_f, self._temp_store)
             if res is None:
                 return snap
-            new_snap, new_ov, new_f, step = res
-            return self._push_snapshot(
-                new_snap, overlay=new_ov, formulas=new_f, recipe_steps=[step]
+            tpl, new_ov, new_f, step, needs_ver = res
+            return self._commit_with_overlay(
+                tpl, source_snapshot=snap, overlay=new_ov, formulas=new_f,
+                recipe_steps=[step], alloc_version=needs_ver,
             )
 
     def reorder_columns(self, col_ids: list[str]) -> TableSnapshot:
@@ -1107,11 +1104,10 @@ class CsvEngine:
             )
             if res is None:
                 return snap, 0, 0
-            cols, new_ov, new_f, desc, modified, dropped = res
+            tpl, new_ov, new_f, modified, dropped = res
             return (
                 self._commit_with_overlay(
-                    snap, source_snapshot=snap, description=desc, columns=cols,
-                    overlay=new_ov, formulas=new_f,
+                    tpl, source_snapshot=snap, overlay=new_ov, formulas=new_f,
                 ),
                 modified, dropped,
             )

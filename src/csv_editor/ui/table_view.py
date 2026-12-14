@@ -1066,6 +1066,8 @@ class SpreadsheetTableView(QTableView):
         if self._frozen_column_count > data_cols:
             self._frozen_column_count = data_cols
         self._sync_frozen_columns()
+        self._main_header.viewport().update()
+        self._frozen_header.viewport().update()
 
     def _sync_frozen_columns(self) -> None:
         model = self.model()
@@ -2417,9 +2419,24 @@ class SpreadsheetTableView(QTableView):
         engine = self._get_engine()
         if model is None or engine is None or model.snapshot is None:
             return
-        if not (0 <= col_idx < len(model.snapshot.columns)):
+        snap0 = model.snapshot
+        if not (0 <= col_idx < len(snap0.columns)):
             return
-        col_id = model.snapshot.columns[col_idx].col_id
+        col_id = snap0.columns[col_idx].col_id
+        dropped_filtered_or_sorted = any(f.col_id == col_id for f in snap0.active_filters) or any(
+            s.col_id == col_id for s in snap0.active_sorts
+        )
+        has_other_rules = any(f.col_id != col_id for f in snap0.active_filters) or any(
+            s.col_id != col_id for s in snap0.active_sorts
+        )
+        if dropped_filtered_or_sorted and has_other_rules:
+            self._execute_engine_op(
+                title=t("table.menu_delete_col"),
+                message=t("tasks.filter_sort_init"),
+                estimated_cells=snap0.total_rows,
+                fn=lambda _cancel, _progress: engine.delete_columns([col_id]),
+            )
+            return
         snap = engine.delete_columns([col_id])
         self._apply_snapshot_to_model(snap)
 

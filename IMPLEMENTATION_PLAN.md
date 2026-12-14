@@ -2223,6 +2223,45 @@ Aufgabe – Implementiere Phase 34 (Batch-1+-Jagged-Fix, Warn-Popup, Grid-Repara
 
 ---
 
+### Phase 34b (Bugfix, ~1–1,5 h): Verwaiste `active_filters` / `active_sorts` beim Löschen von Spalten (z. B. nach „Reihen einkürzen / Collapse Rows“)
+
+* **Fehlerbild & bestätigte Ursache:**
+  * Wird eine Spalte gelöscht, auf der zuvor ein **Filter** oder eine **Sortierung** aktiv war — z. B. im typischen Jagged-Rows-Workflow *Filter auf Überhang-Spalte `c7` → Reihen einkürzen (+ leere Überhang-Spalten entfernen) → erneut filtern/sortieren* —, wirft `apply_filters_and_sort_op()` (`src/csv_editor/engine/operations.py:320`) `KeyError: "Unknown filter column id: 'c7'"`.
+  * **Ursache im Code:** `delete_columns_op()` in `src/csv_editor/engine/_columns.py` entfernt gelöschte Spalten zwar aus `snapshot.columns`, `EditOverlay` und Formeln, **bereinigt aber weder `snapshot.active_filters` noch `snapshot.active_sorts`** — und ebenso bei automatischem Entfernen leerer Überhang-Spalten in `src/csv_editor/engine/jagged_repair.py`!
+
+* **Lösungsdesign & Teilpakete:**
+  1. **Filter-/Sort-Bereinigung bei jeder Spaltenlöschung (`_columns.py`, `csv_engine.py`, `jagged_repair.py`):**
+     * Wenn eine Spalte (über `delete_columns_op()` oder beim Entfernen leerer Überhang-Spalten nach Collapse-Rows) entfernt wird:
+       * Alle Einträge in `active_filters` und `active_sorts`, deren `col_id` gelöscht wurde, aus dem Snapshot entfernen.
+       * Falls dadurch **alle** Filter & Sortierungen entfallen: `view_row_ids_path = None` und `visible_rows = snapshot.total_rows` setzen (alle Zeilen wieder sichtbar, 0 ms I/O).
+       * Falls noch **weitere** Filter/Sortierungen auf anderen, weiterhin existierenden Spalten aktiv sind: Ansicht sauber mit den verbleibenden Filtern/Sortierungen neu berechnen (oder defensiv nur über gültige `col_ids` filtern), damit `visible_rows` und `view_row_ids_path` jederzeit konsistent bleiben.
+     * In `tests/test_engine_invariants.py` zusätzlich die Invariante ergänzen: *Jede `col_id` in `snapshot.active_filters` und `snapshot.active_sorts` MUSS in `{c.col_id for c in snapshot.columns}` existieren.*
+  2. **UI-Aktualisierung (`main_window.py`):**
+     * Sicherstellen, dass nach `delete_columns` / Collapse-Rows die Filter-Statusanzeige / Spaltenkopf-Indikatoren und die „Filter löschen“-Aktion mit dem bereinigten Snapshot synchron sind.
+
+* **Akzeptanzkriterien:**
+  1. Löschen einer gefilterten oder sortierten Spalte (sowohl manuell via `delete_columns()` als auch beim Entfernen leerer Überhang-Spalten durch Collapse-Rows) erzeugt niemals mehr `KeyError: "Unknown filter column id: ..."`.
+  2. Nachfolgende Filter-, Sortier-, Export- und Undo/Redo-Operationen funktionieren fehlerfrei; nach Undo wird auch der frühere Filter-/Sort-Zustand samt gelöschter Spalte konsistent wiederhergestellt.
+  3. Die Snapshot-Invariante (`active_filters` / `active_sorts` verweisen nur auf existierende Spalten) ist in `tests/test_engine_invariants.py` verankert; neue Regressions-Tests sowie `pytest` und `ruff check .` laufen grün.
+
+#### Copy-Paste-Prompt für Phase 34b (Bugfix: Verwaiste Filter/Sortierungen bei Spaltenlöschung)
+```text
+Kontext: Lies zuerst `AGENTS.md` und `IMPLEMENTATION_PLAN.md` (Abschnitt 5, Phase 34b) sowie `src/csv_editor/engine/_columns.py` (`delete_columns_op`), `src/csv_editor/engine/jagged_repair.py`, `src/csv_editor/engine/csv_engine.py` (`delete_columns`), `src/csv_editor/engine/operations.py` und `tests/test_engine_invariants.py`.
+WICHTIG: Benenne KEINE bestehenden öffentlichen Klassen, Felder oder Methodensignaturen in `types.py` oder `csv_engine.py` um!
+
+Aufgabe – Behebe Phase 34b (Bug `Unknown filter column id` beim Löschen gefilterter/sortierter Spalten & nach Collapse-Rows):
+
+1. Engine (`_columns.py`, `csv_engine.py`, `jagged_repair.py`):
+   - Entferne bei jeder Spaltenlöschung (manuell und beim automatischen Entfernen leerer Überhang-Spalten in `jagged_repair.py`) alle betroffenen Einträge aus `active_filters` und `active_sorts`.
+   - Aktualisiere `view_row_ids_path` / `visible_rows` konsistent (wenn keine Filter/Sortierungen übrig bleiben -> `view_row_ids_path=None`, `visible_rows=total_rows`; wenn noch andere Filter/Sortierungen aktiv sind -> Ansicht mit den verbleibenden Regeln sauber neu berechnen).
+
+2. Invariante & Tests (`tests/test_engine_invariants.py`, `tests/test_jagged_repair.py`, `tests/test_column_ops_and_context_menu.py`):
+   - Ergänze in `_assert_engine_invariants` die Prüfung, dass alle `col_id`s in `active_filters` und `active_sorts` in `snapshot.columns` existieren.
+   - Schreibe Regressions-Tests für: (a) Spalte mit aktivem Filter löschen + erneut filtern/sortieren, (b) Spalte mit aktiver Sortierung löschen, (c) Filter auf Überhang-Spalte `c7` -> Collapse-Rows mit Entfernen leerer Überhang-Spalten -> weiter filtern/sortieren, (d) Undo/Redo danach. Führe `pytest` und `ruff check .` aus, bis alles grün ist.
+```
+
+---
+
 ### Phase 35 (Multi-Format-Importer Basis & Tabellenkalkulation, ~1–2 Tage): `.xlsx`, `.xls`, `.xlsb` & `.ods` (Excel & LibreOffice Calc)
 
 * **Motivation & Ausgangslage:**
@@ -2239,16 +2278,18 @@ Aufgabe – Implementiere Phase 34 (Batch-1+-Jagged-Fix, Warn-Popup, Grid-Repara
      * Streaming-/Chunk-Verarbeitung in `BATCH_SIZE = 65_536`-Blöcken inkl. `CancelToken`, `ProgressCallback` und vollem Respekt für `all_as_text`, `has_header`, `skip_rows`, `trim_whitespace` und Spaltentyp-Overrides (`column_types`).
      * Korrekter Umgang mit Excel-/Calc-Spezifika: Sheet-Auswahl (Default: erstes nicht-leeres Sheet), Datums-/Zeitwerte (ISO-Format / `import_date_target_format`), führende Nullen in Textzellen, leere Randzeilen/-spalten, Jagged Rows und gekürzte/versteckte Fehlerwerte (`#N/A`, `#DIV/0!`) ohne Absturz.
      * Klare Fehlermeldung bei passwortgeschützten oder nicht-tabellarischen/beschädigten Dateien.
-  3. **Import-Assistent & Datei-Dialog (`import_wizard.py`, `main_window.py`, `locales/*.json`):**
+  3. **Import-Assistent, Datei-Dialog & persistenter „Zuletzt geöffnet“-Ordner (`import_wizard.py`, `main_window.py`, `locales/*.json`):**
      * Datei-Öffnen-Dialog & Drag-and-Drop um `.xlsx`, `.xls`, `.xlsb`, `.ods` erweitern.
+     * **Persistenter Öffnen-Ordner über Neustarts hinweg:** `MainWindow._last_open_dir` wird beim Öffnen einer Datei persistent gespeichert (z. B. über `QSettings`, analog zur UI-Sprache) und beim nächsten App-Start wieder geladen, sodass *„Datei → Öffnen“* direkt im zuletzt mit PolarsGrid genutzten Ordner startet (mit sauberem Fallback auf `Path.home()`, falls der Ordner inzwischen nicht mehr existiert).
      * Im `ImportWizardDialog` CSV-spezifische Felder (Trennzeichen, Encoding, Quote, EOL) bei Spreadsheet-Dateien sauber ausblenden und stattdessen ein **Arbeitsblatt-Dropdown („Tabelle / Sheet“)** mit sofortiger Live-Vorschau einblenden; gemeinsame Optionen (`has_header`, `skip_rows`, `all_as_text`, `trim_whitespace`, Spaltentyp-Dropdowns) bleiben unverändert nutzbar.
 
 * **Akzeptanzkriterien:**
   1. `.xlsx`, `.xls`, `.xlsb` und `.ods` lassen sich über den Öffnen-Dialog und Drag-and-Drop laden, inklusive Arbeitsblatt-Auswahl mit Live-Vorschau im `ImportWizardDialog`.
   2. Alle Daten werden blockweise (`BATCH_SIZE = 65_536`) über `TempStore` (RAM-First + LZ4-Spill, niemals direktes `pa.OSFile`/`pa.ipc` außerhalb von `temp_store.py`) eingelesen; `all_as_text=True` erhält führende Nullen.
   3. „Speichern“ überschreibt niemals die Original-`.xlsx`/`.xls`/`.xlsb`/`.ods`-Datei, sondern bietet sauber den CSV-Export (`<stem>.csv`) an.
-  4. Bestehende öffentliche Signaturen in `types.py` und `csv_engine.py` bleiben unverändert (`engine/` `PySide6`-frei, `ui/` `pyarrow`-frei); `locales/de.json` und `locales/en.json` sind 1:1 synchron.
-  5. Automatisierte Engine- und `pytest-qt`-Tests (Multi-Sheet-`.xlsx`/`.ods`/`.xls`/`.xlsb`, Datums-/Zahlen-/Textzellen, `all_as_text`, Speichern-Schutz, Fehlerfälle) sowie `pytest` und `ruff check .` laufen grün.
+  4. *„Datei → Öffnen“* merkt sich den Ordner der zuletzt mit PolarsGrid geöffneten Datei persistent über App-Neustarts hinweg (inkl. sicherem Fallback auf `Path.home()`, wenn der Ordner gelöscht/verschoben wurde).
+  5. Bestehende öffentliche Signaturen in `types.py` und `csv_engine.py` bleiben unverändert (`engine/` `PySide6`-frei, `ui/` `pyarrow`-frei); `locales/de.json` und `locales/en.json` sind 1:1 synchron.
+  6. Automatisierte Engine- und `pytest-qt`-Tests (Multi-Sheet-`.xlsx`/`.ods`/`.xls`/`.xlsb`, Datums-/Zahlen-/Textzellen, `all_as_text`, Speichern-Schutz, persistenter Öffnen-Ordner inkl. Fallback, Fehlerfälle) sowie `pytest` und `ruff check .` laufen grün.
 
 #### Copy-Paste-Prompt für Phase 35 (Multi-Format-Basis + `.xlsx`/`.xls`/`.xlsb`/`.ods`)
 ```text
@@ -2262,12 +2303,13 @@ Aufgabe – Implementiere Phase 35 (Multi-Format-Importer-Grundlage & Tabellenka
    - Erstelle eine saubere, erweiterbare Importer-Schicht unter `src/csv_editor/engine/importers/` (Format-Erkennung + `spreadsheet.py`), die `.xlsx`, `.xls`, `.xlsb` und `.ods` mit Sheet-Liste, 100-Zeilen-Vorschau und 65k-Batch-Streaming in den `TempStore` einliest (`CancelToken`, `ProgressCallback`, `all_as_text`, `has_header`, `skip_rows`, `trim_whitespace`, `column_types`).
    - Ergänze abwärtskompatible optionale Felder in `CsvImportConfig` / `SniffResult` (z. B. `source_format`, `sheet_name`, `available_sheets`).
 
-2. UI & Quellformat-Schutz (`import_wizard.py`, `main_window.py`, `locales/de.json`, `locales/en.json`):
+2. UI, Quellformat-Schutz & persistenter Öffnen-Ordner (`import_wizard.py`, `main_window.py`, `locales/de.json`, `locales/en.json`):
    - Erweitere Datei-Filter und Drag-and-Drop um `.xlsx`, `.xls`, `.xlsb`, `.ods`.
+   - Persistiere `MainWindow._last_open_dir` über Neustarts hinweg (z. B. via `QSettings`, mit Fallback auf `Path.home()`, falls der Ordner nicht mehr existiert), sodass „Öffnen“ immer im zuletzt mit der App genutzten Ordner startet.
    - Zeige im `ImportWizardDialog` für Spreadsheets die Sheet-Auswahl statt CSV-Dialektfeldern mit sofortiger Live-Vorschau.
    - Schütze importierte Nicht-CSV-Dateien vor direktem Überschreiben („Speichern“ -> „Speichern unter“ als `<name>.csv`).
 
-3. Schreibe umfassende Tests (generierte Testdateien für `.xlsx`, `.ods` sowie gemockte/echte `.xls`/`.xlsb`-Tests, Multi-Sheet, `all_as_text`, Save-As-Schutz, UI-Wizard) und führe `pytest` sowie `ruff check .` aus, bis alles grün ist.
+3. Schreibe umfassende Tests (generierte Testdateien für `.xlsx`, `.ods` sowie gemockte/echte `.xls`/`.xlsb`-Tests, Multi-Sheet, `all_as_text`, Save-As-Schutz, persistenter Öffnen-Ordner inkl. Fallback, UI-Wizard) und führe `pytest` sowie `ruff check .` aus, bis alles grün ist.
 ```
 
 ---

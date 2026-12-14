@@ -42,6 +42,7 @@ from csv_editor.engine.exporter import (
     read_row_ids_slice,
 )
 from csv_editor.engine.importer import import_row_iterator_to_ipc, open_raw_csv_rows
+from csv_editor.engine.operations import reconcile_view_after_column_drop
 from csv_editor.engine.overlay import EditOverlay, promote_oversized_columns
 from csv_editor.engine.temp_store import TempStore
 from csv_editor.engine.types import (
@@ -71,6 +72,7 @@ AnchorRuleKind = Literal[
     "regex",
 ]
 AmbiguityPolicy = Literal["leave_unchanged", "first_match"]
+RepairStrategy = Literal["auto", "newlines_first"]
 RepairStatus = Literal["clean", "repaired", "ambiguous", "unresolved"]
 CollapseMode = Literal["selection", "to_target_width"]
 CollapseScope = Literal["selected", "visible", "all"]
@@ -96,6 +98,7 @@ class JaggedRepairConfig:
     max_lookahead: int = 5
     ambiguity_policy: AmbiguityPolicy = "leave_unchanged"
     expected_col_count: int | None = None
+    repair_strategy: RepairStrategy = "auto"
 
 
 @dataclass(frozen=True, slots=True)
@@ -546,6 +549,223 @@ def _read_header_and_initial_rows(
     return [], line_no + 1, []
 
 
+def _is_standalone_next_record(
+    nxt_row: list[str],
+    compiled_rules: Sequence[_CompiledRule],
+    freetext_cols: tuple[int, ...],
+    *,
+    has_any_anchor: bool,
+    joiner: str,
+    trim: bool,
+) -> bool:
+    """Return True if `nxt_row` looks like an intact or self-contained new record."""
+    n_cols = len(compiled_rules)
+    m_nxt = len(nxt_row)
+    if m_nxt == n_cols:
+        if (
+            has_any_anchor
+            and _first_anchor_failure(nxt_row, compiled_rules, trim=trim, strict_empty=False)
+            is None
+        ):
+            return True
+    elif m_nxt > n_cols:
+        if (
+            has_any_anchor
+            and freetext_cols
+            and _solve_delimiter_excess(
+                nxt_row,
+                frozenset(),
+                compiled_rules,
+                freetext_cols,
+                joiner=joiner,
+                trim=trim,
+                max_solutions=1,
+            )
+        ):
+            return True
+    if m_nxt >= n_cols and compiled_rules:
+        col0 = compiled_rules[0]
+        if (
+            col0.pattern is not None
+            and col0.anchor_kind != "not_empty"
+            and nxt_row
+            and _cell_matches_rule(nxt_row[0], col0, trim=trim, strict_empty=True)
+        ):
+            return True
+    return False
+
+
+def _matches_col0_start_anchor(
+    row: Sequence[str],
+    col0_rule: _CompiledRule,
+    *,
+    trim: bool,
+) -> bool:
+    """Return True if `row` starts with a non-empty value matching the Column 1 anchor."""
+    if col0_rule.pattern is None or not row:
+        return False
+    first = row[0].strip() if trim else row[0]
+    if first == "":
+        return False
+    return bool(col0_rule.pattern.match(first))
+
+
+def _looks_like_full_row_with_bad_col0(
+    nxt_row: Sequence[str],
+    compiled_rules: Sequence[_CompiledRule],
+    *,
+    trim: bool,
+) -> bool:
+    """Return True if `nxt_row` has exact width `N` and passes every anchor after Column 1."""
+    if len(nxt_row) != len(compiled_rules) or len(compiled_rules) <= 1:
+        return False
+    has_later_anchor = False
+    for idx in range(1, len(compiled_rules)):
+        rule = compiled_rules[idx]
+        if rule.pattern is None:
+            continue
+        has_later_anchor = True
+        if not _cell_matches_rule(nxt_row[idx], rule, trim=trim, strict_empty=False):
+            return False
+    return has_later_anchor
+
+
+def _try_lookahead_merge(
+    buf: deque[tuple[int, list[str]]],
+    compiled_rules: Sequence[_CompiledRule],
+    freetext_cols: tuple[int, ...],
+    *,
+    has_any_anchor: bool,
+    joiner: str,
+    lookahead_cap: int,
+    trim: bool,
+) -> tuple[RepairStatus | None, list[list[str]], int, list[tuple[str, ...]], int]:
+    """Try merging `buf[0]` with `1..max_k` following rows via unquoted `\\n`."""
+    n_cols = len(compiled_rules)
+    _line0, row0 = buf[0]
+    if not freetext_cols or lookahead_cap <= 0 or len(buf) <= 1:
+        return None, [], 0, [tuple(row0)], 0
+
+    combined: list[str] = list(row0) if row0 else [""]
+    break_positions: set[int] = set()
+    consumed_raw: list[tuple[str, ...]] = [tuple(row0)]
+
+    max_k = min(lookahead_cap, len(buf) - 1)
+    for k_lines in range(1, max_k + 1):
+        _nxt_line, nxt_row = buf[k_lines]
+        if _is_standalone_next_record(
+            nxt_row,
+            compiled_rules,
+            freetext_cols,
+            has_any_anchor=has_any_anchor,
+            joiner=joiner,
+            trim=trim,
+        ):
+            break
+
+        eff_next = nxt_row if nxt_row else [""]
+        break_pos = len(combined) - 1
+        break_positions.add(break_pos)
+        combined[-1] = f"{combined[-1]}\n{eff_next[0]}"
+        if len(eff_next) > 1:
+            combined.extend(eff_next[1:])
+        consumed_raw.append(tuple(nxt_row))
+
+        if len(combined) < n_cols:
+            continue
+
+        sols = _solve_delimiter_excess(
+            combined,
+            frozenset(break_positions),
+            compiled_rules,
+            freetext_cols,
+            joiner=joiner,
+            trim=trim,
+        )
+        excess = len(combined) - n_cols
+        if len(sols) == 1:
+            return "repaired", sols, k_lines, consumed_raw, excess
+        if len(sols) > 1:
+            return "ambiguous", sols, k_lines, consumed_raw, excess
+
+    return None, [], 0, consumed_raw, 0
+
+
+def _try_newlines_first_merge(
+    buf: deque[tuple[int, list[str]]],
+    compiled_rules: Sequence[_CompiledRule],
+    freetext_cols: tuple[int, ...],
+    *,
+    has_any_anchor: bool,
+    joiner: str,
+    lookahead_cap: int,
+    trim: bool,
+) -> tuple[RepairStatus | None, list[list[str]], int, list[tuple[str, ...]], int]:
+    """Bundle continuation lines not matching Column 1's anchor before solving delimiters."""
+    n_cols = len(compiled_rules)
+    _line0, row0 = buf[0]
+    if (
+        not compiled_rules
+        or compiled_rules[0].pattern is None
+        or not freetext_cols
+        or lookahead_cap <= 0
+        or len(buf) <= 1
+    ):
+        return None, [], 0, [tuple(row0)], 0
+
+    col0_rule = compiled_rules[0]
+    combined: list[str] = list(row0) if row0 else [""]
+    break_positions: set[int] = set()
+    consumed_raw: list[tuple[str, ...]] = [tuple(row0)]
+    prefixes: list[tuple[list[str], frozenset[int], int, list[tuple[str, ...]]]] = []
+
+    max_k = min(lookahead_cap, len(buf) - 1)
+    for k_lines in range(1, max_k + 1):
+        _nxt_line, nxt_row = buf[k_lines]
+        if _matches_col0_start_anchor(nxt_row, col0_rule, trim=trim):
+            break
+        if _is_standalone_next_record(
+            nxt_row,
+            compiled_rules,
+            freetext_cols,
+            has_any_anchor=has_any_anchor,
+            joiner=joiner,
+            trim=trim,
+        ):
+            break
+        if _looks_like_full_row_with_bad_col0(nxt_row, compiled_rules, trim=trim):
+            break
+
+        eff_next = nxt_row if nxt_row else [""]
+        break_pos = len(combined) - 1
+        break_positions.add(break_pos)
+        combined[-1] = f"{combined[-1]}\n{eff_next[0]}"
+        if len(eff_next) > 1:
+            combined.extend(eff_next[1:])
+        consumed_raw.append(tuple(nxt_row))
+        prefixes.append((list(combined), frozenset(break_positions), k_lines, list(consumed_raw)))
+
+    # Prefer the longest valid continuation bundle (handles multi-line trailing free-text cleanly)
+    for cand_combined, cand_breaks, k_lines, cand_raw in reversed(prefixes):
+        if len(cand_combined) < n_cols:
+            continue
+        sols = _solve_delimiter_excess(
+            cand_combined,
+            cand_breaks,
+            compiled_rules,
+            freetext_cols,
+            joiner=joiner,
+            trim=trim,
+        )
+        excess = len(cand_combined) - n_cols
+        if len(sols) == 1:
+            return "repaired", sols, k_lines, cand_raw, excess
+        if len(sols) > 1:
+            return "ambiguous", sols, k_lines, cand_raw, excess
+
+    return None, [], 0, [tuple(row0)], 0
+
+
 def _stream_solve_rows(
     reader: Iterator[list[str]],
     initial_buffered: Sequence[tuple[int, list[str]]],
@@ -557,11 +777,17 @@ def _stream_solve_rows(
     max_lookahead: int,
     ambiguity_policy: AmbiguityPolicy,
     trim: bool,
+    repair_strategy: RepairStrategy = "auto",
     cancel: CancelToken | None = None,
 ) -> Iterator[tuple[RepairStatus, list[str], JaggedPreviewItem | None, int]]:
     """Yield `(status, output_row, preview_item_if_problem, raw_lines_consumed)` per output row."""
     n_cols = len(compiled_rules)
     has_any_anchor = any(r.pattern is not None for r in compiled_rules)
+    use_newlines_first = (
+        repair_strategy == "newlines_first"
+        and bool(compiled_rules)
+        and compiled_rules[0].pattern is not None
+    )
     lookahead_cap = max(0, int(max_lookahead))
     buf: deque[tuple[int, list[str]]] = deque(initial_buffered)
     cur_line = next_line_no
@@ -579,6 +805,58 @@ def _stream_solve_rows(
             buf.append((cur_line, nxt))
             cur_line += 1
 
+    def _emit_merged_outcome(
+        line_no: int,
+        row0: list[str],
+        status: RepairStatus,
+        sols: list[list[str]],
+        k_lines: int,
+        consumed_raw: list[tuple[str, ...]],
+        excess: int,
+    ) -> tuple[RepairStatus, list[str], JaggedPreviewItem, int]:
+        if status == "repaired":
+            for _ in range(k_lines + 1):
+                buf.popleft()
+            _fill_buffer()
+            reason = (
+                t("engine.jagged.reason_repaired_combined", lines=k_lines + 1, extra=excess)
+                if excess > 0
+                else t("engine.jagged.reason_repaired_newline", lines=k_lines + 1)
+            )
+            item = JaggedPreviewItem(
+                source_line=line_no,
+                lines_consumed=k_lines + 1,
+                status="repaired",
+                raw_rows=tuple(consumed_raw),
+                repaired_row=tuple(sols[0]),
+                candidate_count=1,
+                reason=reason,
+            )
+            return ("repaired", sols[0], item, k_lines + 1)
+
+        if ambiguity_policy == "first_match":
+            for _ in range(k_lines + 1):
+                buf.popleft()
+            _fill_buffer()
+            out_row = sols[0]
+            consumed_cnt = k_lines + 1
+        else:
+            buf.popleft()
+            _fill_buffer()
+            out_row = row0
+            consumed_cnt = 1
+        item = JaggedPreviewItem(
+            source_line=line_no,
+            lines_consumed=consumed_cnt,
+            status="ambiguous",
+            raw_rows=tuple(consumed_raw),
+            repaired_row=(tuple(sols[0]) if ambiguity_policy == "first_match" else None),
+            candidate_count=len(sols),
+            alternative_rows=tuple(tuple(s) for s in sols),
+            reason=t("engine.jagged.reason_ambiguous", count=len(sols)),
+        )
+        return ("ambiguous", out_row, item, consumed_cnt)
+
     step_counter = 0
     _fill_buffer()
 
@@ -590,31 +868,66 @@ def _stream_solve_rows(
         line_no, row0 = buf[0]
         m0 = len(row0)
 
-        # Case 1: Exact expected column count (M == N) -> NEVER merge or shift!
+        # Optional strategy: Newlines-first (group continuation rows not matching Column 1 anchor)
+        if use_newlines_first:
+            nf_status, nf_sols, nf_k, nf_raw, nf_excess = _try_newlines_first_merge(
+                buf,
+                compiled_rules,
+                freetext_cols,
+                has_any_anchor=has_any_anchor,
+                joiner=joiner,
+                lookahead_cap=lookahead_cap,
+                trim=trim,
+            )
+            if nf_status in ("repaired", "ambiguous"):
+                yield _emit_merged_outcome(
+                    line_no, row0, nf_status, nf_sols, nf_k, nf_raw, nf_excess
+                )
+                continue
+
+        # Case 1: Exact expected column count (M == N)
         if m0 == n_cols:
-            buf.popleft()
-            _fill_buffer()
             fail_rule = _first_anchor_failure(row0, compiled_rules, trim=trim, strict_empty=False)
             if fail_rule is None:
+                buf.popleft()
+                _fill_buffer()
                 yield ("clean", row0, None, 1)
-            else:
-                reason = t("engine.jagged.reason_anchor_failed", col=fail_rule.col_name)
-                item = JaggedPreviewItem(
-                    source_line=line_no,
-                    lines_consumed=1,
-                    status="unresolved",
-                    raw_rows=(tuple(row0),),
-                    repaired_row=None,
-                    candidate_count=0,
-                    reason=reason,
+                continue
+
+            # Auto fallback: M == N with failed anchor may be a combined delimiter + newline split
+            if has_any_anchor:
+                fb_status, fb_sols, fb_k, fb_raw, fb_excess = _try_lookahead_merge(
+                    buf,
+                    compiled_rules,
+                    freetext_cols,
+                    has_any_anchor=has_any_anchor,
+                    joiner=joiner,
+                    lookahead_cap=lookahead_cap,
+                    trim=trim,
                 )
-                yield ("unresolved", row0, item, 1)
+                if fb_status in ("repaired", "ambiguous"):
+                    yield _emit_merged_outcome(
+                        line_no, row0, fb_status, fb_sols, fb_k, fb_raw, fb_excess
+                    )
+                    continue
+
+            buf.popleft()
+            _fill_buffer()
+            reason = t("engine.jagged.reason_anchor_failed", col=fail_rule.col_name)
+            item = JaggedPreviewItem(
+                source_line=line_no,
+                lines_consumed=1,
+                status="unresolved",
+                raw_rows=(tuple(row0),),
+                repaired_row=None,
+                candidate_count=0,
+                reason=reason,
+            )
+            yield ("unresolved", row0, item, 1)
             continue
 
         # Case 2: Overlong row (M > N) -> test delimiter-excess splits across freetext columns
         if m0 > n_cols:
-            buf.popleft()
-            _fill_buffer()
             sols = _solve_delimiter_excess(
                 row0,
                 frozenset(),
@@ -624,6 +937,8 @@ def _stream_solve_rows(
                 trim=trim,
             )
             if len(sols) == 1:
+                buf.popleft()
+                _fill_buffer()
                 item = JaggedPreviewItem(
                     source_line=line_no,
                     lines_consumed=1,
@@ -634,7 +949,10 @@ def _stream_solve_rows(
                     reason=t("engine.jagged.reason_repaired_delimiter", extra=m0 - n_cols),
                 )
                 yield ("repaired", sols[0], item, 1)
-            elif len(sols) > 1:
+                continue
+            if len(sols) > 1:
+                buf.popleft()
+                _fill_buffer()
                 chosen_out = sols[0] if ambiguity_policy == "first_match" else row0
                 item = JaggedPreviewItem(
                     source_line=line_no,
@@ -647,22 +965,42 @@ def _stream_solve_rows(
                     reason=t("engine.jagged.reason_ambiguous", count=len(sols)),
                 )
                 yield ("ambiguous", chosen_out, item, 1)
-            else:
-                reason = (
-                    t("engine.jagged.reason_no_freetext")
-                    if not freetext_cols
-                    else t("engine.jagged.reason_no_valid_split", actual=m0, expected=n_cols)
+                continue
+
+            # Auto fallback: M > N with 0 single-line solutions may also have an unquoted `\n`
+            if has_any_anchor:
+                fb_status, fb_sols, fb_k, fb_raw, fb_excess = _try_lookahead_merge(
+                    buf,
+                    compiled_rules,
+                    freetext_cols,
+                    has_any_anchor=has_any_anchor,
+                    joiner=joiner,
+                    lookahead_cap=lookahead_cap,
+                    trim=trim,
                 )
-                item = JaggedPreviewItem(
-                    source_line=line_no,
-                    lines_consumed=1,
-                    status="unresolved",
-                    raw_rows=(tuple(row0),),
-                    repaired_row=None,
-                    candidate_count=0,
-                    reason=reason,
-                )
-                yield ("unresolved", row0, item, 1)
+                if fb_status in ("repaired", "ambiguous"):
+                    yield _emit_merged_outcome(
+                        line_no, row0, fb_status, fb_sols, fb_k, fb_raw, fb_excess
+                    )
+                    continue
+
+            buf.popleft()
+            _fill_buffer()
+            reason = (
+                t("engine.jagged.reason_no_freetext")
+                if not freetext_cols
+                else t("engine.jagged.reason_no_valid_split", actual=m0, expected=n_cols)
+            )
+            item = JaggedPreviewItem(
+                source_line=line_no,
+                lines_consumed=1,
+                status="unresolved",
+                raw_rows=(tuple(row0),),
+                repaired_row=None,
+                candidate_count=0,
+                reason=reason,
+            )
+            yield ("unresolved", row0, item, 1)
             continue
 
         # Case 3: Short row (M < N) -> look ahead up to `max_lookahead` lines for unquoted `\n`
@@ -686,96 +1024,22 @@ def _stream_solve_rows(
             yield ("unresolved", row0, item, 1)
             continue
 
-        combined: list[str] = list(row0) if row0 else [""]
-        break_positions: set[int] = set()
-        consumed_raw: list[tuple[str, ...]] = [tuple(row0)]
-        resolved_status: RepairStatus | None = None
-        resolved_sols: list[list[str]] = []
-        resolved_k = 0
-
-        max_k = min(lookahead_cap, len(buf) - 1)
-        for k_lines in range(1, max_k + 1):
-            _nxt_line, nxt_row = buf[k_lines]
-            # Safety guard: do not swallow a complete intact record matching all anchors
-            if (
-                has_any_anchor
-                and len(nxt_row) == n_cols
-                and _first_anchor_failure(
-                    nxt_row, compiled_rules, trim=trim, strict_empty=False
-                )
-                is None
-            ):
-                break
-
-            eff_next = nxt_row if nxt_row else [""]
-            break_pos = len(combined) - 1
-            break_positions.add(break_pos)
-            combined[-1] = f"{combined[-1]}\n{eff_next[0]}"
-            if len(eff_next) > 1:
-                combined.extend(eff_next[1:])
-            consumed_raw.append(tuple(nxt_row))
-
-            if len(combined) < n_cols:
-                continue
-
-            sols = _solve_delimiter_excess(
-                combined,
-                frozenset(break_positions),
+        resolved_status, resolved_sols, resolved_k, consumed_raw, resolved_excess = (
+            _try_lookahead_merge(
+                buf,
                 compiled_rules,
                 freetext_cols,
+                has_any_anchor=has_any_anchor,
                 joiner=joiner,
+                lookahead_cap=lookahead_cap,
                 trim=trim,
             )
-            if len(sols) == 1:
-                resolved_status = "repaired"
-                resolved_sols = sols
-                resolved_k = k_lines
-                break
-            if len(sols) > 1:
-                resolved_status = "ambiguous"
-                resolved_sols = sols
-                resolved_k = k_lines
-                break
-
-        if resolved_status == "repaired":
-            for _ in range(resolved_k + 1):
-                buf.popleft()
-            _fill_buffer()
-            item = JaggedPreviewItem(
-                source_line=line_no,
-                lines_consumed=resolved_k + 1,
-                status="repaired",
-                raw_rows=tuple(consumed_raw),
-                repaired_row=tuple(resolved_sols[0]),
-                candidate_count=1,
-                reason=t("engine.jagged.reason_repaired_newline", lines=resolved_k + 1),
+        )
+        if resolved_status in ("repaired", "ambiguous"):
+            yield _emit_merged_outcome(
+                line_no, row0, resolved_status, resolved_sols, resolved_k, consumed_raw,
+                resolved_excess,
             )
-            yield ("repaired", resolved_sols[0], item, resolved_k + 1)
-        elif resolved_status == "ambiguous":
-            if ambiguity_policy == "first_match":
-                for _ in range(resolved_k + 1):
-                    buf.popleft()
-                _fill_buffer()
-                out_row = resolved_sols[0]
-                consumed_cnt = resolved_k + 1
-            else:
-                buf.popleft()
-                _fill_buffer()
-                out_row = row0
-                consumed_cnt = 1
-            item = JaggedPreviewItem(
-                source_line=line_no,
-                lines_consumed=consumed_cnt,
-                status="ambiguous",
-                raw_rows=tuple(consumed_raw),
-                repaired_row=(
-                    tuple(resolved_sols[0]) if ambiguity_policy == "first_match" else None
-                ),
-                candidate_count=len(resolved_sols),
-                alternative_rows=tuple(tuple(s) for s in resolved_sols),
-                reason=t("engine.jagged.reason_ambiguous", count=len(resolved_sols)),
-            )
-            yield ("ambiguous", out_row, item, consumed_cnt)
         else:
             buf.popleft()
             _fill_buffer()
@@ -834,6 +1098,7 @@ def preview_jagged_repair(
             max_lookahead=repair_cfg.max_lookahead,
             ambiguity_policy=repair_cfg.ambiguity_policy,
             trim=import_cfg.trim_whitespace,
+            repair_strategy=repair_cfg.repair_strategy,
             cancel=cancel,
         ):
             raw_seen += consumed
@@ -924,6 +1189,7 @@ def import_repaired_csv_to_ipc(
                 max_lookahead=repair_cfg.max_lookahead,
                 ambiguity_policy=repair_cfg.ambiguity_policy,
                 trim=import_cfg.trim_whitespace,
+                repair_strategy=repair_cfg.repair_strategy,
                 cancel=cancel,
             ):
                 counts["raw"] += consumed
@@ -1065,10 +1331,9 @@ def collapse_cells_and_shift_left_op(
     progress: ProgressCallback = noop_progress,
 ) -> (
     tuple[
-        tuple[ColumnRef, ...],
+        TableSnapshot,
         EditOverlay,
         dict[str, dict[int, str]],
-        str,
         int,
         int,
     ]
@@ -1076,7 +1341,7 @@ def collapse_cells_and_shift_left_op(
 ):
     """Weg 1A: Collapse selected cells or trim overlong rows to `target_col_count` & shift left.
 
-    Returns `(new_columns, new_overlay, new_formulas, description, modified_rows, dropped_cols)`
+    Returns `(new_snapshot_tpl, new_overlay, new_formulas, modified_rows, dropped_cols)`
     or `None` if no cells were modified and no empty overhang columns were removed.
     """
     n_cols = len(snapshot.columns)
@@ -1347,12 +1612,29 @@ def collapse_cells_and_shift_left_op(
                 cols=eff_target_cols,
             )
         )
+        candidate_snap = replace(
+            snapshot,
+            description=desc,
+            columns=tuple(new_cols_list),
+        )
+        reconciled_snap = reconcile_view_after_column_drop(
+            candidate_snap,
+            working_overlay,
+            temp_store,
+            cancel=cancel,
+            progress=progress,
+        )
+        if (
+            reconciled_snap.view_row_ids_path is not None
+            and reconciled_snap.view_row_ids_path is not snapshot.view_row_ids_path
+        ):
+            created_sidecars.append(reconciled_snap.view_row_ids_path)
+
         progress(100, t("engine.jagged.collapse_done", count=modified_rows))
         return (
-            tuple(new_cols_list),
+            reconciled_snap,
             working_overlay,
             cleaned_formulas if cleaned_formulas is not None else cur_formulas,
-            desc,
             modified_rows,
             len(dropped_col_ids),
         )

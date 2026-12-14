@@ -40,6 +40,7 @@ from csv_editor.engine.jagged_repair import (
     ColumnRepairRule,
     JaggedPreviewResult,
     JaggedRepairConfig,
+    RepairStrategy,
     anchor_rule_to_regex_pattern,
     compile_anchor_rule,
     get_anchor_date_format_presets,
@@ -161,6 +162,25 @@ class JaggedRepairDialog(QDialog):
         opts_row.addWidget(self.refresh_button)
         root.addLayout(opts_row)
 
+        # Second options row: Repair strategy (Newlines-first gated on Column 1 anchor)
+        strategy_row = QHBoxLayout()
+        strategy_row.addWidget(QLabel(t("dialogs.jagged_repair.strategy_label"), self))
+        self.strategy_combo = QComboBox(self)
+        self.strategy_combo.addItem(t("dialogs.jagged_repair.strategy_auto"), "auto")
+        self.strategy_combo.addItem(
+            t("dialogs.jagged_repair.strategy_newlines_first"), "newlines_first"
+        )
+        self.strategy_combo.setEnabled(False)
+        self.strategy_combo.currentIndexChanged.connect(self._schedule_refresh)
+        strategy_row.addWidget(self.strategy_combo)
+
+        strategy_row.addSpacing(8)
+        self.strategy_hint_label = QLabel("", self)
+        self.strategy_hint_label.setStyleSheet("QLabel { color: #5f6368; font-size: 11px; }")
+        self.strategy_hint_label.setWordWrap(True)
+        strategy_row.addWidget(self.strategy_hint_label, 1)
+        root.addLayout(strategy_row)
+
         # Column rules configuration table
         rules_group = QGroupBox(t("dialogs.jagged_repair.rules_group"), self)
         rules_layout = QVBoxLayout(rules_group)
@@ -272,6 +292,11 @@ class JaggedRepairDialog(QDialog):
             if amb_idx >= 0:
                 self.ambiguity_combo.setCurrentIndex(amb_idx)
             self._populate_rules_table(base_cfg)
+            self._sync_strategy_control()
+            if self.strategy_combo.isEnabled():
+                strat_idx = self.strategy_combo.findData(base_cfg.repair_strategy)
+                if strat_idx >= 0:
+                    self.strategy_combo.setCurrentIndex(strat_idx)
         finally:
             self._updating_ui = False
 
@@ -420,8 +445,34 @@ class JaggedRepairDialog(QDialog):
             lbl.setToolTip("")
         return None
 
+    def _has_col0_anchor(self) -> bool:
+        if not self._anchor_combos:
+            return False
+        kind: AnchorRuleKind = self._anchor_combos[0].currentData() or "none"
+        return kind != "none"
+
+    def _sync_strategy_control(self) -> None:
+        has_col0 = self._has_col0_anchor()
+        self.strategy_combo.setEnabled(has_col0)
+        if not has_col0:
+            if self.strategy_combo.currentData() != "auto":
+                prev_upd = self._updating_ui
+                self._updating_ui = True
+                try:
+                    self.strategy_combo.setCurrentIndex(0)
+                finally:
+                    self._updating_ui = prev_upd
+            hint = t("dialogs.jagged_repair.strategy_requires_col0_anchor")
+            self.strategy_combo.setToolTip(hint)
+            self.strategy_hint_label.setText(hint)
+        else:
+            self.strategy_combo.setToolTip(t("dialogs.jagged_repair.strategy_tooltip"))
+            self.strategy_hint_label.setText("")
+
     def _on_anchor_kind_changed(self, col_idx: int) -> None:
         self._sync_param_widget_for_row(col_idx)
+        if col_idx == 0:
+            self._sync_strategy_control()
         if not self._updating_ui:
             self._schedule_refresh()
 
@@ -484,8 +535,30 @@ class JaggedRepairDialog(QDialog):
             if allow_empty is not None:
                 self._allow_empty_checks[col_idx].setChecked(allow_empty)
             self._sync_param_widget_for_row(col_idx)
+            if col_idx == 0:
+                self._sync_strategy_control()
         finally:
             self._updating_ui = False
+        if refresh:
+            self.refresh_preview()
+
+    def set_repair_strategy(
+        self,
+        strategy: RepairStrategy,
+        *,
+        refresh: bool = True,
+    ) -> None:
+        """Programmatically select a repair strategy (if enabled)."""
+        self._sync_strategy_control()
+        if strategy == "newlines_first" and not self.strategy_combo.isEnabled():
+            return
+        idx = self.strategy_combo.findData(strategy)
+        if idx >= 0:
+            self._updating_ui = True
+            try:
+                self.strategy_combo.setCurrentIndex(idx)
+            finally:
+                self._updating_ui = False
         if refresh:
             self.refresh_preview()
 
@@ -493,12 +566,18 @@ class JaggedRepairDialog(QDialog):
         """Build the current `JaggedRepairConfig` from all dialog widgets."""
         rules = tuple(self._build_rule_for_row(i) for i in range(len(self._headers)))
         amb: AmbiguityPolicy = self.ambiguity_combo.currentData() or "leave_unchanged"
+        strat: RepairStrategy = (
+            self.strategy_combo.currentData() or "auto"
+            if self.strategy_combo.isEnabled()
+            else "auto"
+        )
         return JaggedRepairConfig(
             column_rules=rules,
             joiner=self.joiner_edit.text(),
             max_lookahead=self.lookahead_spin.value(),
             ambiguity_policy=amb,
             expected_col_count=len(self._headers) if self._headers else None,
+            repair_strategy=strat,
         )
 
     def refresh_preview(self) -> JaggedPreviewResult:

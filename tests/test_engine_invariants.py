@@ -83,6 +83,13 @@ def _assert_engine_invariants(engine: CsvEngine, export_dir: Path | None = None)
     assert 0 <= snap.visible_rows <= snap.total_rows
     assert engine._pinned_snapshots == []  # noqa: SLF001
 
+    # Every active_filter / active_sort col_id MUST exist in snapshot.columns (Phase 34b invariant)
+    valid_col_ids = {c.col_id for c in snap.columns}
+    for flt in snap.active_filters:
+        assert flt.col_id in valid_col_ids, f"Orphaned active_filter col_id: {flt.col_id!r}"
+    for srt in snap.active_sorts:
+        assert srt.col_id in valid_col_ids, f"Orphaned active_sort col_id: {srt.col_id!r}"
+
     # All tracked TempStore paths must be referenced by current/undo/redo snapshots (no orphans)
     referenced = {p.resolve() for p in engine._collect_referenced_paths()}  # noqa: SLF001
     tracked = _tracked_temp_paths(engine)

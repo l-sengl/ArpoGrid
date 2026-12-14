@@ -459,6 +459,49 @@ def apply_filters_and_sort_op(
     )
 
 
+def reconcile_view_after_column_drop(
+    snapshot: TableSnapshot,
+    overlay: EditOverlay,
+    temp_store: TempStore,
+    cancel: CancelToken | None = None,
+    progress: ProgressCallback = noop_progress,
+) -> TableSnapshot:
+    """Prune `active_filters`/`active_sorts` referencing removed columns and sync view state.
+
+    - If every active filter and sort still references an existing column, returns `snapshot`
+      unchanged in O(1).
+    - If pruning leaves zero filters and zero sorts, resets `view_row_ids_path=None` and
+      `visible_rows=snapshot.total_rows` in O(1) (0 ms I/O).
+    - If valid filters or sorts remain on other columns, recomputes `view_row_ids_path` and
+      `visible_rows` cleanly while preserving `snapshot.description`.
+    """
+    valid_ids = {c.col_id for c in snapshot.columns}
+    kept_filters = tuple(f for f in snapshot.active_filters if f.col_id in valid_ids)
+    kept_sorts = tuple(s for s in snapshot.active_sorts if s.col_id in valid_ids)
+    if kept_filters == snapshot.active_filters and kept_sorts == snapshot.active_sorts:
+        return snapshot
+
+    if not kept_filters and not kept_sorts:
+        return replace(
+            snapshot,
+            view_row_ids_path=None,
+            visible_rows=snapshot.total_rows,
+            active_filters=(),
+            active_sorts=(),
+        )
+
+    rebuilt = apply_filters_and_sort_op(
+        snapshot,
+        list(kept_filters),
+        list(kept_sorts),
+        overlay,
+        temp_store,
+        cancel=cancel,
+        progress=progress,
+    )
+    return replace(rebuilt, description=snapshot.description)
+
+
 # ---------------------------------------------------------------------------
 # 2. distinct_column_sample
 # ---------------------------------------------------------------------------
