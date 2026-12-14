@@ -86,6 +86,7 @@ class UserConfig:
     import_trim_whitespace: bool = False
     import_has_header: bool = True
     import_date_target_format: str = "YYYY-MM-DD"
+    warn_jagged_rows_on_import: bool = True
 
     # Export defaults (used for newly created CSVs & default ExportDialog)
     export_delimiter: str = ";"
@@ -112,6 +113,7 @@ class UserConfig:
             "import_trim_whitespace": bool(self.import_trim_whitespace),
             "import_has_header": bool(self.import_has_header),
             "import_date_target_format": str(self.import_date_target_format),
+            "warn_jagged_rows_on_import": bool(self.warn_jagged_rows_on_import),
             "export_delimiter": str(self.export_delimiter),
             "export_encoding": str(self.export_encoding),
             "export_quote_char": str(self.export_quote_char),
@@ -204,6 +206,9 @@ class UserConfig:
             ),
             import_date_target_format=_read_non_empty_str(
                 data, "import_date_target_format", defaults.import_date_target_format
+            ),
+            warn_jagged_rows_on_import=_read_bool(
+                data, "warn_jagged_rows_on_import", defaults.warn_jagged_rows_on_import
             ),
             export_delimiter=export_delimiter,
             export_encoding=export_encoding,

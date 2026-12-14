@@ -14,6 +14,7 @@ import math
 import re
 import sys
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Literal
 
@@ -45,6 +46,7 @@ from csv_editor.engine.types import (
     CancelToken,
     ColumnRef,
     CsvImportConfig,
+    ImportDiagnostics,
     LineTerminatorOption,
     MemoryMode,
     ProgressCallback,
@@ -435,6 +437,78 @@ def _inspect_text_eol_flags(
     return has_bare_cr, has_bare_lf, has_crlf, has_quoted_newline
 
 
+def _prefix_has_jagged_rows(
+    text: str,
+    delimiter: str,
+    quote_char: str | None,
+    *,
+    skip_rows: int = 0,
+    is_truncated: bool = False,
+) -> bool:
+    """Return True if any complete record in `text` differs in field count from the first row."""
+    in_quotes = False
+    at_field_start = True
+    line_has_chars = False
+    cur_fields = 1
+    row_idx = 0
+    expected_cols: int | None = None
+
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if in_quotes:
+            if quote_char is not None and ch == quote_char:
+                if i + 1 < n and text[i + 1] == quote_char:
+                    i += 2
+                    continue
+                in_quotes = False
+                at_field_start = False
+            i += 1
+            continue
+
+        if quote_char is not None and ch == quote_char and at_field_start:
+            in_quotes = True
+            at_field_start = False
+            line_has_chars = True
+            i += 1
+            continue
+
+        if ch == delimiter:
+            cur_fields += 1
+            at_field_start = True
+            line_has_chars = True
+            i += 1
+            continue
+
+        if ch == "\r" or ch == "\n":
+            field_count = cur_fields if line_has_chars else 0
+            if row_idx >= skip_rows:
+                if expected_cols is None:
+                    expected_cols = field_count
+                elif field_count != expected_cols:
+                    return True
+            row_idx += 1
+            cur_fields = 1
+            line_has_chars = False
+            at_field_start = True
+            if ch == "\r" and i + 1 < n and text[i + 1] == "\n":
+                i += 2
+            else:
+                i += 1
+            continue
+
+        line_has_chars = True
+        at_field_start = False
+        i += 1
+
+    if not is_truncated and not in_quotes and line_has_chars:
+        if row_idx >= skip_rows and expected_cols is not None and cur_fields != expected_cols:
+            return True
+
+    return False
+
+
 def _requires_strict_eol_parser(
     line_terminator: LineTerminatorOption,
     *,
@@ -575,6 +649,14 @@ def _choose_fast_import_backend(
         has_bare_cr=has_bare_cr,
         has_bare_lf=has_bare_lf,
         has_crlf=has_crlf,
+    ):
+        return None, False
+    if _prefix_has_jagged_rows(
+        text,
+        cfg.delimiter,
+        cfg.quote_char,
+        skip_rows=cfg.skip_rows,
+        is_truncated=is_truncated,
     ):
         return None, False
 
@@ -1107,68 +1189,137 @@ def _try_polars_fast_import(
     )
 
 
-def import_csv_to_ipc(
+@contextmanager
+def open_raw_csv_rows(
+    cfg: CsvImportConfig,
+    *,
+    cancel: CancelToken | None = None,
+    progress: ProgressCallback = noop_progress,
+    report_progress: bool = True,
+) -> Iterator[Iterator[list[str]]]:
+    """Open a fault-tolerant streaming row iterator over a raw CSV file.
+
+    Shared by Gang-2 normal import and Phase 34's streaming jagged-row repair solver.
+    """
+    file_path = Path(cfg.path)
+    total_bytes = file_path.stat().st_size
+    norm_enc = cfg.encoding.strip().lower().replace("_", "-")
+    strip_leading_bom = norm_enc in _BOM_ENCODINGS
+
+    raw_fh = open(file_path, "rb", buffering=0)
+    effective_progress = progress if report_progress else noop_progress
+    counting_stream = _ByteCountingStream(raw_fh, total_bytes, cancel, effective_progress)
+    buffered = io.BufferedReader(counting_stream, buffer_size=1024 * 1024)
+    text_stream = io.TextIOWrapper(
+        buffered,
+        encoding=cfg.encoding,
+        errors="replace",
+        newline="",
+    )
+
+    try:
+        reader: Iterator[list[str]]
+        if _gang2_needs_explicit_eol(cfg, file_path):
+            chunk_iter = _iter_sanitized_chunks(text_stream, strip_leading_bom, cancel)
+            reader = iter_csv_rows_explicit_eol(
+                chunk_iter,
+                delimiter=cfg.delimiter,
+                quote_char=cfg.quote_char,
+                line_terminator=cfg.line_terminator,
+                cancel=cancel,
+            )
+        else:
+            line_iter = _iter_sanitized_lines(text_stream, strip_leading_bom, cancel)
+            if cfg.quote_char is None:
+                reader = csv.reader(
+                    line_iter,
+                    delimiter=cfg.delimiter,
+                    quoting=csv.QUOTE_NONE,
+                    strict=False,
+                )
+            else:
+                reader = csv.reader(
+                    line_iter,
+                    delimiter=cfg.delimiter,
+                    quotechar=cfg.quote_char,
+                    quoting=csv.QUOTE_MINIMAL,
+                    strict=False,
+                )
+        yield reader
+    finally:
+        text_stream.close()
+
+
+def import_row_iterator_to_ipc(
+    rows_iter: Iterator[list[str]],
     cfg: CsvImportConfig,
     temp_store: TempStore,
+    *,
+    initial_headers: list[str] | None = None,
+    header_col_count_override: int | None = None,
+    consume_header_and_skip: bool = True,
     cancel: CancelToken | None = None,
     progress: ProgressCallback = noop_progress,
     batch_size: int = BATCH_SIZE,
-    memory_mode: MemoryMode = "eco",
     unparsable_overrides_out: dict[str, dict[int, str]] | None = None,
     unparsable_overlay_limit: int = OVERLAY_PROMOTION_THRESHOLD,
+    diagnostics_out: list[ImportDiagnostics] | None = None,
+    snapshot_description: str | None = None,
 ) -> TableSnapshot:
-    """Stream-import a CSV file into fixed-size uncompressed Arrow IPC RecordBatches."""
+    """Stream arbitrary CSV rows into 65k-row Arrow IPC batches with dynamic Batch-1+ overhangs.
+
+    If a row in Batch `b >= 1` (`> 65,536` rows) exceeds the current column count, new overhang
+    columns are appended dynamically as dedicated single-column sidecar IPC files backfilled with
+    `None` for all previous batches — zero base-column rewrites and zero silent data truncation.
+    """
     if batch_size <= 0:
         raise ValueError(f"batch_size must be > 0, got {batch_size}")
 
     file_path = Path(cfg.path)
-    total_bytes = file_path.stat().st_size
-
-    # Phase 10/14/29: Optional Gang-1 fast batched import (Polars or PyArrow streaming)
-    fast_backend, has_quoted_newline = _choose_fast_import_backend(
-        cfg, file_path, total_bytes, memory_mode
-    )
-    if fast_backend is not None:
-        fast_snap = _try_polars_fast_import(
-            cfg=cfg,
-            file_path=file_path,
-            total_bytes=total_bytes,
-            temp_store=temp_store,
-            cancel=cancel,
-            progress=progress,
-            batch_size=batch_size,
-            unparsable_overrides_out=unparsable_overrides_out,
-            unparsable_overlay_limit=unparsable_overlay_limit,
-            backend=fast_backend,
-            has_quoted_newline=has_quoted_newline,
-        )
-        if fast_snap is not None:
-            return fast_snap
-    norm_enc = cfg.encoding.strip().lower().replace("_", "-")
-    strip_leading_bom = norm_enc in _BOM_ENCODINGS
-
     ipc_path: Path | None = None
     writer: ManagedIpcWriter | None = None
 
-    headers: list[str] = []
+    headers: list[str] = list(initial_headers) if initial_headers is not None else []
     physical_names: list[str] = []
     col_types: list[pa.DataType] = []
     schema: pa.Schema | None = None
+    base_num_cols: int = 0
+    written_batch_row_counts: list[int] = []
+    overhang_paths: dict[int, Path] = {}
+    overhang_writers: dict[int, ManagedIpcWriter] = {}
+    overhang_schemas: dict[int, pa.Schema] = {}
+
     total_rows = 0
+    header_col_count: int = (
+        header_col_count_override
+        if header_col_count_override is not None
+        else len(headers)
+    )
+    too_long_row_count = 0
+    too_short_row_count = 0
     col_unparsable: dict[int, dict[int, str]] = {}
     widened_to_text_cols: set[int] = set()
 
-    def _close_writer() -> None:
+    def _close_base_writer() -> None:
         nonlocal writer
         if writer is not None:
             writer.close()
             writer = None
 
-    def _abort_writer() -> None:
+    def _close_all_writers() -> None:
+        _close_base_writer()
+        for c_idx in list(overhang_writers):
+            w = overhang_writers.pop(c_idx)
+            w.close()
+
+    def _abort_all_writers() -> None:
         nonlocal writer
         if writer is not None:
             writer.abort()
             writer = None
+        for c_idx in list(overhang_writers):
+            w = overhang_writers.pop(c_idx)
+            w.abort()
 
     def _numeric_col_as_text_array(
         col_override: str,
@@ -1190,6 +1341,19 @@ def import_csv_to_ipc(
                 nv = parse_number_scalar(v)
                 out_str.append(v if nv is None else str(nv))
         return pa.array(out_str, type=pa.string())
+
+    def _infer_initial_col_type(c_idx: int, col_vals: list[str | None]) -> pa.DataType:
+        c_ov = cfg.column_types.get(c_idx, "auto")
+        if c_ov == "integer":
+            return pa.int64()
+        if c_ov == "float":
+            return pa.float64()
+        if c_ov == "number":
+            has_frac = any(isinstance(parse_number_scalar(v), float) for v in col_vals)
+            return pa.float64() if has_frac else pa.int64()
+        if c_ov in ("text", "date_dmy", "date_mdy", "date_ymd") or cfg.all_as_text:
+            return pa.string()
+        return _infer_column_type(col_vals)
 
     def _convert_for_col(
         c_idx: int,
@@ -1260,8 +1424,35 @@ def import_csv_to_ipc(
             )
         return _convert_column_values(col_vals, dtype)
 
+    def _convert_with_retry(
+        c_idx: int,
+        col_vals: list[str | None],
+        dtype: pa.DataType,
+        batch_start_row: int,
+        pending_text_overrides: dict[int, dict[int, str]],
+    ) -> tuple[pa.Array, pa.DataType, bool]:
+        arr, effective_type = _convert_for_col(
+            c_idx, col_vals, dtype, batch_start_row, pending_text_overrides
+        )
+        if arr is not None:
+            return arr, effective_type, False
+        cur_type = effective_type
+        arr, next_type = _convert_for_col(
+            c_idx, col_vals, cur_type, batch_start_row, pending_text_overrides
+        )
+        if arr is None:
+            cur_type = next_type
+            arr, _ = _convert_for_col(
+                c_idx, col_vals, cur_type, batch_start_row, pending_text_overrides
+            )
+        if arr is None:
+            cur_type = pa.string()
+            arr = pa.array(col_vals, type=pa.string())
+        return arr, cur_type, True
+
     def _flush_batch(batch_rows: list[list[str]]) -> None:
-        nonlocal ipc_path, writer, schema, col_types, physical_names, headers, total_rows
+        nonlocal ipc_path, writer, schema, col_types, physical_names
+        nonlocal headers, total_rows, base_num_cols
 
         if cancel is not None:
             cancel.raise_if_cancelled()
@@ -1270,12 +1461,13 @@ def import_csv_to_ipc(
         pending_text_overrides: dict[int, dict[int, str]] = {}
 
         if schema is None:
-            # First batch: allow header width to expand if any row in Batch 0 is wider
+            # Batch 0: allow header width to expand if any row in Batch 0 is wider
             max_width = max([len(headers), *(len(r) for r in batch_rows)], default=0)
             col_prefix = t("common.column_prefix")
             while len(headers) < max_width:
                 headers.append(f"{col_prefix}_{len(headers) + 1}")
             num_cols = len(headers)
+            base_num_cols = num_cols
             physical_names = [f"c{idx}" for idx in range(num_cols)]
 
             col_lists = _rows_to_columns(batch_rows, num_cols, trim_whitespace=cfg.trim_whitespace)
@@ -1291,34 +1483,17 @@ def import_csv_to_ipc(
                         )
                         col_lists[c_idx] = conv.to_list()
 
-            col_types = []
-            for c_idx, col_vals in enumerate(col_lists):
-                c_ov = cfg.column_types.get(c_idx, "auto")
-                if c_ov == "integer":
-                    col_types.append(pa.int64())
-                elif c_ov == "float":
-                    col_types.append(pa.float64())
-                elif c_ov == "number":
-                    has_frac = any(
-                        isinstance(parse_number_scalar(v), float) for v in col_vals
-                    )
-                    col_types.append(pa.float64() if has_frac else pa.int64())
-                elif c_ov in ("text", "date_dmy", "date_mdy", "date_ymd") or cfg.all_as_text:
-                    col_types.append(pa.string())
-                else:
-                    col_types.append(_infer_column_type(col_vals))
+            col_types = [
+                _infer_initial_col_type(c_idx, col_vals)
+                for c_idx, col_vals in enumerate(col_lists)
+            ]
 
             arrays: list[pa.Array] = []
             for c_idx, (col_vals, dtype) in enumerate(zip(col_lists, col_types, strict=True)):
-                arr, eff_type = _convert_for_col(
+                arr, eff_type, _widened = _convert_with_retry(
                     c_idx, col_vals, dtype, batch_start_row, pending_text_overrides
                 )
-                if arr is None:
-                    col_types[c_idx] = eff_type
-                    arr, _ = _convert_for_col(
-                        c_idx, col_vals, eff_type, batch_start_row, pending_text_overrides
-                    )
-                assert arr is not None
+                col_types[c_idx] = eff_type
                 arrays.append(arr)
 
             schema = pa.schema(
@@ -1332,10 +1507,19 @@ def import_csv_to_ipc(
 
             if batch_rows:
                 writer.write_batch(pa.RecordBatch.from_arrays(arrays, schema=schema))
+                written_batch_row_counts.append(len(batch_rows))
                 total_rows += len(batch_rows)
             return
 
-        # Subsequent batches
+        # Batch b >= 1: detect any overlong rows exceeding current column count (0 data loss!)
+        prev_num_cols = len(headers)
+        batch_max_width = max((len(r) for r in batch_rows), default=0)
+        if batch_max_width > prev_num_cols:
+            col_prefix = t("common.column_prefix")
+            for new_idx in range(prev_num_cols, batch_max_width):
+                headers.append(f"{col_prefix}_{new_idx + 1}")
+                physical_names.append(f"c{new_idx}")
+
         num_cols = len(headers)
         col_lists = _rows_to_columns(batch_rows, num_cols, trim_whitespace=cfg.trim_whitespace)
         if cfg.column_types:
@@ -1350,132 +1534,148 @@ def import_csv_to_ipc(
                     )
                     col_lists[c_idx] = conv.to_list()
 
-        arrays = []
-        needs_widening = False
-        new_types = list(col_types)
+        # 1. Convert and write base columns (0 .. base_num_cols - 1)
+        base_arrays: list[pa.Array] = []
+        base_needs_widening = False
+        new_base_types = list(col_types[:base_num_cols])
 
-        for idx, (col_vals, dtype) in enumerate(zip(col_lists, col_types, strict=True)):
-            arr, effective_type = _convert_for_col(
-                idx, col_vals, dtype, batch_start_row, pending_text_overrides
+        for idx in range(base_num_cols):
+            arr, effective_type, widened = _convert_with_retry(
+                idx, col_lists[idx], col_types[idx], batch_start_row, pending_text_overrides
             )
-            if arr is None:
-                needs_widening = True
-                new_types[idx] = effective_type
-                arr, next_type = _convert_for_col(
-                    idx, col_vals, effective_type, batch_start_row, pending_text_overrides
-                )
-                if arr is None:
-                    new_types[idx] = next_type
-                    arr, _ = _convert_for_col(
-                        idx, col_vals, next_type, batch_start_row, pending_text_overrides
-                    )
-                if arr is None:
-                    new_types[idx] = pa.string()
-                    arr = pa.array(col_vals, type=pa.string())
-            arrays.append(arr)
+            if widened:
+                base_needs_widening = True
+                new_base_types[idx] = effective_type
+            base_arrays.append(arr)
 
-        if needs_widening:
+        if base_needs_widening:
             assert ipc_path is not None
-            col_types = new_types
+            col_types[:base_num_cols] = new_base_types
             schema = pa.schema(
                 [
                     pa.field(p_name, dtype)
-                    for p_name, dtype in zip(physical_names, col_types, strict=True)
+                    for p_name, dtype in zip(
+                        physical_names[:base_num_cols], new_base_types, strict=True
+                    )
                 ]
             )
-            _close_writer()
+            _close_base_writer()
+            base_text_ov = {
+                k: v for k, v in pending_text_overrides.items() if k < base_num_cols
+            }
             ipc_path, writer = _widen_existing_ipc_file(
                 ipc_path,
                 schema,
                 temp_store,
                 cancel,
-                text_overrides=pending_text_overrides or None,
+                text_overrides=base_text_ov or None,
             )
 
         assert writer is not None
-        writer.write_batch(pa.RecordBatch.from_arrays(arrays, schema=schema))
+        writer.write_batch(pa.RecordBatch.from_arrays(base_arrays, schema=schema))
+
+        # 2. Convert & write existing overhang sidecars (base_num_cols .. prev_num_cols - 1)
+        for c_idx in range(base_num_cols, prev_num_cols):
+            oh_ov: dict[int, dict[int, str]] = {}
+            arr, effective_type, widened = _convert_with_retry(
+                c_idx, col_lists[c_idx], col_types[c_idx], batch_start_row, oh_ov
+            )
+            if widened:
+                col_types[c_idx] = effective_type
+                new_oh_schema = pa.schema([pa.field(physical_names[c_idx], effective_type)])
+                overhang_writers[c_idx].close()
+                remapped_ov = {0: oh_ov[c_idx]} if c_idx in oh_ov else None
+                new_oh_path, new_oh_writer = _widen_existing_ipc_file(
+                    overhang_paths[c_idx],
+                    new_oh_schema,
+                    temp_store,
+                    cancel,
+                    text_overrides=remapped_ov,
+                )
+                overhang_paths[c_idx] = new_oh_path
+                overhang_writers[c_idx] = new_oh_writer
+                overhang_schemas[c_idx] = new_oh_schema
+            overhang_writers[c_idx].write_batch(
+                pa.RecordBatch.from_arrays([arr], schema=overhang_schemas[c_idx])
+            )
+
+        # 3. Create & backfill new dynamic overhang sidecar columns (prev_num_cols .. num_cols - 1)
+        for c_idx in range(prev_num_cols, num_cols):
+            oh_ov_new: dict[int, dict[int, str]] = {}
+            init_type = _infer_initial_col_type(c_idx, col_lists[c_idx])
+            arr, final_type, _widened = _convert_with_retry(
+                c_idx, col_lists[c_idx], init_type, batch_start_row, oh_ov_new
+            )
+            col_types.append(final_type)
+            oh_schema = pa.schema([pa.field(physical_names[c_idx], final_type)])
+            oh_path = temp_store.next_path("overhang")
+            oh_writer = temp_store.create_writer(oh_path, oh_schema)
+            overhang_paths[c_idx] = oh_path
+            overhang_writers[c_idx] = oh_writer
+            overhang_schemas[c_idx] = oh_schema
+
+            # Backfill exact null batches for all previously written batches (no base rewrite!)
+            for prev_rows in written_batch_row_counts:
+                if cancel is not None:
+                    cancel.raise_if_cancelled()
+                null_arr = pa.nulls(prev_rows, type=final_type)
+                oh_writer.write_batch(pa.RecordBatch.from_arrays([null_arr], schema=oh_schema))
+            oh_writer.write_batch(pa.RecordBatch.from_arrays([arr], schema=oh_schema))
+
+        written_batch_row_counts.append(len(batch_rows))
         total_rows += len(batch_rows)
 
     try:
-        progress(0, t("engine.importer.opening", name=file_path.name))
-        raw_fh = open(file_path, "rb", buffering=0)
-        counting_stream = _ByteCountingStream(raw_fh, total_bytes, cancel, progress)
-        buffered = io.BufferedReader(counting_stream, buffer_size=1024 * 1024)
-        text_stream = io.TextIOWrapper(
-            buffered,
-            encoding=cfg.encoding,
-            errors="replace",
-            newline="",
-        )
+        skipped = 0
+        header_consumed = (not cfg.has_header) or (not consume_header_and_skip)
+        batch_rows: list[list[str]] = []
 
-        try:
-            reader: Iterator[list[str]]
-            if _gang2_needs_explicit_eol(cfg, file_path):
-                chunk_iter = _iter_sanitized_chunks(text_stream, strip_leading_bom, cancel)
-                reader = iter_csv_rows_explicit_eol(
-                    chunk_iter,
-                    delimiter=cfg.delimiter,
-                    quote_char=cfg.quote_char,
-                    line_terminator=cfg.line_terminator,
-                    cancel=cancel,
-                )
-            else:
-                line_iter = _iter_sanitized_lines(text_stream, strip_leading_bom, cancel)
-                if cfg.quote_char is None:
-                    reader = csv.reader(
-                        line_iter,
-                        delimiter=cfg.delimiter,
-                        quoting=csv.QUOTE_NONE,
-                        strict=False,
-                    )
-                else:
-                    reader = csv.reader(
-                        line_iter,
-                        delimiter=cfg.delimiter,
-                        quotechar=cfg.quote_char,
-                        quoting=csv.QUOTE_MINIMAL,
-                        strict=False,
-                    )
+        for row in rows_iter:
+            if consume_header_and_skip and skipped < cfg.skip_rows:
+                skipped += 1
+                continue
 
-            skipped = 0
-            header_consumed = not cfg.has_header
-            batch_rows: list[list[str]] = []
+            if not header_consumed:
+                col_prefix = t("common.column_prefix")
+                header_col_count = len(row)
+                headers = [
+                    cell.strip() if cell.strip() else f"{col_prefix}_{idx + 1}"
+                    for idx, cell in enumerate(row)
+                ]
+                header_consumed = True
+                continue
 
-            for row in reader:
-                if skipped < cfg.skip_rows:
-                    skipped += 1
-                    continue
+            if header_col_count == 0 and not cfg.has_header:
+                header_col_count = len(row)
 
-                if not header_consumed:
-                    col_prefix = t("common.column_prefix")
-                    headers = [
-                        cell.strip() if cell.strip() else f"{col_prefix}_{idx + 1}"
-                        for idx, cell in enumerate(row)
-                    ]
-                    header_consumed = True
-                    continue
+            if header_col_count > 0:
+                rlen = len(row)
+                if rlen > header_col_count:
+                    too_long_row_count += 1
+                elif rlen < header_col_count:
+                    too_short_row_count += 1
 
-                batch_rows.append(row)
-                if len(batch_rows) >= batch_size:
-                    _flush_batch(batch_rows)
-                    batch_rows.clear()
-
-            if batch_rows:
+            batch_rows.append(row)
+            if len(batch_rows) >= batch_size:
                 _flush_batch(batch_rows)
                 batch_rows.clear()
-            elif schema is None:
-                # Header-only or completely empty CSV file
-                _flush_batch([])
-        finally:
-            text_stream.close()
 
-        _close_writer()
+        if batch_rows:
+            _flush_batch(batch_rows)
+            batch_rows.clear()
+        elif schema is None:
+            # Header-only or completely empty CSV file
+            _flush_batch([])
+
+        _close_all_writers()
         progress(100, t("engine.importer.done", rows=total_rows))
 
     except BaseException:
-        _abort_writer()
+        _abort_all_writers()
         if ipc_path is not None:
             temp_store.remove_file(ipc_path)
+        for oh_p in overhang_paths.values():
+            temp_store.remove_file(oh_p)
         raise
 
     if unparsable_overrides_out is not None:
@@ -1483,12 +1683,22 @@ def import_csv_to_ipc(
             if row_map and c_idx < len(physical_names):
                 unparsable_overrides_out[physical_names[c_idx]] = row_map
 
+    if diagnostics_out is not None:
+        diagnostics_out.append(
+            ImportDiagnostics(
+                header_col_count=header_col_count,
+                max_col_count=len(headers),
+                too_long_row_count=too_long_row_count,
+                too_short_row_count=too_short_row_count,
+            )
+        )
+
     assert ipc_path is not None
     column_refs = tuple(
         ColumnRef(
             col_id=p_name,
             name=name,
-            ipc_path=ipc_path,
+            ipc_path=(ipc_path if idx < base_num_cols else overhang_paths[idx]),
             physical_name=p_name,
             dtype=_pa_type_to_polars(dtype),
             is_date=(
@@ -1501,7 +1711,11 @@ def import_csv_to_ipc(
     )
 
     return TableSnapshot(
-        description=t("engine.importer.opened", name=file_path.name),
+        description=(
+            snapshot_description
+            if snapshot_description is not None
+            else t("engine.importer.opened", name=file_path.name)
+        ),
         physical_row_count=total_rows,
         columns=column_refs,
         base_row_ids_path=None,
@@ -1509,3 +1723,67 @@ def import_csv_to_ipc(
         view_row_ids_path=None,
         visible_rows=total_rows,
     )
+
+
+def import_csv_to_ipc(
+    cfg: CsvImportConfig,
+    temp_store: TempStore,
+    cancel: CancelToken | None = None,
+    progress: ProgressCallback = noop_progress,
+    batch_size: int = BATCH_SIZE,
+    memory_mode: MemoryMode = "eco",
+    unparsable_overrides_out: dict[str, dict[int, str]] | None = None,
+    unparsable_overlay_limit: int = OVERLAY_PROMOTION_THRESHOLD,
+    diagnostics_out: list[ImportDiagnostics] | None = None,
+) -> TableSnapshot:
+    """Stream-import a CSV file into fixed-size uncompressed Arrow IPC RecordBatches."""
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be > 0, got {batch_size}")
+
+    file_path = Path(cfg.path)
+    total_bytes = file_path.stat().st_size
+
+    # Phase 10/14/29: Optional Gang-1 fast batched import (Polars or PyArrow streaming)
+    fast_backend, has_quoted_newline = _choose_fast_import_backend(
+        cfg, file_path, total_bytes, memory_mode
+    )
+    if fast_backend is not None:
+        fast_snap = _try_polars_fast_import(
+            cfg=cfg,
+            file_path=file_path,
+            total_bytes=total_bytes,
+            temp_store=temp_store,
+            cancel=cancel,
+            progress=progress,
+            batch_size=batch_size,
+            unparsable_overrides_out=unparsable_overrides_out,
+            unparsable_overlay_limit=unparsable_overlay_limit,
+            backend=fast_backend,
+            has_quoted_newline=has_quoted_newline,
+        )
+        if fast_snap is not None:
+            if diagnostics_out is not None:
+                n_cols = len(fast_snap.columns)
+                diagnostics_out.append(
+                    ImportDiagnostics(
+                        header_col_count=n_cols,
+                        max_col_count=n_cols,
+                        too_long_row_count=0,
+                        too_short_row_count=0,
+                    )
+                )
+            return fast_snap
+
+    progress(0, t("engine.importer.opening", name=file_path.name))
+    with open_raw_csv_rows(cfg, cancel=cancel, progress=progress) as reader:
+        return import_row_iterator_to_ipc(
+            reader,
+            cfg,
+            temp_store,
+            cancel=cancel,
+            progress=progress,
+            batch_size=batch_size,
+            unparsable_overrides_out=unparsable_overrides_out,
+            unparsable_overlay_limit=unparsable_overlay_limit,
+            diagnostics_out=diagnostics_out,
+        )

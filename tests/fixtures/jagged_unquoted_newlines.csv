@@ -1,0 +1,12 @@
+ID;Name;Beschreibung;Datum;Kategorie;Betrag
+2001;Anna Weber;Normale Lieferung ohne Umbruch;01.02.2026;P;120.00
+2002;Ben Schulz;Erste Zeile der Beschreibung
+zweite Zeile nach ungequotetem Umbruch;02.02.2026;G;250.00
+2003;Clara Koch;Leere Felder am Ende muessen intakt bleiben;03.02.2026;;
+2004;David Becker;Mehrzeiliger Eintrag
+Teil zwei
+Teil drei;04.02.2026;G;410.50
+2005;Elena Hoffmann;Echte leere Spalten am Ende;;;
+2006;Felix Richter;Umbruch am Anfang
+Fortsetzung direkt im Text;06.02.2026;P;89.90
+2007;Greta Klein;Saubere Abschlusszeile;07.02.2026;P;33.00

@@ -254,6 +254,24 @@ MemoryMode = Literal["eco", "auto", "turbo"]
 
 
 @dataclass(frozen=True, slots=True)
+class ImportDiagnostics:
+    """Diagnostics captured during CSV import regarding jagged row widths."""
+
+    header_col_count: int = 0
+    max_col_count: int = 0
+    too_long_row_count: int = 0
+    too_short_row_count: int = 0
+
+    @property
+    def jagged_row_count(self) -> int:
+        return self.too_long_row_count + self.too_short_row_count
+
+    @property
+    def has_jagged_rows(self) -> bool:
+        return self.jagged_row_count > 0
+
+
+@dataclass(frozen=True, slots=True)
 class MemoryStatus:
     """Live RAM and LRU column-block cache telemetry for adaptive memory modes."""
 

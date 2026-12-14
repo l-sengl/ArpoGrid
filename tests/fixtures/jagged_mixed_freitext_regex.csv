@@ -1,0 +1,14 @@
+ID;Name;Beschreibung;Datum;Notiz;Kategorie
+3001;Anna Weber;Standardpaket Nord;10.03.2026;Alles geprueft;P
+3002;Ben Schulz;Monitor; 27 Zoll; UHD;11.03.2026;Kunde ruft an;G
+3003;Clara Koch;Laptop 14 Zoll;12.03.2026;Express; bitte vor 10 Uhr; Klingel defekt;G
+3004;David Becker;Drucker; A4; Duplexdruck;13.03.2026;Rechnung getrennt; per Mail;P
+3005;Elena Hoffmann;Schreibtisch
+mit Kabelwanne;14.03.2026;2. OG links;G
+3006;Felix Richter;Buerostuhl;15.03.2026;Abstellgenehmigung
+Garage hinten;P
+3007;Greta Klein;Kombifehler; 27 Zoll
+inkl. Wandhalterung;16.03.2026;Rueckruf; dringend;G
+3008;Hannes Wolf;Intakte Zeile mit leeren Feldern;17.03.2026;;P
+3009;Iris Neumann;Unloesbare Zeile; kein gueltiges Datum; falscher Code;XYZ
+3010;Jonas Schwarz;Abschlusszeile sauber;19.03.2026;OK;P

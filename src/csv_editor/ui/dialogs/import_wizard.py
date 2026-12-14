@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 
 from csv_editor.engine.csv_engine import CsvEngine
 from csv_editor.engine.dates import get_import_column_type_options
+from csv_editor.engine.jagged_repair import JaggedRepairConfig
 from csv_editor.engine.types import (
     CsvImportConfig,
     ImportColumnType,
@@ -37,6 +38,7 @@ from csv_editor.engine.types import (
 )
 from csv_editor.engine.user_config import UserConfig, load_user_config, save_user_config
 from csv_editor.i18n import t
+from csv_editor.ui.dialogs.jagged_repair_dialog import JaggedRepairDialog
 
 _COMMON_ENCODINGS: tuple[str, ...] = (
     "utf-8",
@@ -116,6 +118,7 @@ class ImportWizardDialog(QDialog):
         self._updating_controls = False
         self._column_types: dict[int, ImportColumnType] = {}
         self._last_headers: list[str] = []
+        self._repair_config: JaggedRepairConfig | None = None
         self.column_type_combos: list[QComboBox] = []
 
         self.setWindowTitle(t("dialogs.import_wizard.title", name=self._file_path.name))
@@ -275,8 +278,16 @@ class ImportWizardDialog(QDialog):
         self.save_default_button.setToolTip(t("dialogs.import_wizard.save_default_tooltip"))
         self.save_default_button.clicked.connect(self.save_as_default)
         self.save_default_status_label = QLabel("", self)
+        self.advanced_repair_button = QPushButton(
+            t("dialogs.import_wizard.advanced_repair_btn"), self
+        )
+        self.advanced_repair_button.setToolTip(
+            t("dialogs.import_wizard.advanced_repair_tooltip")
+        )
+        self.advanced_repair_button.clicked.connect(self.open_advanced_repair_dialog)
         bottom_row.addWidget(self.save_default_button)
         bottom_row.addWidget(self.save_default_status_label)
+        bottom_row.addWidget(self.advanced_repair_button)
         bottom_row.addStretch(1)
 
         buttons = QDialogButtonBox(
@@ -535,6 +546,23 @@ class ImportWizardDialog(QDialog):
         if self._updating_controls:
             return
         self.refresh_preview()
+
+    def get_repair_config(self) -> JaggedRepairConfig | None:
+        """Return the Weg 2 `JaggedRepairConfig` if chosen via Advanced Import, else None."""
+        return self._repair_config
+
+    def open_advanced_repair_dialog(self) -> bool:
+        """Open Weg 2 'Erweitertes Einlesen (Struktur-Reparatur)' prefilled with current dialect."""
+        dlg = JaggedRepairDialog(
+            self.get_config(),
+            parent=self,
+            initial_repair_cfg=self._repair_config,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return False
+        self._repair_config = dlg.get_repair_config()
+        self.accept()
+        return True
 
     def get_config(self) -> CsvImportConfig:
         """Build the current `CsvImportConfig` from all dialog controls."""

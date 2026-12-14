@@ -43,6 +43,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QFileDialog,
     QInputDialog,
     QLabel,
@@ -63,6 +64,7 @@ from csv_editor.engine.file_lock import (
     capture_file_fingerprint,
     has_external_modification,
 )
+from csv_editor.engine.jagged_repair import JaggedRepairConfig, JaggedRepairSummary
 from csv_editor.engine.recipe import Recipe, RecipeRunner
 from csv_editor.engine.types import (
     CancelToken,
@@ -71,6 +73,7 @@ from csv_editor.engine.types import (
     CsvImportConfig,
     ExpressionMode,
     FilterCondition,
+    ImportDiagnostics,
     LineTerminatorOption,
     MemoryMode,
     NumberDisplayFormat,
@@ -101,6 +104,10 @@ from csv_editor.ui.dialogs.date_format_dialog import DateFormatDialog
 from csv_editor.ui.dialogs.export_dialog import ExportDialog
 from csv_editor.ui.dialogs.find_replace import FindReplaceDialog
 from csv_editor.ui.dialogs.import_wizard import ImportWizardDialog
+from csv_editor.ui.dialogs.jagged_repair_dialog import (
+    CollapseOverlongDialog,
+    JaggedRepairDialog,
+)
 from csv_editor.ui.dialogs.mass_ops import (
     DeduplicateDialog,
     DeleteEveryNthDialog,
@@ -397,6 +404,8 @@ class MainWindow(QMainWindow):
         self._table_view.mojibake_requested.connect(self.open_mojibake_dialog)
         self._table_view.column_type_requested.connect(self.open_column_type_dialog)
         self._table_view.date_format_requested.connect(self.open_date_format_dialog)
+        self._table_view.collapse_overlong_requested.connect(self.open_collapse_overlong_dialog)
+        self._table_view.merge_newline_row_requested.connect(self.merge_next_unfiltered_row_at)
         self._table_view.current_cell_changed.connect(self._on_current_cell_changed)
         if self._table_view.selectionModel() is not None:
             self._table_view.selectionModel().selectionChanged.connect(
@@ -619,6 +628,16 @@ class MainWindow(QMainWindow):
         self.action_date_format.setShortcut(QKeySequence("Ctrl+1"))
         self.action_date_format.triggered.connect(lambda: self.open_date_format_dialog(None))
 
+        self.action_collapse_overlong = QAction(t("menu.actions.collapse_overlong"), self)
+        self.action_collapse_overlong.triggered.connect(
+            lambda: self.open_collapse_overlong_dialog()
+        )
+
+        self.action_merge_newline_row = QAction(t("menu.actions.merge_newline_row"), self)
+        self.action_merge_newline_row.triggered.connect(
+            lambda: self.merge_next_unfiltered_row_at()
+        )
+
         self.action_python_calc = QAction(t("menu.actions.python_calc"), self)
         self.action_python_calc.setShortcut(QKeySequence("Ctrl+E"))
         self.action_python_calc.setToolTip(t("menu.actions.python_calc_tooltip"))
@@ -671,6 +690,9 @@ class MainWindow(QMainWindow):
         data_menu.addAction(self.action_mojibake_repair)
         data_menu.addAction(self.action_column_type)
         data_menu.addAction(self.action_date_format)
+        data_menu.addSeparator()
+        data_menu.addAction(self.action_collapse_overlong)
+        data_menu.addAction(self.action_merge_newline_row)
         data_menu.addSeparator()
         data_menu.addAction(self.action_python_calc)
         data_menu.addAction(self.action_recipe_panel)
@@ -1139,6 +1161,9 @@ class MainWindow(QMainWindow):
         self.action_mojibake_repair.setEnabled(has_doc)
         self.action_column_type.setEnabled(has_doc)
         self.action_date_format.setEnabled(has_doc)
+        can_repair = has_doc and not self.is_read_only
+        self.action_collapse_overlong.setEnabled(can_repair)
+        self.action_merge_newline_row.setEnabled(can_repair)
         self.action_python_calc.setEnabled(has_doc)
         self._formula_bar.setEnabled(has_doc)
         self.reset_filters_button.setVisible(has_filters)
@@ -1483,7 +1508,13 @@ class MainWindow(QMainWindow):
             self._restore_previous_lock_state(*prev_lock)
             return
         cfg = wizard.get_config()
-        self.load_csv_config(cfg, open_mode=resolved_mode, _prev_lock=prev_lock)
+        repair_cfg = wizard.get_repair_config()
+        if repair_cfg is not None:
+            self.load_csv_repaired_config(
+                cfg, repair_cfg, open_mode=resolved_mode, _prev_lock=prev_lock
+            )
+        else:
+            self.load_csv_config(cfg, open_mode=resolved_mode, _prev_lock=prev_lock)
 
     def load_csv_config(
         self,
@@ -1552,6 +1583,9 @@ class MainWindow(QMainWindow):
                 ),
                 5000,
             )
+            diag = self._engine.last_import_diagnostics
+            if diag.has_jagged_rows and self._user_config.warn_jagged_rows_on_import:
+                self._show_jagged_rows_warning(cfg, diag, open_mode=resolved_mode)
 
         self._run_background_task(
             title=t("tasks.import_title"),
@@ -1564,6 +1598,353 @@ class MainWindow(QMainWindow):
             on_failed=lambda _err: self._restore_previous_lock_state(*prev_lock),
         )
         return True
+
+    def _show_jagged_rows_warning(
+        self,
+        cfg: CsvImportConfig,
+        diag: ImportDiagnostics,
+        *,
+        open_mode: Literal["normal", "read_only", "working_copy"] = "normal",
+    ) -> None:
+        """Display the localized jagged-rows warning popup with 'Don't show again' & repair jump."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(t("dialogs.jagged_warning.title"))
+        box.setText(
+            t(
+                "dialogs.jagged_warning.message",
+                jagged=diag.jagged_row_count,
+                header_cols=diag.header_col_count,
+                too_long=diag.too_long_row_count,
+                too_short=diag.too_short_row_count,
+            )
+        )
+        dont_show_cb = QCheckBox(t("dialogs.jagged_warning.dont_show_again"), box)
+        box.setCheckBox(dont_show_cb)
+        btn_repair = box.addButton(
+            t("dialogs.jagged_warning.repair_btn"), QMessageBox.ButtonRole.ActionRole
+        )
+        btn_ok = box.addButton(
+            t("dialogs.jagged_warning.ok_btn"), QMessageBox.ButtonRole.AcceptRole
+        )
+        box.setDefaultButton(btn_ok)
+        box.exec()
+
+        if dont_show_cb.isChecked():
+            self._user_config.warn_jagged_rows_on_import = False
+            save_user_config(self._user_config, path=self._config_path)
+
+        if box.clickedButton() is btn_repair:
+            self.open_jagged_repair_dialog(cfg, open_mode=open_mode)
+
+    def open_jagged_repair_dialog(
+        self,
+        cfg: CsvImportConfig,
+        *,
+        open_mode: Literal["normal", "read_only", "working_copy"] | None = None,
+    ) -> bool:
+        """Open Weg 2 'Erweitertes Einlesen (Struktur-Reparatur)' and re-import on accept."""
+        dlg = JaggedRepairDialog(cfg, parent=self)
+        if dlg.exec() != JaggedRepairDialog.DialogCode.Accepted:
+            return False
+        repair_cfg = dlg.get_repair_config()
+        effective_mode = open_mode if open_mode is not None else self._doc_open_mode
+        return self.load_csv_repaired_config(cfg, repair_cfg, open_mode=effective_mode)
+
+    def load_csv_repaired_config(
+        self,
+        cfg: CsvImportConfig,
+        repair_cfg: JaggedRepairConfig,
+        open_mode: Literal["normal", "read_only", "working_copy"] | None = None,
+        *,
+        _prev_lock: (
+            tuple[Path | None, Literal["normal", "read_only", "working_copy"]] | None
+        ) = None,
+    ) -> bool:
+        """Stream-repair and import `cfg` via Weg 2 solver on a background thread."""
+        file_path = Path(cfg.path)
+        prev_lock = (
+            _prev_lock
+            if _prev_lock is not None
+            else (self._current_file, self._doc_open_mode)
+        )
+        if open_mode is None:
+            resolved_mode = self._resolve_lock_for_open(file_path)
+            if resolved_mode is None:
+                self._restore_previous_lock_state(*prev_lock)
+                return False
+        else:
+            resolved_mode = open_mode
+            if resolved_mode != "normal":
+                self._lock_manager.release()
+
+        concrete_eol = _detect_concrete_eol(file_path, cfg.line_terminator)
+        next_export_template = CsvExportConfig(
+            path=file_path,
+            encoding=cfg.encoding,
+            delimiter=cfg.delimiter,
+            quote_char=cfg.quote_char or "",
+            line_terminator=concrete_eol,
+            include_header=cfg.has_header,
+        )
+
+        def _on_repaired_loaded(result: tuple[TableSnapshot, JaggedRepairSummary]) -> None:
+            snapshot, summary = result
+            self._doc_open_mode = resolved_mode
+            self._last_open_dir = file_path.resolve().parent
+            if resolved_mode == "working_copy":
+                self._current_file = None
+                self._working_copy_source_name = file_path.name
+                self._file_fingerprint = None
+            else:
+                self._current_file = file_path
+                self._working_copy_source_name = None
+                self._file_fingerprint = capture_file_fingerprint(file_path)
+            self._active_export_template = next_export_template
+            self._clean_snapshot = snapshot
+            self._table_view.show_all_columns()
+            self._model.set_phantom_enabled(resolved_mode != "read_only")
+            self._model.set_snapshot(snapshot)
+            self._update_ui_state()
+            mode_hint = (
+                t("window.read_only_suffix")
+                if resolved_mode == "read_only"
+                else (t("window.working_copy_suffix") if resolved_mode == "working_copy" else "")
+            )
+            self.statusBar().showMessage(
+                t(
+                    "status.repaired_loaded",
+                    name=file_path.name,
+                    mode_hint=mode_hint,
+                    rows=snapshot.total_rows,
+                    repaired=summary.repaired_count,
+                    ambiguous=summary.ambiguous_count,
+                    unresolved=summary.unresolved_count,
+                ),
+                8000,
+            )
+
+        self._run_background_task(
+            title=t("tasks.jagged_import_title"),
+            initial_message=t("tasks.jagged_import_init", name=file_path.name),
+            fn=lambda cancel, progress: self._engine.load_csv_repaired(
+                cfg, repair_cfg, cancel=cancel, progress=progress
+            ),
+            on_finished=_on_repaired_loaded,
+            on_cancelled=lambda: self._restore_previous_lock_state(*prev_lock),
+            on_failed=lambda _err: self._restore_previous_lock_state(*prev_lock),
+        )
+        return True
+
+    def open_collapse_overlong_dialog(
+        self,
+        fallback_row: int | None = None,
+        fallback_col: int | None = None,
+    ) -> None:
+        """Weg 1A: Open dialog to collapse selected cells or trim overlong rows to header width."""
+        snap = self._model.snapshot
+        if snap is None or self.is_read_only or len(snap.columns) <= 1 or snap.visible_rows <= 0:
+            return
+
+        sel_model = self._table_view.selectionModel()
+        ranges = sel_model.selection() if sel_model is not None else []
+        n_rows = snap.visible_rows
+        n_cols = len(snap.columns)
+
+        row_slices: list[slice] = []
+        min_c = n_cols
+        max_c = -1
+        for r in ranges:
+            if not r.isValid() or r.isEmpty():
+                continue
+            top = max(0, r.top())
+            bottom = min(n_rows - 1, r.bottom())
+            left = max(0, r.left())
+            right = min(n_cols - 1, r.right())
+            if top <= bottom and left <= right:
+                row_slices.append(slice(top, bottom + 1))
+                min_c = min(min_c, left)
+                max_c = max(max_c, right)
+
+        if not row_slices:
+            cur = self._table_view.currentIndex()
+            r0 = fallback_row if fallback_row is not None else (cur.row() if cur.isValid() else 0)
+            c0 = (
+                fallback_col
+                if fallback_col is not None
+                else (cur.column() if cur.isValid() else 0)
+            )
+            r0 = max(0, min(r0, n_rows - 1))
+            c0 = max(0, min(c0, n_cols - 1))
+            row_slices = [slice(r0, r0 + 1)]
+            min_c = max_c = c0
+
+        # Count unique selected rows
+        merged_spans: list[tuple[int, int]] = []
+        for s, e in sorted((sl.start, sl.stop) for sl in row_slices):
+            if merged_spans and s <= merged_spans[-1][1]:
+                merged_spans[-1] = (merged_spans[-1][0], max(merged_spans[-1][1], e))
+            else:
+                merged_spans.append((s, e))
+        sel_row_count = sum(e - s for s, e in merged_spans)
+        norm_slices = [slice(s, e) for s, e in merged_spans]
+
+        diag_hdr = self._engine.last_import_diagnostics.header_col_count
+        default_target = diag_hdr if 0 < diag_hdr < n_cols else max(1, n_cols - 1)
+        last_cfg = self._engine.last_import_config
+        default_joiner = (
+            last_cfg.delimiter
+            if last_cfg is not None
+            else (
+                self._active_export_template.delimiter
+                if self._active_export_template is not None
+                else ";"
+            )
+        )
+
+        dlg = CollapseOverlongDialog(
+            start_col_idx=min_c,
+            end_col_idx=max_c,
+            start_col_name=snap.columns[min_c].name,
+            end_col_name=snap.columns[max_c].name,
+            total_cols=n_cols,
+            default_target_cols=default_target,
+            selected_row_count=sel_row_count,
+            visible_row_count=snap.visible_rows,
+            total_row_count=snap.total_rows,
+            default_joiner=default_joiner,
+            parent=self,
+        )
+        if dlg.exec() != CollapseOverlongDialog.DialogCode.Accepted:
+            return
+        opts = dlg.get_options()
+
+        def _on_done(result: tuple[TableSnapshot, int, int]) -> None:
+            new_snap, modified, dropped = result
+            self._model.apply_snapshot(new_snap)
+            if modified > 0 or dropped > 0:
+                self.statusBar().showMessage(
+                    t("status.collapse_done", rows=modified, dropped=dropped), 5000
+                )
+            else:
+                self.statusBar().showMessage(t("status.collapse_no_changes"), 4000)
+
+        def _run_op(
+            cancel: CancelToken, progress: Callable[[int, str], None]
+        ) -> tuple[TableSnapshot, int, int]:
+            return self._engine.collapse_cells_and_shift_left(
+                mode=opts.mode,
+                start_col_idx=min_c,
+                end_col_idx=max_c if opts.mode == "selection" else None,
+                target_col_count=opts.target_col_count,
+                scope=opts.scope,
+                row_ranges=norm_slices,
+                joiner=opts.joiner,
+                drop_empty_overhang_cols=opts.drop_empty_overhang_cols,
+                cancel=cancel,
+                progress=progress,
+            )
+
+        est_rows = (
+            sel_row_count
+            if opts.mode == "selection" or opts.scope == "selected"
+            else (snap.visible_rows if opts.scope == "visible" else snap.total_rows)
+        )
+        if est_rows * max(1, n_cols - min_c) > 20_000:
+            self._run_background_task(
+                title=t("tasks.collapse_title"),
+                initial_message=t("tasks.collapse_init"),
+                fn=_run_op,
+                on_finished=_on_done,
+            )
+        else:
+            _on_done(_run_op(CancelToken(), lambda _p, _m: None))
+
+    def merge_next_unfiltered_row_at(
+        self,
+        visual_row: int | None = None,
+        col_idx: int | None = None,
+    ) -> None:
+        """Weg 1B: Merge the selected cell with the next physical/unfiltered row in base_row_ids."""
+        snap = self._model.snapshot
+        if snap is None or self.is_read_only or snap.visible_rows <= 0 or not snap.columns:
+            return
+
+        cur = self._table_view.currentIndex()
+        vrow = visual_row if visual_row is not None else (cur.row() if cur.isValid() else 0)
+        cidx = col_idx if col_idx is not None else (cur.column() if cur.isValid() else 0)
+        if not (0 <= vrow < snap.visible_rows) or not (0 <= cidx < len(snap.columns)):
+            return
+
+        preview = self._engine.preview_merge_next_unfiltered_row(vrow, cidx)
+        if not preview.has_next_row:
+            QMessageBox.information(
+                self,
+                t("dialogs.merge_newline.no_next_title"),
+                t("dialogs.merge_newline.no_next_msg"),
+            )
+            return
+
+        allow_overwrite = False
+        if preview.overwrite_conflicts:
+            lines = [
+                t(
+                    "dialogs.merge_newline.overwrite_line",
+                    col=c.col_name,
+                    existing=c.existing_value,
+                    incoming="" if c.incoming_value is None else c.incoming_value,
+                )
+                for c in preview.overwrite_conflicts[:8]
+            ]
+            hidden_hint = (
+                t("dialogs.merge_newline.hidden_row_hint")
+                if preview.next_is_hidden_by_filter
+                else ""
+            )
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setWindowTitle(t("dialogs.merge_newline.overwrite_title"))
+            box.setText(
+                t(
+                    "dialogs.merge_newline.overwrite_msg",
+                    details="\n".join(lines),
+                    hidden_hint=hidden_hint,
+                )
+            )
+            btn_confirm = box.addButton(
+                t("dialogs.merge_newline.overwrite_confirm"),
+                QMessageBox.ButtonRole.DestructiveRole,
+            )
+            btn_cancel = box.addButton(t("common.cancel"), QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(btn_cancel)
+            box.exec()
+            if box.clickedButton() is not btn_confirm:
+                return
+            allow_overwrite = True
+
+        def _on_merged(result: tuple[TableSnapshot, Any]) -> None:
+            new_snap, _prev = result
+            self._model.apply_snapshot(new_snap)
+            self.statusBar().showMessage(t("status.merge_row_done"), 4000)
+
+        if snap.total_rows > 100_000:
+            self._run_background_task(
+                title=t("tasks.merge_row_title"),
+                initial_message=t("tasks.merge_row_init"),
+                fn=lambda cancel, progress: self._engine.merge_next_unfiltered_row(
+                    vrow,
+                    cidx,
+                    allow_overwrite=allow_overwrite,
+                    cancel=cancel,
+                    progress=progress,
+                ),
+                on_finished=_on_merged,
+            )
+        else:
+            res = self._engine.merge_next_unfiltered_row(
+                vrow, cidx, allow_overwrite=allow_overwrite
+            )
+            _on_merged(res)
 
     def save_current_file(
         self,

@@ -163,6 +163,11 @@ class SettingsDialog(QDialog):
         )
         import_form.addRow("", self.import_has_header_check)
 
+        self.warn_jagged_rows_check = QCheckBox(
+            t("dialogs.settings.warn_jagged_rows"), import_group
+        )
+        import_form.addRow("", self.warn_jagged_rows_check)
+
         self.import_date_target_combo = QComboBox(import_group)
         for label, fmt in _get_import_date_target_formats():
             self.import_date_target_combo.addItem(label, fmt)
@@ -323,6 +328,7 @@ class SettingsDialog(QDialog):
         self.import_all_as_text_check.setChecked(cfg.import_all_as_text)
         self.import_trim_whitespace_check.setChecked(cfg.import_trim_whitespace)
         self.import_has_header_check.setChecked(cfg.import_has_header)
+        self.warn_jagged_rows_check.setChecked(cfg.warn_jagged_rows_on_import)
         fmt_idx = self.import_date_target_combo.findData(cfg.import_date_target_format)
         if fmt_idx >= 0:
             self.import_date_target_combo.setCurrentIndex(fmt_idx)
@@ -508,6 +514,7 @@ class SettingsDialog(QDialog):
             import_trim_whitespace=self.import_trim_whitespace_check.isChecked(),
             import_has_header=self.import_has_header_check.isChecked(),
             import_date_target_format=import_date_fmt,
+            warn_jagged_rows_on_import=self.warn_jagged_rows_check.isChecked(),
             export_delimiter=export_delimiter,
             export_encoding=self.export_encoding_combo.currentText().strip() or "utf-8",
             export_quote_char=str(self.export_quote_combo.currentData()),

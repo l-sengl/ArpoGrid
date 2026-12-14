@@ -1,0 +1,1644 @@
+"""Jagged-row structural repair engine: Weg 1 (Grid actions) & Weg 2 (Streaming import solver).
+
+100% Qt-free engine module operating strictly on `BATCH_SIZE` (65,536) streams via `TempStore`.
+Provides:
+- Weg 1A: Collapse selected cells or trim overlong rows to a target width & shift right cells left.
+- Weg 1B: Merge an unquoted-newline split row with the next *unfiltered* `base_row_ids` row
+  (with overwrite conflict detection and full Undo/Redo).
+- Weg 2: Deterministic streaming solver on raw CSV records with free-text column markers,
+  anchor rules/regexes (including two-stage Calc Date/Time pattern -> exact regex translation),
+  honest traffic-light status (Green/Yellow/Red), live preview, and 65k-batch Arrow IPC import.
+"""
+
+from __future__ import annotations
+
+import re
+from collections import deque
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any, Literal
+
+import numpy as np
+import polars as pl
+import pyarrow as pa
+
+from csv_editor.engine._arrow_utils import (
+    active_row_ids_path,
+    arrow_to_polars_type,
+    coerce_for_arrow,
+    drop_formulas_for_columns,
+    drop_formulas_for_edits,
+    iter_row_id_chunks,
+    polars_to_arrow_type,
+    resolve_visual_rows,
+    write_row_id_chunks,
+)
+from csv_editor.engine._columns import materialize_extra_columns
+from csv_editor.engine.dates import get_date_format_presets
+from csv_editor.engine.exporter import (
+    read_columns_as_polars_frame,
+    read_columns_for_physical_ids,
+    read_row_ids_slice,
+)
+from csv_editor.engine.importer import import_row_iterator_to_ipc, open_raw_csv_rows
+from csv_editor.engine.overlay import EditOverlay, promote_oversized_columns
+from csv_editor.engine.temp_store import TempStore
+from csv_editor.engine.types import (
+    BATCH_SIZE,
+    OVERLAY_PROMOTION_THRESHOLD,
+    CancelToken,
+    ColumnRef,
+    CsvImportConfig,
+    ImportDiagnostics,
+    ProgressCallback,
+    TableSnapshot,
+    noop_progress,
+)
+from csv_editor.i18n import t
+
+# ---------------------------------------------------------------------------
+# Types & Contracts
+# ---------------------------------------------------------------------------
+
+AnchorRuleKind = Literal[
+    "none",
+    "not_empty",
+    "integer",
+    "decimal",
+    "date_time",
+    "value_list",
+    "regex",
+]
+AmbiguityPolicy = Literal["leave_unchanged", "first_match"]
+RepairStatus = Literal["clean", "repaired", "ambiguous", "unresolved"]
+CollapseMode = Literal["selection", "to_target_width"]
+CollapseScope = Literal["selected", "visible", "all"]
+
+
+@dataclass(frozen=True, slots=True)
+class ColumnRepairRule:
+    """Per-column rule for Weg 2 structural CSV repair."""
+
+    col_idx: int
+    is_freetext: bool = False
+    anchor_kind: AnchorRuleKind = "none"
+    anchor_param: str = ""
+    allow_empty: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class JaggedRepairConfig:
+    """Configuration for Weg 2 streaming structural repair."""
+
+    column_rules: tuple[ColumnRepairRule, ...] = ()
+    joiner: str | None = None
+    max_lookahead: int = 5
+    ambiguity_policy: AmbiguityPolicy = "leave_unchanged"
+    expected_col_count: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class JaggedPreviewItem:
+    """Single problem row (or merged group) captured for Weg 2 live Before -> After preview."""
+
+    source_line: int
+    lines_consumed: int
+    status: RepairStatus
+    raw_rows: tuple[tuple[str, ...], ...]
+    repaired_row: tuple[str, ...] | None
+    candidate_count: int
+    alternative_rows: tuple[tuple[str, ...], ...] = ()
+    reason: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class JaggedRepairSummary:
+    """Aggregate traffic-light counts produced by preview or full streaming repair."""
+
+    header_col_count: int = 0
+    total_raw_rows: int = 0
+    total_output_rows: int = 0
+    clean_count: int = 0
+    repaired_count: int = 0
+    ambiguous_count: int = 0
+    unresolved_count: int = 0
+    scan_truncated: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class JaggedPreviewResult:
+    """Live preview payload for `JaggedRepairDialog`."""
+
+    headers: tuple[str, ...]
+    items: tuple[JaggedPreviewItem, ...]
+    summary: JaggedRepairSummary
+    rule_errors: dict[int, str]
+
+
+@dataclass(frozen=True, slots=True)
+class OverwriteConflict:
+    """Describes a non-empty destination cell that would be overwritten by a newline row merge."""
+
+    col_idx: int
+    col_name: str
+    existing_value: Any
+    incoming_value: Any
+
+
+@dataclass(frozen=True, slots=True)
+class MergeRowPreview:
+    """Preflight inspection result for Weg 1B ('Merge next unfiltered row')."""
+
+    has_next_row: bool
+    target_pid: int
+    next_pid: int | None = None
+    next_is_hidden_by_filter: bool = False
+    target_cell_before: Any = None
+    next_first_cell: Any = None
+    merged_cell_preview: str = ""
+    overwrite_conflicts: tuple[OverwriteConflict, ...] = ()
+    extra_cols_needed: int = 0
+
+
+class MergeOverwriteConflictError(ValueError):
+    """Raised when merging the next unfiltered row would overwrite non-empty cells."""
+
+    def __init__(self, conflicts: Sequence[OverwriteConflict]) -> None:
+        self.conflicts: tuple[OverwriteConflict, ...] = tuple(conflicts)
+        col_list = ", ".join(c.col_name for c in self.conflicts)
+        super().__init__(t("engine.jagged.err_overwrite_conflict", cols=col_list))
+
+
+# ---------------------------------------------------------------------------
+# Anchor Presets & Two-Stage Calc Date/Time Pattern -> Regex Translator
+# ---------------------------------------------------------------------------
+
+_DATE_TOKEN_RE = re.compile(
+    r"(%Y|%y|%m|%d|%H|%M|%S|%B|%b|%V|JJJJ|YYYY|JJ|YY|MMMM|MMM|MM|mm|TT|DD|HH|hh|SS|ss|WW|KW|Q)"
+)
+_ISO_8601_REGEX = (
+    r"^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])"
+    r"(?:[T ](?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?"
+    r"(?:Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d)?)?$"
+)
+_VALUE_LIST_SPLIT_RE = re.compile(r"[,;|]+")
+
+
+def get_anchor_rule_kind_options() -> tuple[tuple[str, AnchorRuleKind], ...]:
+    """Return localized Stage-1 anchor rule `(label, AnchorRuleKind)` choices."""
+    return (
+        (t("engine.jagged.anchor_kinds.none"), "none"),
+        (t("engine.jagged.anchor_kinds.not_empty"), "not_empty"),
+        (t("engine.jagged.anchor_kinds.integer"), "integer"),
+        (t("engine.jagged.anchor_kinds.decimal"), "decimal"),
+        (t("engine.jagged.anchor_kinds.date_time"), "date_time"),
+        (t("engine.jagged.anchor_kinds.value_list"), "value_list"),
+        (t("engine.jagged.anchor_kinds.regex"), "regex"),
+    )
+
+
+def get_anchor_date_format_presets() -> tuple[tuple[str, str], ...]:
+    """Return localized Stage-2 Date/Time format `(label, pattern)` presets."""
+    base_presets = list(get_date_format_presets())
+    extra_presets = [
+        (t("engine.jagged.date_presets.hms"), "HH:MM:SS"),
+        (t("engine.jagged.date_presets.hm"), "HH:MM"),
+        (t("engine.jagged.date_presets.iso8601"), "ISO-8601"),
+    ]
+    return tuple(base_presets + extra_presets)
+
+
+def date_pattern_to_regex(pattern: str) -> str:
+    """Translate a Calc date/time pattern (or ISO-8601 / strftime) into an exact `^...$` regex."""
+    raw = pattern.strip()
+    if not raw:
+        raise ValueError(t("engine.jagged.err_empty_date_pattern"))
+    if raw.upper() in ("ISO-8601", "ISO8601"):
+        return _ISO_8601_REGEX
+
+    has_ww = "WW" in raw or "%V" in raw
+    parts: list[str] = ["^"]
+    pos = 0
+    for match in _DATE_TOKEN_RE.finditer(raw):
+        start, end = match.span()
+        if start > pos:
+            parts.append(re.escape(raw[pos:start]))
+        tok = match.group(0)
+        if tok in ("JJJJ", "YYYY", "%Y"):
+            parts.append(r"\d{4}")
+        elif tok in ("JJ", "YY", "%y"):
+            parts.append(r"\d{2}")
+        elif tok in ("MMMM", "%B"):
+            parts.append(r"[A-Za-zÄÖÜäöüß]+")
+        elif tok in ("MMM", "%b"):
+            parts.append(r"[A-Za-zÄÖÜäöüß]{3,4}\.?")
+        elif tok == "MM":
+            prev_ch = raw[start - 1] if start > 0 else ""
+            next_ch = raw[end] if end < len(raw) else ""
+            if prev_ch == ":" or next_ch == ":":
+                parts.append(r"[0-5]\d")
+            else:
+                parts.append(r"(?:0[1-9]|1[0-2])")
+        elif tok in ("mm", "%M"):
+            parts.append(r"[0-5]\d")
+        elif tok == "%m":
+            parts.append(r"(?:0[1-9]|1[0-2])")
+        elif tok in ("TT", "DD", "%d"):
+            parts.append(r"(?:0[1-9]|[12]\d|3[01])")
+        elif tok in ("HH", "hh", "%H"):
+            parts.append(r"(?:[01]\d|2[0-3])")
+        elif tok in ("SS", "ss", "%S"):
+            parts.append(r"[0-5]\d")
+        elif tok == "KW":
+            parts.append(r"KW" if has_ww else r"KW\s+(?:0[1-9]|[1-4]\d|5[0-3])")
+        elif tok in ("WW", "%V"):
+            parts.append(r"(?:0[1-9]|[1-4]\d|5[0-3])")
+        elif tok == "Q":
+            parts.append(r"Q[1-4]")
+        else:
+            parts.append(re.escape(tok))
+        pos = end
+
+    if pos < len(raw):
+        parts.append(re.escape(raw[pos:]))
+    parts.append("$")
+    return "".join(parts)
+
+
+def anchor_rule_to_regex_pattern(rule: ColumnRepairRule) -> tuple[str | None, str | None]:
+    """Return `(regex_source, error_message)` for `rule` (without raising)."""
+    kind = rule.anchor_kind
+    if kind == "none":
+        return None, None
+    if kind == "not_empty":
+        return r"^\s*\S.*$", None
+    if kind == "integer":
+        return r"^[+-]?\d+$", None
+    if kind == "decimal":
+        return r"^[+-]?(?:\d+(?:[.,]\d+)?|[.,]\d+)$", None
+    if kind == "date_time":
+        param = rule.anchor_param.strip() or "TT.MM.JJJJ"
+        try:
+            return date_pattern_to_regex(param), None
+        except ValueError as exc:
+            return None, str(exc)
+    if kind == "value_list":
+        items = [
+            tok.strip() for tok in _VALUE_LIST_SPLIT_RE.split(rule.anchor_param) if tok.strip()
+        ]
+        if not items:
+            return None, t("engine.jagged.err_empty_value_list")
+        alts = "|".join(re.escape(v) for v in items)
+        return f"^(?:{alts})$", None
+    if kind == "regex":
+        raw = rule.anchor_param
+        if not raw:
+            return None, t("engine.jagged.err_empty_regex")
+        return raw, None
+    return None, None
+
+
+def compile_anchor_rule(rule: ColumnRepairRule) -> tuple[re.Pattern[str] | None, str | None]:
+    """Compile a `ColumnRepairRule` into `(re.Pattern | None, error_message | None)`."""
+    pat_src, err = anchor_rule_to_regex_pattern(rule)
+    if err is not None:
+        return None, err
+    if pat_src is None:
+        return None, None
+    flags = re.DOTALL if rule.anchor_kind == "not_empty" else 0
+    try:
+        return re.compile(pat_src, flags), None
+    except re.error as exc:
+        return None, t("engine.jagged.err_invalid_regex", detail=str(exc))
+
+
+def validate_repair_rules(rules: Sequence[ColumnRepairRule]) -> dict[int, str]:
+    """Validate all column rules and return `{col_idx: error_message}` for invalid ones."""
+    errors: dict[int, str] = {}
+    for rule in rules:
+        _pat, err = compile_anchor_rule(rule)
+        if err is not None:
+            errors[rule.col_idx] = err
+    return errors
+
+
+# ---------------------------------------------------------------------------
+# Weg 2: Deterministic Streaming Solver (O(max_lookahead) Memory)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class _CompiledRule:
+    col_idx: int
+    col_name: str
+    is_freetext: bool
+    anchor_kind: AnchorRuleKind
+    pattern: re.Pattern[str] | None
+    allow_empty: bool
+
+
+def _cell_matches_rule(
+    value: str,
+    rule: _CompiledRule,
+    *,
+    trim: bool,
+    strict_empty: bool,
+) -> bool:
+    if rule.pattern is None:
+        return True
+    s = value.strip() if trim else value
+    if rule.anchor_kind == "not_empty":
+        return bool(rule.pattern.match(s))
+    if s == "":
+        return rule.allow_empty if strict_empty else True
+    return bool(rule.pattern.match(s))
+
+
+def _first_anchor_failure(
+    row: Sequence[str],
+    compiled_rules: Sequence[_CompiledRule],
+    *,
+    trim: bool,
+    strict_empty: bool,
+) -> _CompiledRule | None:
+    for idx, rule in enumerate(compiled_rules):
+        if idx >= len(row):
+            if rule.pattern is not None:
+                return rule
+            continue
+        if not _cell_matches_rule(row[idx], rule, trim=trim, strict_empty=strict_empty):
+            return rule
+    return None
+
+
+def _solve_delimiter_excess(
+    raw: list[str],
+    break_positions: frozenset[int],
+    compiled_rules: Sequence[_CompiledRule],
+    freetext_cols: tuple[int, ...],
+    *,
+    joiner: str,
+    trim: bool,
+    max_solutions: int = 3,
+) -> list[list[str]]:
+    """Find up to `max_solutions` valid N-column assignments for `raw` obeying all anchors."""
+    n_cols = len(compiled_rules)
+    m_fields = len(raw)
+    excess = m_fields - n_cols
+    if excess < 0:
+        return []
+
+    freetext_set = set(freetext_cols)
+    strict_empty = True
+
+    if excess == 0:
+        for b_pos in break_positions:
+            if b_pos not in freetext_set:
+                return []
+        if _first_anchor_failure(raw, compiled_rules, trim=trim, strict_empty=strict_empty) is None:
+            return [list(raw)]
+        return []
+
+    if not freetext_cols:
+        return []
+
+    # Pre-check fixed prefix before the first free-text column
+    first_f = freetext_cols[0]
+    for c in range(first_f):
+        if c in break_positions:
+            return []
+        if not _cell_matches_rule(raw[c], compiled_rules[c], trim=trim, strict_empty=strict_empty):
+            return []
+
+    solutions: list[list[str]] = []
+    k = len(freetext_cols)
+    chosen_excess = [0] * k
+
+    def _build_row() -> list[str]:
+        out: list[str] = []
+        offset = 0
+        ft_ptr = 0
+        for c in range(n_cols):
+            if ft_ptr < k and c == freetext_cols[ft_ptr]:
+                e = chosen_excess[ft_ptr]
+                if e == 0:
+                    out.append(raw[c + offset])
+                else:
+                    out.append(joiner.join(raw[c + offset : c + offset + e + 1]))
+                offset += e
+                ft_ptr += 1
+            else:
+                out.append(raw[c + offset])
+        return out
+
+    def _backtrack(ft_idx: int, prev_offset: int, rem_excess: int) -> None:
+        if len(solutions) >= max_solutions:
+            return
+
+        f_col = freetext_cols[ft_idx]
+        next_limit = freetext_cols[ft_idx + 1] if ft_idx + 1 < k else n_cols
+        e_min = rem_excess if ft_idx == k - 1 else 0
+        e_max = rem_excess
+
+        f_rule = compiled_rules[f_col]
+        for e in range(e_min, e_max + 1):
+            new_offset = prev_offset + e
+
+            # Verify fixed columns strictly between f_col and next_limit
+            ok = True
+            for c in range(f_col + 1, next_limit):
+                r_idx = c + new_offset
+                if r_idx in break_positions:
+                    ok = False
+                    break
+                if not _cell_matches_rule(
+                    raw[r_idx], compiled_rules[c], trim=trim, strict_empty=strict_empty
+                ):
+                    ok = False
+                    break
+            if not ok:
+                continue
+
+            # Verify anchor on the freetext column itself if configured
+            if f_rule.pattern is not None:
+                start_r = f_col + prev_offset
+                joined_val = raw[start_r] if e == 0 else joiner.join(raw[start_r : start_r + e + 1])
+                if not _cell_matches_rule(joined_val, f_rule, trim=trim, strict_empty=strict_empty):
+                    continue
+
+            chosen_excess[ft_idx] = e
+            if ft_idx == k - 1:
+                solutions.append(_build_row())
+                if len(solutions) >= max_solutions:
+                    return
+            else:
+                _backtrack(ft_idx + 1, new_offset, rem_excess - e)
+                if len(solutions) >= max_solutions:
+                    return
+
+    _backtrack(0, 0, excess)
+    return solutions
+
+
+def _build_compiled_rules(
+    headers: Sequence[str],
+    repair_cfg: JaggedRepairConfig,
+) -> tuple[list[_CompiledRule], tuple[int, ...], dict[int, str]]:
+    rule_by_idx = {r.col_idx: r for r in repair_cfg.column_rules}
+    compiled: list[_CompiledRule] = []
+    freetext: list[int] = []
+    errors: dict[int, str] = {}
+    for idx, col_name in enumerate(headers):
+        rule = rule_by_idx.get(idx, ColumnRepairRule(col_idx=idx))
+        pat, err = compile_anchor_rule(rule)
+        if err is not None:
+            errors[idx] = err
+        if rule.is_freetext:
+            freetext.append(idx)
+        compiled.append(
+            _CompiledRule(
+                col_idx=idx,
+                col_name=col_name,
+                is_freetext=rule.is_freetext,
+                anchor_kind=rule.anchor_kind,
+                pattern=pat,
+                allow_empty=rule.allow_empty,
+            )
+        )
+    return compiled, tuple(freetext), errors
+
+
+def _read_header_and_initial_rows(
+    reader: Iterator[list[str]],
+    import_cfg: CsvImportConfig,
+    repair_cfg: JaggedRepairConfig,
+) -> tuple[list[str], int, list[tuple[int, list[str]]]]:
+    """Consume `skip_rows` and optional header, returning `(headers, first_data_line, buffered)`."""
+    col_prefix = t("common.column_prefix")
+    skipped = 0
+    line_no = 0
+    for row in reader:
+        line_no += 1
+        if skipped < import_cfg.skip_rows:
+            skipped += 1
+            continue
+        if import_cfg.has_header:
+            headers = [
+                cell.strip() if cell.strip() else f"{col_prefix}_{i + 1}"
+                for i, cell in enumerate(row)
+            ]
+            if repair_cfg.expected_col_count is not None and repair_cfg.expected_col_count > 0:
+                target = repair_cfg.expected_col_count
+                if len(headers) > target:
+                    headers = headers[:target]
+                while len(headers) < target:
+                    headers.append(f"{col_prefix}_{len(headers) + 1}")
+            return headers, line_no + 1, []
+        # No header: derive column count from expected_col_count or first data row
+        target_n = (
+            repair_cfg.expected_col_count
+            if (repair_cfg.expected_col_count is not None and repair_cfg.expected_col_count > 0)
+            else len(row)
+        )
+        headers = [f"{col_prefix}_{i + 1}" for i in range(target_n)]
+        return headers, line_no + 1, [(line_no, row)]
+    return [], line_no + 1, []
+
+
+def _stream_solve_rows(
+    reader: Iterator[list[str]],
+    initial_buffered: Sequence[tuple[int, list[str]]],
+    next_line_no: int,
+    compiled_rules: Sequence[_CompiledRule],
+    freetext_cols: tuple[int, ...],
+    *,
+    joiner: str,
+    max_lookahead: int,
+    ambiguity_policy: AmbiguityPolicy,
+    trim: bool,
+    cancel: CancelToken | None = None,
+) -> Iterator[tuple[RepairStatus, list[str], JaggedPreviewItem | None, int]]:
+    """Yield `(status, output_row, preview_item_if_problem, raw_lines_consumed)` per output row."""
+    n_cols = len(compiled_rules)
+    has_any_anchor = any(r.pattern is not None for r in compiled_rules)
+    lookahead_cap = max(0, int(max_lookahead))
+    buf: deque[tuple[int, list[str]]] = deque(initial_buffered)
+    cur_line = next_line_no
+    eof = False
+
+    def _fill_buffer() -> None:
+        nonlocal cur_line, eof
+        target_len = lookahead_cap + 1
+        while not eof and len(buf) < target_len:
+            try:
+                nxt = next(reader)
+            except StopIteration:
+                eof = True
+                break
+            buf.append((cur_line, nxt))
+            cur_line += 1
+
+    step_counter = 0
+    _fill_buffer()
+
+    while buf:
+        if (step_counter & 4095) == 0 and cancel is not None:
+            cancel.raise_if_cancelled()
+        step_counter += 1
+
+        line_no, row0 = buf[0]
+        m0 = len(row0)
+
+        # Case 1: Exact expected column count (M == N) -> NEVER merge or shift!
+        if m0 == n_cols:
+            buf.popleft()
+            _fill_buffer()
+            fail_rule = _first_anchor_failure(row0, compiled_rules, trim=trim, strict_empty=False)
+            if fail_rule is None:
+                yield ("clean", row0, None, 1)
+            else:
+                reason = t("engine.jagged.reason_anchor_failed", col=fail_rule.col_name)
+                item = JaggedPreviewItem(
+                    source_line=line_no,
+                    lines_consumed=1,
+                    status="unresolved",
+                    raw_rows=(tuple(row0),),
+                    repaired_row=None,
+                    candidate_count=0,
+                    reason=reason,
+                )
+                yield ("unresolved", row0, item, 1)
+            continue
+
+        # Case 2: Overlong row (M > N) -> test delimiter-excess splits across freetext columns
+        if m0 > n_cols:
+            buf.popleft()
+            _fill_buffer()
+            sols = _solve_delimiter_excess(
+                row0,
+                frozenset(),
+                compiled_rules,
+                freetext_cols,
+                joiner=joiner,
+                trim=trim,
+            )
+            if len(sols) == 1:
+                item = JaggedPreviewItem(
+                    source_line=line_no,
+                    lines_consumed=1,
+                    status="repaired",
+                    raw_rows=(tuple(row0),),
+                    repaired_row=tuple(sols[0]),
+                    candidate_count=1,
+                    reason=t("engine.jagged.reason_repaired_delimiter", extra=m0 - n_cols),
+                )
+                yield ("repaired", sols[0], item, 1)
+            elif len(sols) > 1:
+                chosen_out = sols[0] if ambiguity_policy == "first_match" else row0
+                item = JaggedPreviewItem(
+                    source_line=line_no,
+                    lines_consumed=1,
+                    status="ambiguous",
+                    raw_rows=(tuple(row0),),
+                    repaired_row=(tuple(sols[0]) if ambiguity_policy == "first_match" else None),
+                    candidate_count=len(sols),
+                    alternative_rows=tuple(tuple(s) for s in sols),
+                    reason=t("engine.jagged.reason_ambiguous", count=len(sols)),
+                )
+                yield ("ambiguous", chosen_out, item, 1)
+            else:
+                reason = (
+                    t("engine.jagged.reason_no_freetext")
+                    if not freetext_cols
+                    else t("engine.jagged.reason_no_valid_split", actual=m0, expected=n_cols)
+                )
+                item = JaggedPreviewItem(
+                    source_line=line_no,
+                    lines_consumed=1,
+                    status="unresolved",
+                    raw_rows=(tuple(row0),),
+                    repaired_row=None,
+                    candidate_count=0,
+                    reason=reason,
+                )
+                yield ("unresolved", row0, item, 1)
+            continue
+
+        # Case 3: Short row (M < N) -> look ahead up to `max_lookahead` lines for unquoted `\n`
+        if not freetext_cols or lookahead_cap <= 0 or len(buf) <= 1:
+            buf.popleft()
+            _fill_buffer()
+            reason = (
+                t("engine.jagged.reason_no_freetext")
+                if not freetext_cols
+                else t("engine.jagged.reason_too_short_unmatched", actual=m0, expected=n_cols)
+            )
+            item = JaggedPreviewItem(
+                source_line=line_no,
+                lines_consumed=1,
+                status="unresolved",
+                raw_rows=(tuple(row0),),
+                repaired_row=None,
+                candidate_count=0,
+                reason=reason,
+            )
+            yield ("unresolved", row0, item, 1)
+            continue
+
+        combined: list[str] = list(row0) if row0 else [""]
+        break_positions: set[int] = set()
+        consumed_raw: list[tuple[str, ...]] = [tuple(row0)]
+        resolved_status: RepairStatus | None = None
+        resolved_sols: list[list[str]] = []
+        resolved_k = 0
+
+        max_k = min(lookahead_cap, len(buf) - 1)
+        for k_lines in range(1, max_k + 1):
+            _nxt_line, nxt_row = buf[k_lines]
+            # Safety guard: do not swallow a complete intact record matching all anchors
+            if (
+                has_any_anchor
+                and len(nxt_row) == n_cols
+                and _first_anchor_failure(
+                    nxt_row, compiled_rules, trim=trim, strict_empty=False
+                )
+                is None
+            ):
+                break
+
+            eff_next = nxt_row if nxt_row else [""]
+            break_pos = len(combined) - 1
+            break_positions.add(break_pos)
+            combined[-1] = f"{combined[-1]}\n{eff_next[0]}"
+            if len(eff_next) > 1:
+                combined.extend(eff_next[1:])
+            consumed_raw.append(tuple(nxt_row))
+
+            if len(combined) < n_cols:
+                continue
+
+            sols = _solve_delimiter_excess(
+                combined,
+                frozenset(break_positions),
+                compiled_rules,
+                freetext_cols,
+                joiner=joiner,
+                trim=trim,
+            )
+            if len(sols) == 1:
+                resolved_status = "repaired"
+                resolved_sols = sols
+                resolved_k = k_lines
+                break
+            if len(sols) > 1:
+                resolved_status = "ambiguous"
+                resolved_sols = sols
+                resolved_k = k_lines
+                break
+
+        if resolved_status == "repaired":
+            for _ in range(resolved_k + 1):
+                buf.popleft()
+            _fill_buffer()
+            item = JaggedPreviewItem(
+                source_line=line_no,
+                lines_consumed=resolved_k + 1,
+                status="repaired",
+                raw_rows=tuple(consumed_raw),
+                repaired_row=tuple(resolved_sols[0]),
+                candidate_count=1,
+                reason=t("engine.jagged.reason_repaired_newline", lines=resolved_k + 1),
+            )
+            yield ("repaired", resolved_sols[0], item, resolved_k + 1)
+        elif resolved_status == "ambiguous":
+            if ambiguity_policy == "first_match":
+                for _ in range(resolved_k + 1):
+                    buf.popleft()
+                _fill_buffer()
+                out_row = resolved_sols[0]
+                consumed_cnt = resolved_k + 1
+            else:
+                buf.popleft()
+                _fill_buffer()
+                out_row = row0
+                consumed_cnt = 1
+            item = JaggedPreviewItem(
+                source_line=line_no,
+                lines_consumed=consumed_cnt,
+                status="ambiguous",
+                raw_rows=tuple(consumed_raw),
+                repaired_row=(
+                    tuple(resolved_sols[0]) if ambiguity_policy == "first_match" else None
+                ),
+                candidate_count=len(resolved_sols),
+                alternative_rows=tuple(tuple(s) for s in resolved_sols),
+                reason=t("engine.jagged.reason_ambiguous", count=len(resolved_sols)),
+            )
+            yield ("ambiguous", out_row, item, consumed_cnt)
+        else:
+            buf.popleft()
+            _fill_buffer()
+            item = JaggedPreviewItem(
+                source_line=line_no,
+                lines_consumed=1,
+                status="unresolved",
+                raw_rows=(tuple(row0),),
+                repaired_row=None,
+                candidate_count=0,
+                reason=t("engine.jagged.reason_too_short_unmatched", actual=m0, expected=n_cols),
+            )
+            yield ("unresolved", row0, item, 1)
+
+
+def preview_jagged_repair(
+    import_cfg: CsvImportConfig,
+    repair_cfg: JaggedRepairConfig,
+    *,
+    max_preview_problems: int = 100,
+    max_scan_rows: int = 10_000,
+    cancel: CancelToken | None = None,
+) -> JaggedPreviewResult:
+    """Stream-scan up to `max_scan_rows` raw rows and build the live traffic-light preview."""
+    joiner = repair_cfg.joiner if repair_cfg.joiner is not None else import_cfg.delimiter
+    with open_raw_csv_rows(import_cfg, cancel=cancel, report_progress=False) as reader:
+        headers, next_line_no, initial_buf = _read_header_and_initial_rows(
+            reader, import_cfg, repair_cfg
+        )
+        compiled, freetext_cols, rule_errors = _build_compiled_rules(headers, repair_cfg)
+
+        if not headers or rule_errors:
+            return JaggedPreviewResult(
+                headers=tuple(headers),
+                items=(),
+                summary=JaggedRepairSummary(header_col_count=len(headers)),
+                rule_errors=rule_errors,
+            )
+
+        items: list[JaggedPreviewItem] = []
+        raw_seen = 0
+        out_seen = 0
+        clean_cnt = 0
+        repaired_cnt = 0
+        ambiguous_cnt = 0
+        unresolved_cnt = 0
+        truncated = False
+
+        for status, _out_row, item, consumed in _stream_solve_rows(
+            reader,
+            initial_buf,
+            next_line_no,
+            compiled,
+            freetext_cols,
+            joiner=joiner,
+            max_lookahead=repair_cfg.max_lookahead,
+            ambiguity_policy=repair_cfg.ambiguity_policy,
+            trim=import_cfg.trim_whitespace,
+            cancel=cancel,
+        ):
+            raw_seen += consumed
+            out_seen += 1
+            if status == "clean":
+                clean_cnt += 1
+            elif status == "repaired":
+                repaired_cnt += 1
+            elif status == "ambiguous":
+                ambiguous_cnt += 1
+            else:
+                unresolved_cnt += 1
+
+            if item is not None and len(items) < max_preview_problems:
+                items.append(item)
+
+            if raw_seen >= max_scan_rows:
+                truncated = True
+                break
+
+        return JaggedPreviewResult(
+            headers=tuple(headers),
+            items=tuple(items),
+            summary=JaggedRepairSummary(
+                header_col_count=len(headers),
+                total_raw_rows=raw_seen,
+                total_output_rows=out_seen,
+                clean_count=clean_cnt,
+                repaired_count=repaired_cnt,
+                ambiguous_count=ambiguous_cnt,
+                unresolved_count=unresolved_cnt,
+                scan_truncated=truncated,
+            ),
+            rule_errors={},
+        )
+
+
+def import_repaired_csv_to_ipc(
+    import_cfg: CsvImportConfig,
+    repair_cfg: JaggedRepairConfig,
+    temp_store: TempStore,
+    *,
+    cancel: CancelToken | None = None,
+    progress: ProgressCallback = noop_progress,
+    batch_size: int = BATCH_SIZE,
+    unparsable_overrides_out: dict[str, dict[int, str]] | None = None,
+    unparsable_overlay_limit: int = OVERLAY_PROMOTION_THRESHOLD,
+    diagnostics_out: list[ImportDiagnostics] | None = None,
+    summary_out: list[JaggedRepairSummary] | None = None,
+) -> TableSnapshot:
+    """Stream-repair a jagged CSV file directly into 65k-row Arrow IPC batches via `TempStore`."""
+    rule_errors = validate_repair_rules(repair_cfg.column_rules)
+    if rule_errors:
+        first_err = next(iter(rule_errors.values()))
+        raise ValueError(first_err)
+
+    joiner = repair_cfg.joiner if repair_cfg.joiner is not None else import_cfg.delimiter
+    file_path = Path(import_cfg.path)
+    progress(0, t("engine.jagged.importing_repaired", name=file_path.name))
+
+    counts = {
+        "raw": 0,
+        "out": 0,
+        "clean": 0,
+        "repaired": 0,
+        "ambiguous": 0,
+        "unresolved": 0,
+    }
+
+    with open_raw_csv_rows(import_cfg, cancel=cancel, progress=progress) as reader:
+        headers, next_line_no, initial_buf = _read_header_and_initial_rows(
+            reader, import_cfg, repair_cfg
+        )
+        compiled, freetext_cols, comp_errors = _build_compiled_rules(headers, repair_cfg)
+        if comp_errors:
+            raise ValueError(next(iter(comp_errors.values())))
+
+        def _repaired_row_gen() -> Iterator[list[str]]:
+            if not headers:
+                return
+            for status, out_row, _item, consumed in _stream_solve_rows(
+                reader,
+                initial_buf,
+                next_line_no,
+                compiled,
+                freetext_cols,
+                joiner=joiner,
+                max_lookahead=repair_cfg.max_lookahead,
+                ambiguity_policy=repair_cfg.ambiguity_policy,
+                trim=import_cfg.trim_whitespace,
+                cancel=cancel,
+            ):
+                counts["raw"] += consumed
+                counts["out"] += 1
+                counts[status] += 1
+                yield out_row
+
+        snap = import_row_iterator_to_ipc(
+            _repaired_row_gen(),
+            import_cfg,
+            temp_store,
+            initial_headers=headers,
+            header_col_count_override=len(headers),
+            consume_header_and_skip=False,
+            cancel=cancel,
+            progress=progress,
+            batch_size=batch_size,
+            unparsable_overrides_out=unparsable_overrides_out,
+            unparsable_overlay_limit=unparsable_overlay_limit,
+            diagnostics_out=diagnostics_out,
+            snapshot_description=t("engine.jagged.repaired_opened", name=file_path.name),
+        )
+
+    if summary_out is not None:
+        summary_out.append(
+            JaggedRepairSummary(
+                header_col_count=len(headers),
+                total_raw_rows=counts["raw"],
+                total_output_rows=counts["out"],
+                clean_count=counts["clean"],
+                repaired_count=counts["repaired"],
+                ambiguous_count=counts["ambiguous"],
+                unresolved_count=counts["unresolved"],
+                scan_truncated=False,
+            )
+        )
+    return snap
+
+
+# ---------------------------------------------------------------------------
+# Weg 1A: Collapse Cells / Trim Overlong Rows & Shift Right Cells Left
+# ---------------------------------------------------------------------------
+
+
+def _normalize_row_slices(row_ranges: Sequence[slice], limit: int) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    for sl in row_ranges:
+        s, e, _ = sl.indices(limit)
+        if s < e:
+            spans.append((s, e))
+    if not spans:
+        return []
+    spans.sort()
+    merged: list[tuple[int, int]] = []
+    cur_s, cur_e = spans[0]
+    for s, e in spans[1:]:
+        if s <= cur_e:
+            cur_e = max(cur_e, e)
+        else:
+            merged.append((cur_s, cur_e))
+            cur_s, cur_e = s, e
+    merged.append((cur_s, cur_e))
+    return merged
+
+
+def _column_is_all_empty(
+    snapshot: TableSnapshot,
+    col_ref: ColumnRef,
+    overlay: EditOverlay,
+    temp_store: TempStore,
+    cancel: CancelToken | None = None,
+) -> bool:
+    """Stream-check whether `col_ref` is completely empty/null across ALL `total_rows`."""
+    total = snapshot.total_rows
+    if total <= 0:
+        return True
+    base_path = snapshot.base_row_ids_path
+    pos = 0
+    while pos < total:
+        if cancel is not None:
+            cancel.raise_if_cancelled()
+        chunk_len = min(BATCH_SIZE, total - pos)
+        pids: Sequence[int] = (
+            read_row_ids_slice(base_path, pos, chunk_len, temp_store)
+            if base_path is not None
+            else range(pos, pos + chunk_len)
+        )
+        df = read_columns_as_polars_frame(
+            [col_ref], pids, temp_store, overlay=overlay, use_cache=False
+        )
+        s = df[col_ref.col_id]
+        if s.null_count() < s.len():
+            non_null = s.drop_nulls()
+            if non_null.dtype == pl.String:
+                if bool((non_null != "").any()):
+                    return False
+            else:
+                return False
+        pos += chunk_len
+    return True
+
+
+def _is_empty_cell(val: Any) -> bool:
+    return val is None or (isinstance(val, str) and val == "")
+
+
+def _common_shifted_arrow_type(cols: Sequence[ColumnRef], *, force_string: bool) -> pa.DataType:
+    if force_string:
+        return pa.string()
+    types = [polars_to_arrow_type(c.dtype) for c in cols]
+    if any(pa.types.is_string(dt) or pa.types.is_large_string(dt) for dt in types):
+        return pa.string()
+    if any(pa.types.is_boolean(dt) for dt in types):
+        if all(pa.types.is_boolean(dt) for dt in types):
+            return pa.bool_()
+        return pa.string()
+    if any(pa.types.is_float64(dt) for dt in types):
+        return pa.float64()
+    if all(pa.types.is_int64(dt) for dt in types):
+        return pa.int64()
+    return pa.string()
+
+
+def collapse_cells_and_shift_left_op(
+    snapshot: TableSnapshot,
+    cur_overlay: EditOverlay,
+    cur_formulas: dict[str, dict[int, str]],
+    temp_store: TempStore,
+    *,
+    mode: CollapseMode,
+    start_col_idx: int,
+    end_col_idx: int | None = None,
+    target_col_count: int | None = None,
+    scope: CollapseScope = "selected",
+    row_ranges: Sequence[slice] = (),
+    joiner: str = ";",
+    drop_empty_overhang_cols: bool = False,
+    cancel: CancelToken | None = None,
+    progress: ProgressCallback = noop_progress,
+) -> (
+    tuple[
+        tuple[ColumnRef, ...],
+        EditOverlay,
+        dict[str, dict[int, str]],
+        str,
+        int,
+        int,
+    ]
+    | None
+):
+    """Weg 1A: Collapse selected cells or trim overlong rows to `target_col_count` & shift left.
+
+    Returns `(new_columns, new_overlay, new_formulas, description, modified_rows, dropped_cols)`
+    or `None` if no cells were modified and no empty overhang columns were removed.
+    """
+    n_cols = len(snapshot.columns)
+    if n_cols <= 1 or snapshot.total_rows <= 0:
+        return None
+    if not (0 <= start_col_idx < n_cols):
+        raise IndexError(f"Column index out of bounds: {start_col_idx}")
+
+    if mode == "selection":
+        if end_col_idx is None or end_col_idx <= start_col_idx or end_col_idx >= n_cols:
+            raise ValueError(
+                f"Selection collapse requires start_col_idx < end_col_idx < {n_cols}"
+            )
+        fixed_k = end_col_idx - start_col_idx
+        eff_target_cols = target_col_count if target_col_count is not None else n_cols - fixed_k
+    else:
+        if target_col_count is None:
+            raise ValueError("target_col_count is required for mode='to_target_width'")
+        if not (start_col_idx < target_col_count < n_cols):
+            return None
+        fixed_k = 0
+        eff_target_cols = target_col_count
+
+    affected_col_indices = list(range(start_col_idx, n_cols))
+    affected_cols = [snapshot.columns[i] for i in affected_col_indices]
+    affected_col_ids = [c.col_id for c in affected_cols]
+    n_aff = len(affected_cols)
+    min_overhang_rel = eff_target_cols - start_col_idx  # relative index in affected_cols
+
+    # Determine row source & spans
+    if mode == "selection" or scope == "selected":
+        row_ids_path = active_row_ids_path(snapshot)
+        row_limit = snapshot.visible_rows
+        spans = _normalize_row_slices(row_ranges, row_limit)
+    elif scope == "visible":
+        row_ids_path = active_row_ids_path(snapshot)
+        row_limit = snapshot.visible_rows
+        spans = [(0, row_limit)] if row_limit > 0 else []
+    else:  # scope == "all"
+        row_ids_path = snapshot.base_row_ids_path
+        row_limit = snapshot.total_rows
+        spans = [(0, row_limit)] if row_limit > 0 else []
+
+    total_candidate_rows = sum(e - s for s, e in spans)
+    if total_candidate_rows <= 0:
+        return None
+
+    created_sidecars: list[Path] = []
+    modified_rows = 0
+    is_full_identity = (
+        mode == "to_target_width"
+        and scope == "all"
+        and snapshot.base_row_ids_path is None
+        and snapshot.total_rows == snapshot.physical_row_count
+        and total_candidate_rows > 20_000
+    )
+
+    try:
+        new_cols_list = list(snapshot.columns)
+        working_overlay = cur_overlay
+
+        if is_full_identity:
+            # Fast single-pass 65k-batch streaming sidecar write for large unfiltered tables
+            target_arrow_types: list[pa.DataType] = []
+            for rel_i in range(n_aff):
+                dst_abs = start_col_idx + rel_i
+                force_str = rel_i == 0
+                target_arrow_types.append(
+                    _common_shifted_arrow_type(
+                        snapshot.columns[dst_abs:], force_string=force_str
+                    )
+                )
+
+            sidecar_path = temp_store.next_path("sidecar")
+            sidecar_schema = pa.schema(
+                [
+                    pa.field(col.physical_name or col.col_id, dt)
+                    for col, dt in zip(affected_cols, target_arrow_types, strict=True)
+                ]
+            )
+            num_batches = (snapshot.physical_row_count + BATCH_SIZE - 1) // BATCH_SIZE
+            overhang_non_empty = [False] * n_aff
+
+            with temp_store.create_writer(sidecar_path, sidecar_schema) as writer:
+                for b_idx in range(num_batches):
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    b_start = b_idx * BATCH_SIZE
+                    b_len = min(BATCH_SIZE, snapshot.physical_row_count - b_start)
+                    batch_data = read_columns_for_physical_ids(
+                        affected_cols,
+                        range(b_start, b_start + b_len),
+                        temp_store,
+                        overlay=cur_overlay,
+                    )
+                    in_cols = [batch_data[cid] for cid in affected_col_ids]
+                    out_cols: list[list[Any]] = [[] for _ in range(n_aff)]
+
+                    for r_off in range(b_len):
+                        last_present = -1
+                        for rel_c in range(n_aff - 1, min_overhang_rel - 1, -1):
+                            if in_cols[rel_c][r_off] is not None:
+                                last_present = rel_c
+                                break
+                        if last_present >= min_overhang_rel:
+                            k = last_present - min_overhang_rel + 1
+                            joined = joiner.join(
+                                "" if in_cols[c][r_off] is None else str(in_cols[c][r_off])
+                                for c in range(0, k + 1)
+                            )
+                            out_cols[0].append(joined)
+                            for dst_rel in range(1, n_aff):
+                                src_rel = dst_rel + k
+                                val = in_cols[src_rel][r_off] if src_rel < n_aff else None
+                                out_cols[dst_rel].append(val)
+                                if dst_rel >= min_overhang_rel and not _is_empty_cell(val):
+                                    overhang_non_empty[dst_rel] = True
+                            modified_rows += 1
+                        else:
+                            for rel_c in range(n_aff):
+                                val = in_cols[rel_c][r_off]
+                                out_cols[rel_c].append(val)
+                                if rel_c >= min_overhang_rel and not _is_empty_cell(val):
+                                    overhang_non_empty[rel_c] = True
+
+                    pa_arrays = [
+                        pa.array(
+                            [coerce_for_arrow(v, dt) for v in out_cols[rel_c]],
+                            type=dt,
+                        )
+                        for rel_c, dt in enumerate(target_arrow_types)
+                    ]
+                    writer.write_batch(pa.RecordBatch.from_arrays(pa_arrays, schema=sidecar_schema))
+                    pct = min(95, int(((b_idx + 1) * 95) // max(1, num_batches)))
+                    progress(pct, t("engine.jagged.collapsing_progress", pct=pct))
+
+            if modified_rows > 0:
+                created_sidecars.append(sidecar_path)
+                for rel_c, col_ref in enumerate(affected_cols):
+                    abs_c = start_col_idx + rel_c
+                    dt = target_arrow_types[rel_c]
+                    new_cols_list[abs_c] = replace(
+                        col_ref,
+                        ipc_path=sidecar_path,
+                        physical_name=col_ref.physical_name or col_ref.col_id,
+                        dtype=arrow_to_polars_type(dt),
+                    )
+                    working_overlay = working_overlay.without_physical_edits(
+                        col_ref.col_id, snapshot.physical_row_count
+                    )
+            else:
+                temp_store.remove_file(sidecar_path)
+        else:
+            # Chunked 65k-batch EditOverlay updates + automatic sidecar promotion
+            processed = 0
+            new_cols_tuple = snapshot.columns
+            for span_s, span_e in spans:
+                pos = span_s
+                while pos < span_e:
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    chunk_len = min(BATCH_SIZE, span_e - pos)
+                    chunk_pids: Sequence[int] = (
+                        read_row_ids_slice(row_ids_path, pos, chunk_len, temp_store)
+                        if row_ids_path is not None
+                        else range(pos, pos + chunk_len)
+                    )
+                    batch_data = read_columns_for_physical_ids(
+                        affected_cols, chunk_pids, temp_store, overlay=working_overlay
+                    )
+                    in_cols = [batch_data[cid] for cid in affected_col_ids]
+                    chunk_edits: dict[str, dict[int, Any]] = {cid: {} for cid in affected_col_ids}
+
+                    for r_off, pid in enumerate(chunk_pids):
+                        joined_val: Any
+                        if mode == "selection":
+                            k = fixed_k
+                            if all(in_cols[c][r_off] is None for c in range(0, k + 1)):
+                                # Still shift right cells if any right cells exist
+                                if all(in_cols[c][r_off] is None for c in range(k + 1, n_aff)):
+                                    continue
+                                joined_val = None
+                            else:
+                                joined_val = joiner.join(
+                                    "" if in_cols[c][r_off] is None else str(in_cols[c][r_off])
+                                    for c in range(0, k + 1)
+                                )
+                        else:
+                            last_present = -1
+                            for rel_c in range(n_aff - 1, min_overhang_rel - 1, -1):
+                                if in_cols[rel_c][r_off] is not None:
+                                    last_present = rel_c
+                                    break
+                            if last_present < min_overhang_rel:
+                                continue
+                            k = last_present - min_overhang_rel + 1
+                            joined_val = joiner.join(
+                                "" if in_cols[c][r_off] is None else str(in_cols[c][r_off])
+                                for c in range(0, k + 1)
+                            )
+
+                        chunk_edits[affected_col_ids[0]][pid] = joined_val
+                        for dst_rel in range(1, n_aff):
+                            src_rel = dst_rel + k
+                            val = in_cols[src_rel][r_off] if src_rel < n_aff else None
+                            chunk_edits[affected_col_ids[dst_rel]][pid] = val
+                        modified_rows += 1
+
+                    non_empty_edits = {cid: m for cid, m in chunk_edits.items() if m}
+                    if non_empty_edits:
+                        working_overlay = working_overlay.with_edits(non_empty_edits)
+                        if working_overlay.columns_exceeding(
+                            OVERLAY_PROMOTION_THRESHOLD,
+                            physical_row_count=snapshot.physical_row_count,
+                        ):
+                            pre_p = {c.ipc_path for c in new_cols_tuple if c.ipc_path is not None}
+                            new_cols_tuple, working_overlay = promote_oversized_columns(
+                                columns=new_cols_tuple,
+                                physical_row_count=snapshot.physical_row_count,
+                                overlay=working_overlay,
+                                temp_store=temp_store,
+                                cancel=cancel,
+                                progress=progress,
+                            )
+                            for c in new_cols_tuple:
+                                if c.ipc_path is not None and c.ipc_path not in pre_p:
+                                    created_sidecars.append(c.ipc_path)
+
+                    pos += chunk_len
+                    processed += chunk_len
+                    pct = min(95, int((processed * 95) // max(1, total_candidate_rows)))
+                    progress(pct, t("engine.jagged.collapsing_progress", pct=pct))
+
+            new_cols_list = list(new_cols_tuple)
+
+        # Optional removal of trailing completely empty overhang columns (c >= eff_target_cols)
+        dropped_col_ids: list[str] = []
+        if drop_empty_overhang_cols and eff_target_cols < len(new_cols_list):
+            temp_snap = replace(snapshot, columns=tuple(new_cols_list))
+            for check_idx in range(len(new_cols_list) - 1, eff_target_cols - 1, -1):
+                if cancel is not None:
+                    cancel.raise_if_cancelled()
+                col_ref = new_cols_list[check_idx]
+                if _column_is_all_empty(temp_snap, col_ref, working_overlay, temp_store, cancel):
+                    dropped_col_ids.append(col_ref.col_id)
+                else:
+                    break
+
+        if modified_rows == 0 and not dropped_col_ids:
+            for p in created_sidecars:
+                temp_store.remove_file(p)
+            return None
+
+        if dropped_col_ids:
+            drop_set = set(dropped_col_ids)
+            new_cols_list = [c for c in new_cols_list if c.col_id not in drop_set]
+            working_overlay = working_overlay.without_columns(drop_set)
+
+        cleaned_formulas = drop_formulas_for_columns(
+            cur_formulas, set(affected_col_ids) | set(dropped_col_ids)
+        )
+        desc = (
+            t("engine.jagged.collapse_selection_desc", count=modified_rows)
+            if mode == "selection"
+            else t(
+                "engine.jagged.collapse_width_desc",
+                count=modified_rows,
+                cols=eff_target_cols,
+            )
+        )
+        progress(100, t("engine.jagged.collapse_done", count=modified_rows))
+        return (
+            tuple(new_cols_list),
+            working_overlay,
+            cleaned_formulas if cleaned_formulas is not None else cur_formulas,
+            desc,
+            modified_rows,
+            len(dropped_col_ids),
+        )
+    except BaseException:
+        for p in created_sidecars:
+            temp_store.remove_file(p)
+        raise
+
+
+# ---------------------------------------------------------------------------
+# Weg 1B: Merge Broken Newline Row with Next *Unfiltered* Base Row
+# ---------------------------------------------------------------------------
+
+
+def _find_next_pid_in_base(
+    snapshot: TableSnapshot,
+    target_pid: int,
+    temp_store: TempStore,
+) -> tuple[int | None, int | None]:
+    """Return `(base_pos, next_pid)` for `target_pid` in the unfiltered `base_row_ids`."""
+    if snapshot.total_rows <= 0:
+        return None, None
+    if snapshot.base_row_ids_path is None:
+        if 0 <= target_pid < snapshot.total_rows:
+            next_pid = target_pid + 1 if target_pid + 1 < snapshot.total_rows else None
+            return target_pid, next_pid
+        return None, None
+
+    base_pos = 0
+    found_pos: int | None = None
+    for chunk in iter_row_id_chunks(snapshot.base_row_ids_path, snapshot.total_rows, temp_store):
+        if found_pos is not None:
+            # First element of the next chunk is our immediate successor!
+            if chunk.size > 0:
+                return found_pos, int(chunk[0])
+            continue
+        matches = np.flatnonzero(chunk == np.uint32(target_pid))
+        if matches.size > 0:
+            local_i = int(matches[0])
+            found_pos = base_pos + local_i
+            if local_i + 1 < chunk.size:
+                return found_pos, int(chunk[local_i + 1])
+        base_pos += int(chunk.size)
+    return found_pos, None
+
+
+def _pid_in_row_ids(
+    row_ids_path: Path | None,
+    total_rows: int,
+    pid: int,
+    temp_store: TempStore,
+) -> bool:
+    if row_ids_path is None:
+        return 0 <= pid < total_rows
+    target = np.uint32(pid)
+    for chunk in iter_row_id_chunks(row_ids_path, total_rows, temp_store):
+        if np.any(chunk == target):
+            return True
+    return False
+
+
+def inspect_merge_next_unfiltered_row(
+    snapshot: TableSnapshot,
+    visual_row: int,
+    col_idx: int,
+    cur_overlay: EditOverlay,
+    temp_store: TempStore,
+) -> MergeRowPreview:
+    """Inspect merging `(visual_row, col_idx)` with the next physical/unfiltered base row."""
+    if not (0 <= visual_row < snapshot.visible_rows):
+        raise IndexError(f"Visual row out of bounds: {visual_row}")
+    if not (0 <= col_idx < len(snapshot.columns)):
+        raise IndexError(f"Column index out of bounds: {col_idx}")
+
+    target_pid = resolve_visual_rows(snapshot, [visual_row], temp_store)[0]
+    _base_pos, next_pid = _find_next_pid_in_base(snapshot, target_pid, temp_store)
+    if next_pid is None:
+        return MergeRowPreview(has_next_row=False, target_pid=target_pid)
+
+    next_hidden = False
+    if snapshot.view_row_ids_path is not None:
+        next_hidden = not _pid_in_row_ids(
+            snapshot.view_row_ids_path, snapshot.visible_rows, next_pid, temp_store
+        )
+
+    data = read_columns_for_physical_ids(
+        snapshot.columns, [target_pid, next_pid], temp_store, overlay=cur_overlay
+    )
+    cur_vals = [data[c.col_id][0] for c in snapshot.columns]
+    next_vals = [data[c.col_id][1] for c in snapshot.columns]
+
+    cur_cell = cur_vals[col_idx]
+    next_first = next_vals[0] if next_vals else None
+    cur_str = "" if cur_cell is None else str(cur_cell)
+    next_str = "" if next_first is None else str(next_first)
+    merged_preview = f"{cur_str}\n{next_str}"
+
+    # Determine rightmost populated column in `next_vals` (skipping None padding)
+    last_next_col = 0
+    for idx in range(len(next_vals) - 1, 0, -1):
+        if next_vals[idx] is not None:
+            last_next_col = idx
+            break
+
+    n_cols = len(snapshot.columns)
+    conflicts: list[OverwriteConflict] = []
+    for offset in range(1, last_next_col + 1):
+        dst_c = col_idx + offset
+        incoming = next_vals[offset]
+        if dst_c < n_cols:
+            existing = cur_vals[dst_c]
+            if not _is_empty_cell(existing):
+                conflicts.append(
+                    OverwriteConflict(
+                        col_idx=dst_c,
+                        col_name=snapshot.columns[dst_c].name,
+                        existing_value=existing,
+                        incoming_value=incoming,
+                    )
+                )
+
+    needed_cols = col_idx + last_next_col + 1
+    extra_cols = max(0, needed_cols - n_cols)
+
+    return MergeRowPreview(
+        has_next_row=True,
+        target_pid=target_pid,
+        next_pid=next_pid,
+        next_is_hidden_by_filter=next_hidden,
+        target_cell_before=cur_cell,
+        next_first_cell=next_first,
+        merged_cell_preview=merged_preview,
+        overwrite_conflicts=tuple(conflicts),
+        extra_cols_needed=extra_cols,
+    )
+
+
+def _remove_single_pid_from_index(
+    row_ids_path: Path | None,
+    total_rows: int,
+    remove_pid: int,
+    temp_store: TempStore,
+    prefix: str,
+    cancel: CancelToken | None = None,
+) -> tuple[Path, int]:
+    target = np.uint32(remove_pid)
+
+    def _chunks() -> Iterator[np.ndarray]:
+        for chunk in iter_row_id_chunks(row_ids_path, total_rows, temp_store):
+            mask = chunk != target
+            if np.all(mask):
+                yield chunk
+            else:
+                kept = chunk[mask]
+                if kept.size > 0:
+                    yield kept
+
+    return write_row_id_chunks(_chunks(), temp_store, prefix=prefix, cancel=cancel)
+
+
+def merge_next_unfiltered_row_op(
+    snapshot: TableSnapshot,
+    visual_row: int,
+    col_idx: int,
+    cur_overlay: EditOverlay,
+    cur_formulas: dict[str, dict[int, str]],
+    temp_store: TempStore,
+    *,
+    allow_overwrite: bool = False,
+    cancel: CancelToken | None = None,
+    progress: ProgressCallback = noop_progress,
+) -> (
+    tuple[TableSnapshot, EditOverlay, dict[str, dict[int, str]], MergeRowPreview] | None
+):
+    """Weg 1B: Merge `(visual_row, col_idx)` with the next unfiltered row in `base_row_ids`.
+
+    Concatenates the successor row's first field with `\\n` onto `(visual_row, col_idx)`, copies
+    remaining populated successor fields to the right (materializing extra columns if needed so
+    zero data is lost), and deletes the successor row from `base_row_ids` (and `view_row_ids`
+    if currently visible).
+    """
+    preview = inspect_merge_next_unfiltered_row(
+        snapshot, visual_row, col_idx, cur_overlay, temp_store
+    )
+    if not preview.has_next_row or preview.next_pid is None:
+        return None
+    if preview.overwrite_conflicts and not allow_overwrite:
+        raise MergeOverwriteConflictError(preview.overwrite_conflicts)
+
+    if cancel is not None:
+        cancel.raise_if_cancelled()
+
+    progress(10, t("engine.jagged.merging_row_progress"))
+
+    target_pid = preview.target_pid
+    next_pid = preview.next_pid
+
+    # Read successor row values before any column materialization
+    data = read_columns_for_physical_ids(
+        snapshot.columns, [target_pid, next_pid], temp_store, overlay=cur_overlay
+    )
+    next_vals = [data[c.col_id][1] for c in snapshot.columns]
+
+    last_next_col = 0
+    for idx in range(len(next_vals) - 1, 0, -1):
+        if next_vals[idx] is not None:
+            last_next_col = idx
+            break
+
+    needed_cols = max(len(snapshot.columns), col_idx + last_next_col + 1)
+    cols_list, _col_steps = materialize_extra_columns(snapshot, needed_cols)
+
+    edits_by_col: dict[str, dict[int, Any]] = {
+        cols_list[col_idx].col_id: {target_pid: preview.merged_cell_preview}
+    }
+    for offset in range(1, last_next_col + 1):
+        dst_col = cols_list[col_idx + offset]
+        edits_by_col[dst_col.col_id] = {target_pid: next_vals[offset]}
+
+    created_paths: list[Path] = []
+    try:
+        new_base_path, new_total = _remove_single_pid_from_index(
+            snapshot.base_row_ids_path,
+            snapshot.total_rows,
+            next_pid,
+            temp_store,
+            prefix="rows",
+            cancel=cancel,
+        )
+        created_paths.append(new_base_path)
+
+        if snapshot.view_row_ids_path is None:
+            new_view_path: Path | None = None
+            new_visible = new_total
+        elif preview.next_is_hidden_by_filter:
+            # Next row wasn't visible under active filter -> keep existing view_row_ids unchanged!
+            new_view_path = snapshot.view_row_ids_path
+            new_visible = snapshot.visible_rows
+        else:
+            new_view_path, new_visible = _remove_single_pid_from_index(
+                snapshot.view_row_ids_path,
+                snapshot.visible_rows,
+                next_pid,
+                temp_store,
+                prefix="view",
+                cancel=cancel,
+            )
+            created_paths.append(new_view_path)
+
+        new_overlay = cur_overlay.with_edits(edits_by_col)
+        new_cols_tuple = tuple(cols_list)
+        if new_overlay.columns_exceeding(
+            OVERLAY_PROMOTION_THRESHOLD,
+            physical_row_count=snapshot.physical_row_count,
+        ):
+            pre_p = {c.ipc_path for c in new_cols_tuple if c.ipc_path is not None}
+            new_cols_tuple, new_overlay = promote_oversized_columns(
+                columns=new_cols_tuple,
+                physical_row_count=snapshot.physical_row_count,
+                overlay=new_overlay,
+                temp_store=temp_store,
+                cancel=cancel,
+                progress=progress,
+            )
+            for c in new_cols_tuple:
+                if c.ipc_path is not None and c.ipc_path not in pre_p:
+                    created_paths.append(c.ipc_path)
+
+        cleaned_formulas = drop_formulas_for_edits(cur_formulas, edits_by_col)
+        new_snap_tpl = replace(
+            snapshot,
+            description=t("engine.jagged.merge_row_desc"),
+            columns=new_cols_tuple,
+            base_row_ids_path=new_base_path,
+            total_rows=new_total,
+            view_row_ids_path=new_view_path,
+            visible_rows=new_visible,
+        )
+        progress(100, t("engine.jagged.merge_row_done"))
+        return (
+            new_snap_tpl,
+            new_overlay,
+            cleaned_formulas if cleaned_formulas is not None else cur_formulas,
+            preview,
+        )
+    except BaseException:
+        for p in created_paths:
+            temp_store.remove_file(p)
+        raise

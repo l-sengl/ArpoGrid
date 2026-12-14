@@ -559,3 +559,17 @@ def get_cell_formula_from_snapshot(
         return None
     pid = resolve_visual_rows(snapshot, [visual_row], temp_store)[0]
     return col_formulas.get(pid)
+
+
+def collect_referenced_paths(snapshots: Iterable[TableSnapshot]) -> set[Path]:
+    """Collect all Arrow IPC paths referenced by the given snapshots."""
+    refs: set[Path] = set()
+    for snap in snapshots:
+        if snap.base_row_ids_path is not None:
+            refs.add(snap.base_row_ids_path)
+        if snap.view_row_ids_path is not None:
+            refs.add(snap.view_row_ids_path)
+        for col in snap.columns:
+            if col.ipc_path is not None:
+                refs.add(col.ipc_path)
+    return refs

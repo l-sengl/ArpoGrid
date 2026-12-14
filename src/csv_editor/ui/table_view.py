@@ -501,6 +501,8 @@ class SpreadsheetTableView(QTableView):
     mojibake_requested = Signal(int)
     date_format_requested = Signal(int)
     column_type_requested = Signal(int)
+    collapse_overlong_requested = Signal(int, int)
+    merge_newline_row_requested = Signal(int, int)
     current_cell_changed = Signal(int, int)
 
     _FILL_HANDLE_SIZE: int = 6
@@ -2168,6 +2170,15 @@ class SpreadsheetTableView(QTableView):
         act_del_col = menu.addAction(t("table.menu_delete_col"))
         act_del_col.setEnabled(not is_phantom_col)
         callbacks[act_del_col] = lambda: self.delete_column_at(col_idx)
+
+        menu.addSeparator()
+        repair_sub = menu.addMenu(t("table.menu_repair_structure"))
+        act_collapse = repair_sub.addAction(t("table.menu_collapse_overlong"))
+        act_collapse.setEnabled(not is_phantom_cell)
+        callbacks[act_collapse] = lambda: self.collapse_overlong_requested.emit(row_idx, col_idx)
+        act_merge_nl = repair_sub.addAction(t("table.menu_merge_newline_row"))
+        act_merge_nl.setEnabled(not is_phantom_cell)
+        callbacks[act_merge_nl] = lambda: self.merge_newline_row_requested.emit(row_idx, col_idx)
 
         return menu, callbacks
 
