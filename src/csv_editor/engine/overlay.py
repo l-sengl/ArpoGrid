@@ -16,9 +16,14 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-import polars as pl
 import pyarrow as pa
 
+from csv_editor.engine._arrow_utils import (
+    arrow_to_polars_type,
+    coerce_for_arrow,
+    polars_to_arrow_type,
+    resolve_target_arrow_type,
+)
 from csv_editor.engine.temp_store import TempStore
 from csv_editor.engine.types import (
     BATCH_SIZE,
@@ -168,82 +173,11 @@ class EditOverlay(Mapping[str, Mapping[int, Any]]):
         return EditOverlay._from_owned(new_data)
 
 
-def _polars_to_arrow_type(dtype: pl.DataType) -> pa.DataType:
-    if dtype == pl.Int64:
-        return pa.int64()
-    if dtype == pl.Float64:
-        return pa.float64()
-    if dtype == pl.Boolean:
-        return pa.bool_()
-    return pa.string()
-
-
-def _arrow_to_polars_type(arrow_type: pa.DataType) -> pl.DataType:
-    if pa.types.is_int64(arrow_type):
-        return pl.Int64()
-    if pa.types.is_float64(arrow_type):
-        return pl.Float64()
-    if pa.types.is_boolean(arrow_type):
-        return pl.Boolean()
-    return pl.String()
-
-
-def _resolve_target_arrow_type(
-    base_arrow_type: pa.DataType,
-    values: Iterable[Any],
-) -> pa.DataType:
-    """Determine a lossless Arrow type capable of storing `base_arrow_type` plus `values`."""
-    if pa.types.is_string(base_arrow_type) or pa.types.is_large_string(base_arrow_type):
-        return pa.string()
-
-    if pa.types.is_int64(base_arrow_type):
-        saw_float = False
-        for v in values:
-            if v is None:
-                continue
-            if isinstance(v, bool):
-                return pa.string()
-            if isinstance(v, int):
-                continue
-            if isinstance(v, float):
-                saw_float = True
-                continue
-            return pa.string()
-        return pa.float64() if saw_float else pa.int64()
-
-    if pa.types.is_float64(base_arrow_type):
-        for v in values:
-            if v is None:
-                continue
-            if isinstance(v, bool):
-                return pa.string()
-            if isinstance(v, (int, float)):
-                continue
-            return pa.string()
-        return pa.float64()
-
-    if pa.types.is_boolean(base_arrow_type):
-        for v in values:
-            if v is None or isinstance(v, bool):
-                continue
-            return pa.string()
-        return pa.bool_()
-
-    return pa.string()
-
-
-def _coerce_for_arrow(value: Any, target_type: pa.DataType) -> Any:
-    if value is None:
-        return None
-    if pa.types.is_string(target_type):
-        return value if isinstance(value, str) else str(value)
-    if pa.types.is_float64(target_type):
-        return float(value)
-    if pa.types.is_int64(target_type):
-        return int(value)
-    if pa.types.is_boolean(target_type):
-        return bool(value)
-    return value
+# Backwards-compatible aliases (canonical implementations live in `_arrow_utils.py`).
+_polars_to_arrow_type = polars_to_arrow_type
+_arrow_to_polars_type = arrow_to_polars_type
+_resolve_target_arrow_type = resolve_target_arrow_type
+_coerce_for_arrow = coerce_for_arrow
 
 
 def promote_overlay_column(

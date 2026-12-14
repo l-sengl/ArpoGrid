@@ -17,6 +17,7 @@ from typing import Any, Literal
 import polars as pl
 import pyarrow as pa
 
+from csv_editor.engine._arrow_utils import build_pid_membership
 from csv_editor.engine.exporter import read_columns_for_physical_ids, read_row_ids_slice
 from csv_editor.engine.overlay import EditOverlay
 from csv_editor.engine.temp_store import TempStore
@@ -606,9 +607,7 @@ def apply_date_conversion_op(
     live_phys_mask = None
     live_inserted_set: set[int] | None = None
     if snapshot.base_row_ids_path is not None:
-        from csv_editor.engine.operations import _build_pid_membership
-
-        live_phys_mask, live_inserted_set = _build_pid_membership(
+        live_phys_mask, live_inserted_set = build_pid_membership(
             snapshot.base_row_ids_path,
             snapshot.total_rows,
             phys_count,
@@ -734,10 +733,11 @@ def apply_date_conversion_op(
                                 dtype=pl.String,
                             )
                         else:
-                            in_series = pl.from_arrow(src_col)
-                            if not isinstance(in_series, pl.Series):
+                            arrow_obj = pl.from_arrow(src_col)
+                            if isinstance(arrow_obj, pl.Series):
+                                in_series = arrow_obj.rename(physical_name)
+                            else:
                                 in_series = pl.Series(physical_name, src_col.to_pylist())
-                            in_series = in_series.rename(physical_name)
                     else:
                         vals = [None] * expected_rows
                         if batch_edits:

@@ -245,7 +245,7 @@ def _apply_sparse_overlay_to_series(
             raise TypeError("Boolean edit in numeric column requires String fallback")
         patch = pl.Series(series.name, hit_values, dtype=series.dtype, strict=True)
         return series.clone().scatter(hit_positions, patch)
-    except Exception:  # noqa: BLE001
+    except (pl.exceptions.PolarsError, TypeError, ValueError, OverflowError):
         if series.dtype == pl.Boolean:
             str_base = (
                 pl.DataFrame({series.name: series})

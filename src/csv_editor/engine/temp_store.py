@@ -106,7 +106,7 @@ def is_tmpfs_path(
         try:
             for part in psutil.disk_partitions(all=True):
                 mounts.append((part.mountpoint.replace("\\", "/"), (part.fstype or "").lower()))
-        except Exception:  # noqa: BLE001
+        except (psutil.Error, OSError):
             return False
 
     fstype = _match_mount_fstype(target_norm, mounts)
@@ -179,7 +179,7 @@ def compute_cache_budget_bytes(
     else:
         try:
             avail = int(psutil.virtual_memory().available)
-        except Exception:  # noqa: BLE001
+        except (psutil.Error, OSError):
             avail = 2 * 1024 * 1024 * 1024
 
     safe_avail = max(0, avail - OS_RAM_RESERVE_BYTES)
@@ -208,7 +208,7 @@ def _pid_is_alive(pid: int) -> bool:
         return False
     try:
         return bool(psutil.pid_exists(pid))
-    except Exception:  # noqa: BLE001
+    except (psutil.Error, OSError):
         pass
 
     try:
@@ -418,7 +418,7 @@ class ManagedIpcWriter:
         if self._ipc_writer is not None:
             try:
                 self._ipc_writer.close()
-            except Exception:  # noqa: BLE001
+            except (pa.ArrowException, OSError):
                 pass
             self._ipc_writer = None
         if self._out_file is not None:
@@ -580,7 +580,7 @@ class TempStore:
         """Return live RSS, RAM store/cache usage, budget, hit/miss, and spill counters."""
         try:
             rss = int(_PROC_HANDLE.memory_info().rss)
-        except Exception:  # noqa: BLE001
+        except (psutil.Error, OSError):
             rss = 0
         with self._lock:
             used = self._in_memory_bytes + self._disk_cache_bytes + self._writer_reserved_bytes
@@ -849,7 +849,7 @@ class TempStore:
         os_file = pa.OSFile(str(resolved), "rb")
         try:
             reader = pa_ipc.open_file(os_file)
-        except Exception:
+        except BaseException:
             os_file.close()
             raise
 

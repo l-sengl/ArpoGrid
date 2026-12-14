@@ -462,7 +462,11 @@ def _merge_sorted_runs_to_row_ids(
         while True:
             if cancel is not None:
                 cancel.raise_if_cancelled()
-            active = [r for r in range(n_runs) if bufs[r] is not None and bufs[r].height > 0]
+            active = [
+                r
+                for r in range(n_runs)
+                if (buf := bufs[r]) is not None and buf.height > 0
+            ]
             if not active:
                 break
             if len(active) == 1:
@@ -473,13 +477,14 @@ def _merge_sorted_runs_to_row_ids(
                 _refill(r0)
                 continue
 
-            tails = pl.concat(
-                [
-                    bufs[r].tail(1).with_columns(pl.lit(r, dtype=pl.Int32).alias("__run__"))
-                    for r in active
-                    if bufs[r] is not None
-                ]
-            )
+            tail_frames: list[pl.DataFrame] = []
+            for r in active:
+                buf_r = bufs[r]
+                if buf_r is not None:
+                    tail_frames.append(
+                        buf_r.tail(1).with_columns(pl.lit(r, dtype=pl.Int32).alias("__run__"))
+                    )
+            tails = pl.concat(tail_frames)
             winner_df = tails.sort(
                 by=full_keys,
                 descending=full_desc,

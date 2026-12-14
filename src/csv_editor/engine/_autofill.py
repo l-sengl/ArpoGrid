@@ -1,0 +1,1295 @@
+"""Internal Calc-style auto-fill, series detection, selection fill, and fill-right logic.
+
+Extracted from `csv_engine.py` in Phase 33 to keep `CsvEngine` a thin, readable facade.
+No PySide6 / Qt imports are permitted in this module.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable, Sequence
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import polars as pl
+import pyarrow as pa
+
+from csv_editor.engine._arrow_utils import (
+    active_row_ids_path,
+    arrow_to_polars_type,
+    coerce_for_arrow,
+    infer_arrow_type_from_sample,
+    materialize_extra_rows,
+    polars_to_arrow_type,
+    resolve_target_arrow_type,
+    resolve_visual_rows,
+    try_parse_float,
+)
+from csv_editor.engine.dates import build_date_series_fn
+from csv_editor.engine.exporter import (
+    read_columns_as_polars_frame,
+    read_columns_for_physical_ids,
+    read_row_ids_slice,
+)
+from csv_editor.engine.formulas import (
+    FormulaCompiler,
+    collect_referenced_col_ids,
+    eval_batch_polars_expr,
+    eval_batch_polars_series,
+    evaluate_calc_formula,
+    shift_calc_formula,
+)
+from csv_editor.engine.numbers import (
+    coerce_value_for_column_dtype,
+    infer_arrow_type_from_series,
+    safe_series_to_sidecar_batch,
+    safe_values_to_sidecar_batch,
+)
+from csv_editor.engine.overlay import EditOverlay, promote_oversized_columns
+from csv_editor.engine.recipe import RecipeStep
+from csv_editor.engine.temp_store import ManagedIpcWriter, TempStore
+from csv_editor.engine.types import (
+    BATCH_SIZE,
+    INSERTED_ROW_BIT,
+    OVERLAY_PROMOTION_THRESHOLD,
+    CancelToken,
+    ColumnRef,
+    ProgressCallback,
+    TableSnapshot,
+    noop_progress,
+)
+from csv_editor.i18n import t
+
+# ---------------------------------------------------------------------------
+# Number & Date Series Detection (Phase 23)
+# ---------------------------------------------------------------------------
+
+
+def build_number_series_fn(src_vals: list[Any]) -> Callable[[int], Any] | None:
+    """`fn(k)` continuing a numeric series (single value: +1; 2+: constant linear step).
+
+    Strings with leading zeros (`"00123"`) keep their width (`"00124"`).
+    """
+    if not src_vals:
+        return None
+    parsed = [try_parse_float(v) for v in src_vals]
+    if any(x is None for x in parsed):
+        return None
+    nums = [float(x) for x in parsed if x is not None]
+    if len(nums) == 1:
+        step_val = 1.0
+    else:
+        step_val = nums[1] - nums[0]
+        for i in range(2, len(nums)):
+            if not math.isclose(nums[i] - nums[i - 1], step_val, rel_tol=1e-9, abs_tol=1e-9):
+                return None
+    all_ints = all(x.is_integer() for x in nums) and step_val.is_integer()
+    width = 0
+    if all_ints and all(
+        isinstance(v, str)
+        and len(v.strip()) >= 2
+        and v.strip().isdigit()
+        and v.strip().startswith("0")
+        for v in src_vals
+    ):
+        width = len(src_vals[0].strip())
+    base = nums[0]
+
+    def _fn(k: int) -> Any:
+        val = base + k * step_val
+        if all_ints:
+            iv = int(round(val))
+            return str(iv).zfill(width) if width and iv >= 0 else (str(iv) if width else iv)
+        return round(val, 10)
+
+    return _fn
+
+
+def build_series_fn(src_vals: list[Any]) -> Callable[[int], Any] | None:
+    """Detect a date or number series in the fill source values (None = plain copy)."""
+    fn = build_date_series_fn(src_vals)
+    if fn is not None:
+        return fn
+    return build_number_series_fn(src_vals)
+
+
+# ---------------------------------------------------------------------------
+# Streaming Sidecar & Selection Mask Helpers
+# ---------------------------------------------------------------------------
+
+
+def build_selection_mask(
+    snapshot: TableSnapshot,
+    start: int,
+    stop: int,
+    step: int,
+    temp_store: TempStore,
+    cancel: CancelToken | None = None,
+) -> tuple[tuple[int, int] | None, np.ndarray | None, list[int]]:
+    """Return `(contiguous_range, phys_mask, inserted_pids)` for a visual row slice."""
+    row_ids_path = active_row_ids_path(snapshot)
+    if row_ids_path is None and step == 1:
+        return (start, stop), None, []
+
+    mask = np.zeros(snapshot.physical_row_count, dtype=np.bool_)
+    ins: list[int] = []
+    if step == 1:
+        pos = start
+        while pos < stop:
+            if cancel is not None:
+                cancel.raise_if_cancelled()
+            take = min(BATCH_SIZE, stop - pos)
+            chunk_pids = (
+                read_row_ids_slice(row_ids_path, pos, take, temp_store)
+                if row_ids_path is not None
+                else list(range(pos, pos + take))
+            )
+            for pid in chunk_pids:
+                if pid >= INSERTED_ROW_BIT:
+                    ins.append(pid)
+                elif 0 <= pid < snapshot.physical_row_count:
+                    mask[pid] = True
+            pos += take
+    else:
+        vrow_list = list(range(start, stop, step))
+        for chunk_start in range(0, len(vrow_list), BATCH_SIZE):
+            if cancel is not None:
+                cancel.raise_if_cancelled()
+            chunk_pids = resolve_visual_rows(
+                snapshot, vrow_list[chunk_start : chunk_start + BATCH_SIZE], temp_store
+            )
+            for pid in chunk_pids:
+                if pid >= INSERTED_ROW_BIT:
+                    ins.append(pid)
+                elif 0 <= pid < snapshot.physical_row_count:
+                    mask[pid] = True
+    return None, mask, ins
+
+
+def stream_fill_column_to_sidecar(
+    col_ref: ColumnRef,
+    physical_row_count: int,
+    overlay: EditOverlay,
+    fill_value: Any,
+    contiguous_range: tuple[int, int] | None,
+    phys_mask: np.ndarray | None,
+    temp_store: TempStore,
+    cancel: CancelToken | None = None,
+    progress: ProgressCallback = noop_progress,
+    series_fn: Callable[[int], Any] | None = None,
+) -> tuple[ColumnRef, EditOverlay]:
+    """Stream-write a filled column directly into a new sidecar `.arrow` file.
+
+    With `series_fn(row) -> value` (identity row mapping only: physical id == visual
+    row) the contiguous target range is filled with a number/date series instead of
+    the constant `fill_value`, batch by batch (bounded RAM).
+    """
+    if series_fn is not None and contiguous_range is not None:
+        fill_value = series_fn(contiguous_range[0])
+    col_edits = overlay.get(col_ref.col_id) or {}
+    edits_by_batch: dict[int, list[tuple[int, Any]]] = {}
+    for pid, val in col_edits.items():
+        if 0 <= pid < physical_row_count:
+            b_idx = pid // BATCH_SIZE
+            b_off = pid % BATCH_SIZE
+            bucket = edits_by_batch.get(b_idx)
+            if bucket is None:
+                edits_by_batch[b_idx] = [(b_off, val)]
+            else:
+                bucket.append((b_off, val))
+
+    base_arrow_type = polars_to_arrow_type(col_ref.dtype)
+    sample_vals: list[Any] = [fill_value]
+    if series_fn is not None and contiguous_range is not None:
+        sample_vals.append(series_fn(max(contiguous_range[0], contiguous_range[1] - 1)))
+    for bucket in edits_by_batch.values():
+        for _, v in bucket:
+            sample_vals.append(v)
+    target_arrow_type = resolve_target_arrow_type(base_arrow_type, sample_vals)
+    coerced_fill = coerce_for_arrow(fill_value, target_arrow_type)
+
+    physical_name = col_ref.physical_name or col_ref.col_id
+    schema = pa.schema([pa.field(physical_name, target_arrow_type)])
+    sidecar_path = temp_store.next_path(prefix="sidecar", suffix=".arrow")
+
+    src_reader = (
+        temp_store.open_reader(col_ref.ipc_path) if col_ref.ipc_path is not None else None
+    )
+    src_col_idx = (
+        src_reader.schema.get_field_index(col_ref.physical_name)
+        if src_reader is not None
+        else -1
+    )
+    num_batches = (physical_row_count + BATCH_SIZE - 1) // BATCH_SIZE
+
+    with temp_store.create_writer(sidecar_path, schema) as writer:
+        for b_idx in range(num_batches):
+            if cancel is not None:
+                cancel.raise_if_cancelled()
+
+            b_start = b_idx * BATCH_SIZE
+            expected_rows = min(BATCH_SIZE, physical_row_count - b_start)
+            b_end = b_start + expected_rows
+
+            # Fast path: entire batch overwritten with the same fill_value or series
+            if (
+                contiguous_range is not None
+                and contiguous_range[0] <= b_start
+                and contiguous_range[1] >= b_end
+            ):
+                if series_fn is not None:
+                    fast_vals = [
+                        coerce_for_arrow(series_fn(p), target_arrow_type)
+                        for p in range(b_start, b_end)
+                    ]
+                else:
+                    fast_vals = [coerced_fill] * expected_rows
+                arr = pa.array(fast_vals, type=target_arrow_type)
+                writer.write_batch(pa.RecordBatch.from_arrays([arr], schema=schema))
+                pct = min(99, int(((b_idx + 1) * 100) // max(num_batches, 1)))
+                progress(
+                    pct,
+                    t("engine.csv_engine.fill_col_progress", col=col_ref.name, pct=pct),
+                )
+                continue
+
+            if (
+                src_reader is not None
+                and col_ref.ipc_path is not None
+                and src_col_idx >= 0
+                and b_idx < src_reader.num_record_batches
+            ):
+                src_col = temp_store.get_column_batch(
+                    col_ref.ipc_path, b_idx, col_ref.physical_name
+                )
+                if len(src_col) > expected_rows:
+                    src_col = src_col.slice(0, expected_rows)
+                values = src_col.to_pylist()
+                if len(values) < expected_rows:
+                    values.extend([None] * (expected_rows - len(values)))
+                if src_col.type != target_arrow_type:
+                    values = [coerce_for_arrow(v, target_arrow_type) for v in values]
+            else:
+                values = [None] * expected_rows
+
+            batch_edits = edits_by_batch.get(b_idx)
+            if batch_edits:
+                for off, val in batch_edits:
+                    if 0 <= off < expected_rows:
+                        values[off] = coerce_for_arrow(val, target_arrow_type)
+
+            if contiguous_range is not None:
+                ov_start = max(b_start, contiguous_range[0])
+                ov_end = min(b_end, contiguous_range[1])
+                if ov_start < ov_end:
+                    for off in range(ov_start - b_start, ov_end - b_start):
+                        values[off] = (
+                            coerce_for_arrow(series_fn(b_start + off), target_arrow_type)
+                            if series_fn is not None
+                            else coerced_fill
+                        )
+            elif phys_mask is not None:
+                sub_mask = phys_mask[b_start:b_end]
+                if np.any(sub_mask):
+                    for mask_off in np.flatnonzero(sub_mask):
+                        values[int(mask_off)] = coerced_fill
+
+            arr = pa.array(values, type=target_arrow_type)
+            writer.write_batch(pa.RecordBatch.from_arrays([arr], schema=schema))
+            pct = min(99, int(((b_idx + 1) * 100) // max(num_batches, 1)))
+            progress(pct, t("engine.csv_engine.fill_col_progress", col=col_ref.name, pct=pct))
+
+    new_col_ref = replace(
+        col_ref,
+        ipc_path=sidecar_path,
+        physical_name=physical_name,
+        dtype=arrow_to_polars_type(target_arrow_type),
+    )
+    new_overlay = overlay.without_physical_edits(col_ref.col_id, physical_row_count)
+    return new_col_ref, new_overlay
+
+
+def stream_compiled_formula_to_sidecar(
+    col_ref: ColumnRef,
+    snapshot: TableSnapshot,
+    overlay: EditOverlay,
+    expr: pl.Expr,
+    ref_cols: tuple[ColumnRef, ...],
+    contiguous_range: tuple[int, int] | None,
+    phys_mask: np.ndarray | None,
+    temp_store: TempStore,
+    cancel: CancelToken | None = None,
+    progress: ProgressCallback = noop_progress,
+    err_expr: pl.Expr | None = None,
+    normalize_int: bool = False,
+) -> tuple[ColumnRef, EditOverlay]:
+    """Stream a compiled Polars formula expr into a new sidecar `.arrow` in 65k batches."""
+    phys_count = snapshot.physical_row_count
+    num_batches = (phys_count + BATCH_SIZE - 1) // BATCH_SIZE if phys_count > 0 else 0
+    physical_name = col_ref.physical_name or col_ref.col_id
+    sidecar_path = temp_store.next_path(prefix="sidecar", suffix=".arrow")
+
+    writer: ManagedIpcWriter | None = None
+    schema: pa.Schema | None = None
+    target_arrow_type: pa.DataType = pa.string()
+
+    try:
+        for b_idx in range(num_batches):
+            if cancel is not None:
+                cancel.raise_if_cancelled()
+
+            b_start = b_idx * BATCH_SIZE
+            expected = min(BATCH_SIZE, phys_count - b_start)
+            b_end = b_start + expected
+            pids = range(b_start, b_end)
+
+            full_overwrite = (
+                contiguous_range is not None
+                and contiguous_range[0] <= b_start
+                and contiguous_range[1] >= b_end
+            )
+            no_overlap = contiguous_range is not None and (
+                contiguous_range[1] <= b_start or contiguous_range[0] >= b_end
+            )
+
+            use_batch_cache = temp_store.memory_mode != "eco"
+            batch_series: pl.Series | None = None
+            vals: list[Any] | None = None
+
+            if full_overwrite:
+                res = eval_batch_polars_series(
+                    expr,
+                    ref_cols,
+                    pids,
+                    overlay,
+                    temp_store,
+                    err_expr=err_expr,
+                    normalize_int=normalize_int,
+                    use_cache=use_batch_cache,
+                )
+                if isinstance(res, pl.Series):
+                    batch_series = res
+                else:
+                    vals = res
+            elif no_overlap:
+                batch_series = read_columns_as_polars_frame(
+                    (col_ref,),
+                    pids,
+                    temp_store,
+                    overlay=overlay,
+                    use_cache=use_batch_cache,
+                )[col_ref.col_id]
+            else:
+                orig_vals = read_columns_for_physical_ids(
+                    (col_ref,),
+                    pids,
+                    temp_store,
+                    overlay=overlay,
+                    use_cache=use_batch_cache,
+                )[col_ref.col_id]
+                comp_vals = eval_batch_polars_expr(
+                    expr,
+                    ref_cols,
+                    pids,
+                    overlay,
+                    temp_store,
+                    err_expr=err_expr,
+                    normalize_int=normalize_int,
+                    use_cache=use_batch_cache,
+                )
+                vals = orig_vals
+                if contiguous_range is not None:
+                    ov_s = max(b_start, contiguous_range[0]) - b_start
+                    ov_e = min(b_end, contiguous_range[1]) - b_start
+                    for i in range(ov_s, ov_e):
+                        vals[i] = comp_vals[i]
+                elif phys_mask is not None:
+                    sub_mask = phys_mask[b_start:b_end]
+                    for off in np.flatnonzero(sub_mask):
+                        vals[int(off)] = comp_vals[int(off)]
+
+            if batch_series is not None:
+                if writer is None:
+                    target_arrow_type = infer_arrow_type_from_series(batch_series)
+                    schema = pa.schema([pa.field(physical_name, target_arrow_type)])
+                    writer = temp_store.create_writer(sidecar_path, schema)
+
+                assert schema is not None
+                sidecar_path, schema, writer, target_arrow_type = safe_series_to_sidecar_batch(
+                    batch_series,
+                    physical_name,
+                    sidecar_path,
+                    schema,
+                    writer,
+                    target_arrow_type,
+                    temp_store,
+                    cancel=cancel,
+                )
+            else:
+                assert vals is not None
+                if writer is None:
+                    target_arrow_type = infer_arrow_type_from_sample(vals)
+                    schema = pa.schema([pa.field(physical_name, target_arrow_type)])
+                    writer = temp_store.create_writer(sidecar_path, schema)
+
+                assert schema is not None
+                sidecar_path, schema, writer, target_arrow_type = safe_values_to_sidecar_batch(
+                    vals,
+                    physical_name,
+                    sidecar_path,
+                    schema,
+                    writer,
+                    target_arrow_type,
+                    temp_store,
+                    cancel=cancel,
+                )
+
+            pct = min(99, int(((b_idx + 1) * 100) // max(num_batches, 1)))
+            progress(
+                pct,
+                t("engine.csv_engine.autofill_col_progress", col=col_ref.name, pct=pct),
+            )
+    except BaseException:
+        if writer is not None:
+            writer.abort()
+        else:
+            temp_store.remove_file(sidecar_path)
+        raise
+    else:
+        if writer is not None:
+            writer.close()
+
+    new_ref = replace(
+        col_ref,
+        ipc_path=sidecar_path,
+        physical_name=physical_name,
+        dtype=arrow_to_polars_type(target_arrow_type),
+    )
+    new_overlay = overlay.without_physical_edits(col_ref.col_id, phys_count)
+    return new_ref, new_overlay
+
+
+# ---------------------------------------------------------------------------
+# Selection Fill, Auto-Fill & Fill-Right Operations
+# ---------------------------------------------------------------------------
+
+
+def fill_selection_on_snapshot(
+    snapshot: TableSnapshot,
+    row_slice: slice,
+    col_ids: list[str],
+    value_or_formula: str,
+    cur_overlay: EditOverlay,
+    cur_formulas: dict[str, dict[int, str]],
+    temp_store: TempStore,
+    cancel: CancelToken | None = None,
+    progress: ProgressCallback = noop_progress,
+) -> tuple[tuple[ColumnRef, ...], EditOverlay, dict[str, dict[int, str]]] | None:
+    """Core `fill_selection` implementation returning `(final_cols, overlay, formulas)`."""
+    start, stop, step = row_slice.indices(snapshot.visible_rows)
+    target_vrows = range(start, stop, step)
+    target_count = len(target_vrows)
+    if target_count == 0 or not col_ids:
+        return None
+
+    col_map = {c.col_id: c for c in snapshot.columns}
+    unique_col_ids: list[str] = []
+    seen: set[str] = set()
+    for cid in col_ids:
+        if cid not in col_map:
+            raise KeyError(f"Unknown column id: {cid!r}")
+        if cid not in seen:
+            seen.add(cid)
+            unique_col_ids.append(cid)
+
+    progress(0, t("engine.csv_engine.filling_selection"))
+    new_formulas = {k: dict(v) for k, v in cur_formulas.items()}
+    row_ids_path = active_row_ids_path(snapshot)
+    updated_cols = list(snapshot.columns)
+    col_idx_map = {c.col_id: idx for idx, c in enumerate(updated_cols)}
+    created_sidecars: list[Path] = []
+
+    try:
+        if isinstance(value_or_formula, str) and value_or_formula.startswith("="):
+            compiler = FormulaCompiler(snapshot, cur_overlay, temp_store)
+            base_col_idx = col_idx_map[unique_col_ids[0]]
+            cached_mask: tuple[tuple[int, int] | None, np.ndarray | None, list[int]] | None = None
+            cached_vlist: list[int] | None = None
+            cached_pids: Sequence[int] | None = None
+
+            for cid in unique_col_ids:
+                if cancel is not None:
+                    cancel.raise_if_cancelled()
+                c_idx = col_idx_map[cid]
+                col_formula = shift_calc_formula(
+                    value_or_formula, row_delta=0, col_delta=c_idx - base_col_idx
+                )
+                compiled = compiler.try_compile(col_formula, source_row=start)
+                if (
+                    compiled is not None
+                    and snapshot.physical_row_count > 0
+                    and (
+                        target_count + cur_overlay.col_edit_count(cid)
+                        > OVERLAY_PROMOTION_THRESHOLD
+                        or target_count > 10_000
+                    )
+                ):
+                    if cached_mask is None:
+                        cached_mask = build_selection_mask(
+                            snapshot, start, stop, step, temp_store, cancel=cancel
+                        )
+                    contig, pmask, ins_pids = cached_mask
+                    ref_cols = tuple(col_map[rcid] for rcid in compiled.referenced_col_ids)
+                    new_ref, cur_overlay = stream_compiled_formula_to_sidecar(
+                        col_ref=updated_cols[c_idx],
+                        snapshot=snapshot,
+                        overlay=cur_overlay,
+                        expr=compiled.expr,
+                        ref_cols=ref_cols,
+                        contiguous_range=contig,
+                        phys_mask=pmask,
+                        temp_store=temp_store,
+                        cancel=cancel,
+                        progress=progress,
+                        err_expr=compiled.err_expr,
+                        normalize_int=compiled.normalize_int,
+                    )
+                    if new_ref.ipc_path is not None:
+                        created_sidecars.append(new_ref.ipc_path)
+                    updated_cols[c_idx] = new_ref
+                    new_formulas.pop(cid, None)
+                    if ins_pids:
+                        ins_vals = eval_batch_polars_expr(
+                            compiled.expr,
+                            ref_cols,
+                            ins_pids,
+                            cur_overlay,
+                            temp_store,
+                            err_expr=compiled.err_expr,
+                            normalize_int=compiled.normalize_int,
+                        )
+                        cur_overlay = cur_overlay.with_edits(
+                            {cid: dict(zip(ins_pids, ins_vals, strict=True))}
+                        )
+                    continue
+
+                if cached_vlist is None or cached_pids is None:
+                    cached_vlist = list(target_vrows)
+                    if row_ids_path is None:
+                        cached_pids = list(target_vrows)
+                    elif step == 1:
+                        cached_pids = read_row_ids_slice(
+                            row_ids_path, start, target_count, temp_store
+                        )
+                    else:
+                        cached_pids = resolve_visual_rows(snapshot, cached_vlist, temp_store)
+
+                col_fmap = new_formulas.setdefault(cid, {})
+                if compiled is not None:
+                    ref_cols = tuple(col_map[rcid] for rcid in compiled.referenced_col_ids)
+                    comp_vals = eval_batch_polars_expr(
+                        compiled.expr,
+                        ref_cols,
+                        cached_pids,
+                        cur_overlay,
+                        temp_store,
+                        err_expr=compiled.err_expr,
+                        normalize_int=compiled.normalize_int,
+                    )
+                    cur_overlay = cur_overlay.with_edits(
+                        {cid: dict(zip(cached_pids, comp_vals, strict=True))}
+                    )
+                    for vrow, pid in zip(cached_vlist, cached_pids, strict=True):
+                        col_fmap[pid] = shift_calc_formula(col_formula, vrow - start)
+                else:
+                    refs_self = cid in collect_referenced_col_ids(col_formula, snapshot)
+                    col_updates: dict[int, Any] = {}
+                    eval_overlay = cur_overlay
+                    for idx_r, (vrow, pid) in enumerate(
+                        zip(cached_vlist, cached_pids, strict=True)
+                    ):
+                        if (idx_r & 1023) == 0 and cancel is not None:
+                            cancel.raise_if_cancelled()
+                        delta = vrow - start
+                        val_r = evaluate_calc_formula(
+                            col_formula,
+                            snapshot,
+                            eval_overlay,
+                            temp_store,
+                            row_shift=delta,
+                        )
+                        col_updates[pid] = val_r
+                        if refs_self:
+                            eval_overlay = eval_overlay.with_edits({cid: {pid: val_r}})
+                        if target_count <= 10_000:
+                            col_fmap[pid] = shift_calc_formula(col_formula, delta)
+                    cur_overlay = cur_overlay.with_edits({cid: col_updates})
+        else:
+            # Determine which columns will exceed OVERLAY_PROMOTION_THRESHOLD
+            streaming_col_ids: set[str] = set()
+            for cid in unique_col_ids:
+                if (
+                    snapshot.physical_row_count > 0
+                    and target_count + cur_overlay.col_edit_count(cid)
+                    > OVERLAY_PROMOTION_THRESHOLD
+                ):
+                    streaming_col_ids.add(cid)
+
+            # 1. Handle large (> 100k) columns directly via streaming sidecar (bounded RAM)
+            if streaming_col_ids:
+                contiguous_range, phys_mask, inserted_pids = build_selection_mask(
+                    snapshot, start, stop, step, temp_store, cancel=cancel
+                )
+                for cid in unique_col_ids:
+                    if cid not in streaming_col_ids:
+                        continue
+                    c_idx = col_idx_map[cid]
+                    coerced_fill = coerce_value_for_column_dtype(
+                        value_or_formula, updated_cols[c_idx].dtype
+                    )
+                    new_col_ref, cur_overlay = stream_fill_column_to_sidecar(
+                        col_ref=updated_cols[c_idx],
+                        physical_row_count=snapshot.physical_row_count,
+                        overlay=cur_overlay,
+                        fill_value=coerced_fill,
+                        contiguous_range=contiguous_range,
+                        phys_mask=phys_mask,
+                        temp_store=temp_store,
+                        cancel=cancel,
+                        progress=progress,
+                    )
+                    if new_col_ref.ipc_path is not None:
+                        created_sidecars.append(new_col_ref.ipc_path)
+                    updated_cols[c_idx] = new_col_ref
+                    new_formulas.pop(cid, None)
+                    if inserted_pids:
+                        cur_overlay = cur_overlay.with_edits(
+                            {cid: {pid: coerced_fill for pid in inserted_pids}}
+                        )
+
+            # 2. Handle small/medium columns in EditOverlay
+            overlay_col_ids = [cid for cid in unique_col_ids if cid not in streaming_col_ids]
+            if overlay_col_ids:
+                if cancel is not None:
+                    cancel.raise_if_cancelled()
+                if row_ids_path is None:
+                    phys_ids = list(target_vrows)
+                elif step == 1:
+                    phys_ids = read_row_ids_slice(row_ids_path, start, target_count, temp_store)
+                else:
+                    phys_ids = resolve_visual_rows(snapshot, list(target_vrows), temp_store)
+
+                edits_by_col: dict[str, dict[int, Any]] = {}
+                for cid in overlay_col_ids:
+                    c_idx = col_idx_map[cid]
+                    coerced_fill = coerce_value_for_column_dtype(
+                        value_or_formula, updated_cols[c_idx].dtype
+                    )
+                    edits_by_col[cid] = {pid: coerced_fill for pid in phys_ids}
+                    if cid in new_formulas:
+                        fmap = new_formulas[cid]
+                        for pid in phys_ids:
+                            fmap.pop(pid, None)
+                        if not fmap:
+                            new_formulas.pop(cid, None)
+                cur_overlay = cur_overlay.with_edits(edits_by_col)
+
+        pre_promo_paths = {c.ipc_path for c in updated_cols if c.ipc_path is not None}
+        final_cols, cur_overlay = promote_oversized_columns(
+            columns=tuple(updated_cols),
+            physical_row_count=snapshot.physical_row_count,
+            overlay=cur_overlay,
+            temp_store=temp_store,
+            threshold=OVERLAY_PROMOTION_THRESHOLD,
+            cancel=cancel,
+            progress=progress,
+        )
+        for c in final_cols:
+            if c.ipc_path is not None and c.ipc_path not in pre_promo_paths:
+                created_sidecars.append(c.ipc_path)
+    except BaseException:
+        for p in created_sidecars:
+            temp_store.remove_file(p)
+        raise
+
+    progress(100, t("engine.csv_engine.selection_filled"))
+    return final_cols, cur_overlay, new_formulas
+
+
+def auto_fill_op(
+    orig_snapshot: TableSnapshot,
+    source_rows: slice,
+    target_rows: slice,
+    col_ids: list[str],
+    cur_overlay: EditOverlay,
+    cur_formulas: dict[str, dict[int, str]],
+    temp_store: TempStore,
+    reserve_inserted_row_ids: Callable[[int], np.ndarray],
+    cancel: CancelToken | None = None,
+    progress: ProgressCallback = noop_progress,
+    copy_only: bool = False,
+) -> tuple[TableSnapshot, EditOverlay, dict[str, dict[int, str]], RecipeStep] | None:
+    """Calc-style fill handle operation (constants, number/date series, or formulas)."""
+    s_start, s_stop, s_step = source_rows.indices(orig_snapshot.visible_rows)
+    src_vrows = list(range(s_start, s_stop, s_step))
+    if not src_vrows or not col_ids:
+        return None
+
+    # Support dragging Auto-Fill past the last data row into phantom rows in 1 Undo step
+    extra_rows = 0
+    if (
+        target_rows.stop is not None
+        and target_rows.stop > orig_snapshot.visible_rows
+        and target_rows.step in (None, 1)
+    ):
+        extra_rows = target_rows.stop - orig_snapshot.visible_rows
+
+    created_paths: list[Path] = []
+    if extra_rows > 0:
+        new_base_path, new_view_path, _appended_pids = materialize_extra_rows(
+            orig_snapshot,
+            extra_rows,
+            temp_store,
+            reserve_inserted_row_ids,
+            cancel=cancel,
+            progress=progress,
+        )
+        if new_base_path is not orig_snapshot.base_row_ids_path and new_base_path is not None:
+            created_paths.append(new_base_path)
+        if new_view_path is not orig_snapshot.view_row_ids_path and new_view_path is not None:
+            created_paths.append(new_view_path)
+        snapshot = replace(
+            orig_snapshot,
+            base_row_ids_path=new_base_path,
+            total_rows=orig_snapshot.total_rows + extra_rows,
+            view_row_ids_path=new_view_path,
+            visible_rows=orig_snapshot.visible_rows + extra_rows,
+        )
+    else:
+        snapshot = orig_snapshot
+
+    try:
+        t_start, t_stop, t_step = target_rows.indices(snapshot.visible_rows)
+        tgt_vrows_range = range(t_start, t_stop, t_step)
+        target_count = len(tgt_vrows_range)
+        if target_count == 0:
+            for p in created_paths:
+                temp_store.remove_file(p)
+            return None
+
+        col_map = {c.col_id: c for c in snapshot.columns}
+        unique_col_ids: list[str] = []
+        seen: set[str] = set()
+        for cid in col_ids:
+            if cid not in col_map:
+                raise KeyError(f"Unknown column id: {cid!r}")
+            if cid not in seen:
+                seen.add(cid)
+                unique_col_ids.append(cid)
+
+        progress(0, t("engine.csv_engine.autofill_running"))
+        new_formulas = {k: dict(v) for k, v in cur_formulas.items()}
+        updated_cols = list(snapshot.columns)
+        col_idx_map = {c.col_id: idx for idx, c in enumerate(updated_cols)}
+        row_ids_path = active_row_ids_path(snapshot)
+
+        src_pids = resolve_visual_rows(snapshot, src_vrows, temp_store)
+        src_col_refs = tuple(col_map[cid] for cid in unique_col_ids)
+        src_data = read_columns_for_physical_ids(
+            src_col_refs, src_pids, temp_store, overlay=cur_overlay
+        )
+
+        compiler = FormulaCompiler(snapshot, cur_overlay, temp_store)
+
+        for cid in unique_col_ids:
+            if cancel is not None:
+                cancel.raise_if_cancelled()
+            c_idx = col_idx_map[cid]
+            col_ref = updated_cols[c_idx]
+            src_vals = src_data[cid]
+
+            # 1. Check if source cell(s) contain Calc formulas
+            col_src_fmap = cur_formulas.get(cid, {})
+            src_formulas_list = [col_src_fmap.get(spid) for spid in src_pids]
+            src_formula: str | None = src_formulas_list[0] if len(src_vrows) == 1 else None
+            all_src_formulas = len(src_vrows) > 1 and all(
+                f is not None for f in src_formulas_list
+            )
+
+            if src_formula is not None:
+                compiled = compiler.try_compile(src_formula, source_row=src_vrows[0])
+                if compiled is not None:
+                    ref_cols = tuple(col_map[rcid] for rcid in compiled.referenced_col_ids)
+                    if snapshot.physical_row_count > 0 and (
+                        target_count + cur_overlay.col_edit_count(cid)
+                        > OVERLAY_PROMOTION_THRESHOLD
+                        or target_count > 10_000
+                    ):
+                        contig, pmask, ins_pids = build_selection_mask(
+                            snapshot, t_start, t_stop, t_step, temp_store, cancel=cancel
+                        )
+                        new_ref, cur_overlay = stream_compiled_formula_to_sidecar(
+                            col_ref=col_ref,
+                            snapshot=snapshot,
+                            overlay=cur_overlay,
+                            expr=compiled.expr,
+                            ref_cols=ref_cols,
+                            contiguous_range=contig,
+                            phys_mask=pmask,
+                            temp_store=temp_store,
+                            cancel=cancel,
+                            progress=progress,
+                            err_expr=compiled.err_expr,
+                            normalize_int=compiled.normalize_int,
+                        )
+                        if new_ref.ipc_path is not None:
+                            created_paths.append(new_ref.ipc_path)
+                        updated_cols[c_idx] = new_ref
+                        new_formulas.pop(cid, None)
+                        if ins_pids:
+                            ins_vals = eval_batch_polars_expr(
+                                compiled.expr,
+                                ref_cols,
+                                ins_pids,
+                                cur_overlay,
+                                temp_store,
+                                err_expr=compiled.err_expr,
+                                normalize_int=compiled.normalize_int,
+                            )
+                            cur_overlay = cur_overlay.with_edits(
+                                {cid: dict(zip(ins_pids, ins_vals, strict=True))}
+                            )
+                        continue
+
+                    # Small vectorized formula fill -> EditOverlay + cached shifted formulas
+                    tgt_vlist = list(tgt_vrows_range)
+                    tgt_pids = resolve_visual_rows(snapshot, tgt_vlist, temp_store)
+                    comp_vals = eval_batch_polars_expr(
+                        compiled.expr,
+                        ref_cols,
+                        tgt_pids,
+                        cur_overlay,
+                        temp_store,
+                        err_expr=compiled.err_expr,
+                        normalize_int=compiled.normalize_int,
+                    )
+                    cur_overlay = cur_overlay.with_edits(
+                        {cid: dict(zip(tgt_pids, comp_vals, strict=True))}
+                    )
+                    col_fmap = new_formulas.setdefault(cid, {})
+                    for vrow, pid in zip(tgt_vlist, tgt_pids, strict=True):
+                        col_fmap[pid] = shift_calc_formula(src_formula, vrow - src_vrows[0])
+                    continue
+
+                # Non-vectorizable formula fallback: row-by-row batch evaluation
+                tgt_vlist = list(tgt_vrows_range)
+                tgt_pids = resolve_visual_rows(snapshot, tgt_vlist, temp_store)
+                refs_self = cid in collect_referenced_col_ids(src_formula, snapshot)
+                pairs = list(zip(tgt_vlist, tgt_pids, strict=True))
+                if refs_self and t_start < src_vrows[0] and t_stop <= src_vrows[-1] + 1:
+                    pairs.reverse()
+                col_updates: dict[int, Any] = {}
+                col_fmap = new_formulas.setdefault(cid, {})
+                eval_overlay = cur_overlay
+                for idx_r, (vrow, pid) in enumerate(pairs):
+                    if (idx_r & 1023) == 0 and cancel is not None:
+                        cancel.raise_if_cancelled()
+                    delta = vrow - src_vrows[0]
+                    val_r = evaluate_calc_formula(
+                        src_formula,
+                        snapshot,
+                        eval_overlay,
+                        temp_store,
+                        row_shift=delta,
+                    )
+                    col_updates[pid] = val_r
+                    if refs_self:
+                        eval_overlay = eval_overlay.with_edits({cid: {pid: val_r}})
+                    if target_count <= 10_000:
+                        col_fmap[pid] = shift_calc_formula(src_formula, delta)
+                    else:
+                        col_fmap.pop(pid, None)
+                cur_overlay = cur_overlay.with_edits({cid: col_updates})
+                continue
+
+            if all_src_formulas:
+                tgt_vlist = list(tgt_vrows_range)
+                tgt_pids = resolve_visual_rows(snapshot, tgt_vlist, temp_store)
+                pat_len = len(src_vrows)
+                refs_self = any(
+                    cid in collect_referenced_col_ids(f, snapshot)
+                    for f in src_formulas_list
+                    if f is not None
+                )
+                pairs = list(zip(tgt_vlist, tgt_pids, strict=True))
+                if refs_self and t_start < src_vrows[0] and t_stop <= src_vrows[-1] + 1:
+                    pairs.reverse()
+                col_updates = {}
+                col_fmap = new_formulas.setdefault(cid, {})
+                eval_overlay = cur_overlay
+                for idx_r, (vrow, pid) in enumerate(pairs):
+                    if (idx_r & 1023) == 0 and cancel is not None:
+                        cancel.raise_if_cancelled()
+                    pat_idx = (vrow - src_vrows[0]) % pat_len
+                    base_f = src_formulas_list[pat_idx]
+                    assert base_f is not None
+                    delta = vrow - src_vrows[pat_idx]
+                    val_r = evaluate_calc_formula(
+                        base_f,
+                        snapshot,
+                        eval_overlay,
+                        temp_store,
+                        row_shift=delta,
+                    )
+                    col_updates[pid] = val_r
+                    if refs_self:
+                        eval_overlay = eval_overlay.with_edits({cid: {pid: val_r}})
+                    if target_count <= 10_000:
+                        col_fmap[pid] = shift_calc_formula(base_f, delta)
+                    else:
+                        col_fmap.pop(pid, None)
+                cur_overlay = cur_overlay.with_edits({cid: col_updates})
+                continue
+
+            # 2. Number / date series (Phase 23; skipped for Ctrl + drag copy)
+            series_base_fn = None if copy_only else build_series_fn(src_vals)
+            if series_base_fn is not None:
+                src0 = src_vrows[0]
+
+                def series_fn(
+                    vrow: int,
+                    _f: Callable[[int], Any] = series_base_fn,
+                    _s0: int = src0,
+                ) -> Any:
+                    return _f(vrow - _s0)
+
+                if (
+                    snapshot.physical_row_count > 0
+                    and row_ids_path is None
+                    and t_step == 1
+                    and t_stop <= snapshot.physical_row_count
+                    and target_count + cur_overlay.col_edit_count(cid)
+                    > OVERLAY_PROMOTION_THRESHOLD
+                ):
+                    new_ref, cur_overlay = stream_fill_column_to_sidecar(
+                        col_ref=col_ref,
+                        physical_row_count=snapshot.physical_row_count,
+                        overlay=cur_overlay,
+                        fill_value=None,
+                        contiguous_range=(t_start, t_stop),
+                        phys_mask=None,
+                        temp_store=temp_store,
+                        cancel=cancel,
+                        progress=progress,
+                        series_fn=series_fn,
+                    )
+                    if new_ref.ipc_path is not None:
+                        created_paths.append(new_ref.ipc_path)
+                    updated_cols[c_idx] = new_ref
+                    new_formulas.pop(cid, None)
+                    continue
+
+                tgt_vlist = list(tgt_vrows_range)
+                tgt_pids = resolve_visual_rows(snapshot, tgt_vlist, temp_store)
+                col_updates = {}
+                fmap_existing = new_formulas.get(cid)
+                for idx_r, (vrow, pid) in enumerate(zip(tgt_vlist, tgt_pids, strict=True)):
+                    if (idx_r & 1023) == 0 and cancel is not None:
+                        cancel.raise_if_cancelled()
+                    col_updates[pid] = series_fn(vrow)
+                    if fmap_existing is not None:
+                        fmap_existing.pop(pid, None)
+                if fmap_existing is not None and not fmap_existing:
+                    new_formulas.pop(cid, None)
+                cur_overlay = cur_overlay.with_edits({cid: col_updates})
+                continue
+
+            # 3. Constant or cyclic pattern fill
+            if (
+                len(src_vals) == 1
+                and snapshot.physical_row_count > 0
+                and target_count + cur_overlay.col_edit_count(cid) > OVERLAY_PROMOTION_THRESHOLD
+            ):
+                contig, pmask, ins_pids = build_selection_mask(
+                    snapshot, t_start, t_stop, t_step, temp_store, cancel=cancel
+                )
+                new_ref, cur_overlay = stream_fill_column_to_sidecar(
+                    col_ref=col_ref,
+                    physical_row_count=snapshot.physical_row_count,
+                    overlay=cur_overlay,
+                    fill_value=src_vals[0],
+                    contiguous_range=contig,
+                    phys_mask=pmask,
+                    temp_store=temp_store,
+                    cancel=cancel,
+                    progress=progress,
+                )
+                if new_ref.ipc_path is not None:
+                    created_paths.append(new_ref.ipc_path)
+                updated_cols[c_idx] = new_ref
+                new_formulas.pop(cid, None)
+                if ins_pids:
+                    cur_overlay = cur_overlay.with_edits(
+                        {cid: {pid: src_vals[0] for pid in ins_pids}}
+                    )
+                continue
+
+            tgt_vlist = list(tgt_vrows_range)
+            tgt_pids = resolve_visual_rows(snapshot, tgt_vlist, temp_store)
+            pat_len = len(src_vals)
+            col_updates = {
+                pid: src_vals[(vrow - src_vrows[0]) % pat_len]
+                for vrow, pid in zip(tgt_vlist, tgt_pids, strict=True)
+            }
+            if cid in new_formulas:
+                fmap_existing = new_formulas[cid]
+                for pid in tgt_pids:
+                    fmap_existing.pop(pid, None)
+                if not fmap_existing:
+                    new_formulas.pop(cid, None)
+            cur_overlay = cur_overlay.with_edits({cid: col_updates})
+
+        pre_promo_paths = {c.ipc_path for c in updated_cols if c.ipc_path is not None}
+        final_cols, cur_overlay = promote_oversized_columns(
+            columns=tuple(updated_cols),
+            physical_row_count=snapshot.physical_row_count,
+            overlay=cur_overlay,
+            temp_store=temp_store,
+            threshold=OVERLAY_PROMOTION_THRESHOLD,
+            cancel=cancel,
+            progress=progress,
+        )
+        for c in final_cols:
+            if c.ipc_path is not None and c.ipc_path not in pre_promo_paths:
+                created_paths.append(c.ipc_path)
+
+        col_names = [col_map[cid].name for cid in unique_col_ids]
+        src_formula_map = (
+            {
+                col_map[cid].name: cur_formulas.get(cid, {}).get(src_pids[0])
+                for cid in unique_col_ids
+                if cur_formulas.get(cid, {}).get(src_pids[0]) is not None
+            }
+            if len(src_vrows) == 1
+            else {}
+        )
+        step = RecipeStep(
+            kind="auto_fill",
+            params={
+                "cols": col_names,
+                "source_start": s_start,
+                "source_stop": s_stop,
+                "source_step": s_step,
+                "target_start": t_start,
+                "target_stop": t_stop,
+                "target_step": t_step,
+                "fill_to_end": bool(t_stop == snapshot.visible_rows and t_step == 1),
+                "source_formulas": src_formula_map,
+                "copy_only": bool(copy_only),
+            },
+            label=t("engine.csv_engine.autofill_label", cols=", ".join(col_names[:3])),
+        )
+
+        progress(100, t("engine.csv_engine.autofill_done"))
+        new_snap_template = replace(
+            snapshot,
+            description=t("engine.csv_engine.autofill_desc"),
+            columns=final_cols,
+        )
+        return new_snap_template, cur_overlay, new_formulas, step
+    except BaseException:
+        for p in created_paths:
+            temp_store.remove_file(p)
+        raise
+
+
+def fill_right_columns_op(
+    snapshot: TableSnapshot,
+    src_col_id: str,
+    dst_col_ids: list[str],
+    row_slice: slice,
+    cur_overlay: EditOverlay,
+    cur_formulas: dict[str, dict[int, str]],
+    temp_store: TempStore,
+    col_deltas: list[int] | None = None,
+    cancel: CancelToken | None = None,
+    progress: ProgressCallback = noop_progress,
+) -> tuple[tuple[ColumnRef, ...], EditOverlay, dict[str, dict[int, str]]] | None:
+    """Copy/shift values and Calc formulas from `src_col_id` into `dst_col_ids`."""
+    start, stop, step = row_slice.indices(snapshot.visible_rows)
+    tgt_vrows = range(start, stop, step)
+    target_count = len(tgt_vrows)
+    if target_count == 0 or not dst_col_ids:
+        return None
+
+    col_idx_map = {c.col_id: idx for idx, c in enumerate(snapshot.columns)}
+    if src_col_id not in col_idx_map:
+        raise KeyError(f"Unknown source column id: {src_col_id!r}")
+    for cid in dst_col_ids:
+        if cid not in col_idx_map:
+            raise KeyError(f"Unknown target column id: {cid!r}")
+
+    src_idx = col_idx_map[src_col_id]
+    deltas = (
+        list(col_deltas)
+        if col_deltas is not None and len(col_deltas) == len(dst_col_ids)
+        else [col_idx_map[cid] - src_idx for cid in dst_col_ids]
+    )
+
+    src_fmap = cur_formulas.get(src_col_id) or {}
+    new_formulas = {k: dict(v) for k, v in cur_formulas.items()}
+    src_col_ref = snapshot.columns[src_idx]
+    created_sidecars: list[Path] = []
+
+    try:
+        # Bounded-RAM streaming sidecar path when range exceeds OVERLAY_PROMOTION_THRESHOLD
+        if (
+            target_count > OVERLAY_PROMOTION_THRESHOLD
+            and not src_fmap
+            and snapshot.physical_row_count > 0
+            and active_row_ids_path(snapshot) is None
+            and step == 1
+        ):
+            updated_cols = list(snapshot.columns)
+            phys_count = snapshot.physical_row_count
+            num_batches = (phys_count + BATCH_SIZE - 1) // BATCH_SIZE
+            for dst_i, dst_cid in enumerate(dst_col_ids):
+                d_idx = col_idx_map[dst_cid]
+                dst_ref = updated_cols[d_idx]
+                physical_name = dst_ref.physical_name or dst_ref.col_id
+                sidecar_path = temp_store.next_path(prefix="sidecar", suffix=".arrow")
+                writer: ManagedIpcWriter | None = None
+                schema: pa.Schema | None = None
+                target_arrow_type: pa.DataType = pa.string()
+                try:
+                    for b_idx in range(num_batches):
+                        if cancel is not None:
+                            cancel.raise_if_cancelled()
+                        b_start = b_idx * BATCH_SIZE
+                        expected = min(BATCH_SIZE, phys_count - b_start)
+                        b_end = b_start + expected
+                        pids = range(b_start, b_end)
+                        if start <= b_start and stop >= b_end:
+                            vals = read_columns_for_physical_ids(
+                                (src_col_ref,), pids, temp_store, overlay=cur_overlay
+                            )[src_col_id]
+                        elif stop <= b_start or start >= b_end:
+                            vals = read_columns_for_physical_ids(
+                                (dst_ref,), pids, temp_store, overlay=cur_overlay
+                            )[dst_cid]
+                        else:
+                            vals = read_columns_for_physical_ids(
+                                (dst_ref,), pids, temp_store, overlay=cur_overlay
+                            )[dst_cid]
+                            src_vals = read_columns_for_physical_ids(
+                                (src_col_ref,), pids, temp_store, overlay=cur_overlay
+                            )[src_col_id]
+                            ov_s = max(b_start, start) - b_start
+                            ov_e = min(b_end, stop) - b_start
+                            vals[ov_s:ov_e] = src_vals[ov_s:ov_e]
+
+                        if writer is None:
+                            target_arrow_type = infer_arrow_type_from_sample(vals)
+                            schema = pa.schema([pa.field(physical_name, target_arrow_type)])
+                            writer = temp_store.create_writer(sidecar_path, schema)
+                        assert schema is not None
+                        sidecar_path, schema, writer, target_arrow_type = (
+                            safe_values_to_sidecar_batch(
+                                vals,
+                                physical_name,
+                                sidecar_path,
+                                schema,
+                                writer,
+                                target_arrow_type,
+                                temp_store,
+                                cancel=cancel,
+                            )
+                        )
+                        pct = min(
+                            99,
+                            int(
+                                ((dst_i * num_batches + b_idx + 1) * 100)
+                                // max(len(dst_col_ids) * num_batches, 1)
+                            ),
+                        )
+                        progress(pct, t("engine.csv_engine.fill_right_pct", pct=pct))
+                except BaseException:
+                    if writer is not None:
+                        writer.abort()
+                    else:
+                        temp_store.remove_file(sidecar_path)
+                    raise
+                else:
+                    if writer is not None:
+                        writer.close()
+
+                created_sidecars.append(sidecar_path)
+                updated_cols[d_idx] = replace(
+                    dst_ref,
+                    ipc_path=sidecar_path,
+                    physical_name=physical_name,
+                    dtype=arrow_to_polars_type(target_arrow_type),
+                )
+                cur_overlay = cur_overlay.without_physical_edits(dst_cid, phys_count)
+                new_formulas.pop(dst_cid, None)
+
+            progress(100, t("engine.csv_engine.fill_right_done"))
+            return tuple(updated_cols), cur_overlay, new_formulas
+
+        # Standard chunked overlay path (+ automatic sidecar promotion if > 100k)
+        edits_by_col: dict[str, dict[int, Any]] = {cid: {} for cid in dst_col_ids}
+        vlist = list(tgt_vrows)
+        done = 0
+        for off in range(0, len(vlist), BATCH_SIZE):
+            if cancel is not None:
+                cancel.raise_if_cancelled()
+            chunk_vrows = vlist[off : off + BATCH_SIZE]
+            chunk_pids = resolve_visual_rows(snapshot, chunk_vrows, temp_store)
+            src_vals = read_columns_for_physical_ids(
+                (src_col_ref,), chunk_pids, temp_store, overlay=cur_overlay
+            )[src_col_id]
+
+            for pid, sval in zip(chunk_pids, src_vals, strict=True):
+                f_str = src_fmap.get(pid)
+                if f_str is not None:
+                    eval_overlay = cur_overlay
+                    for dst_cid, c_delta in zip(dst_col_ids, deltas, strict=True):
+                        shifted_f = shift_calc_formula(f_str, row_delta=0, col_delta=c_delta)
+                        c_val = evaluate_calc_formula(
+                            shifted_f, snapshot, eval_overlay, temp_store
+                        )
+                        edits_by_col[dst_cid][pid] = c_val
+                        eval_overlay = eval_overlay.with_edits({dst_cid: {pid: c_val}})
+                        new_formulas.setdefault(dst_cid, {})[pid] = shifted_f
+                else:
+                    for dst_cid in dst_col_ids:
+                        edits_by_col[dst_cid][pid] = sval
+                        if dst_cid in new_formulas:
+                            new_formulas[dst_cid].pop(pid, None)
+            done += len(chunk_vrows)
+            pct = min(90, int((done * 90) // max(target_count, 1)))
+            progress(pct, t("engine.csv_engine.fill_right_running"))
+
+        new_overlay = cur_overlay.with_edits(edits_by_col)
+        pre_promo_paths = {c.ipc_path for c in snapshot.columns if c.ipc_path is not None}
+        new_cols, new_overlay = promote_oversized_columns(
+            columns=snapshot.columns,
+            physical_row_count=snapshot.physical_row_count,
+            overlay=new_overlay,
+            temp_store=temp_store,
+            threshold=OVERLAY_PROMOTION_THRESHOLD,
+            cancel=cancel,
+            progress=progress,
+        )
+        for c in new_cols:
+            if c.ipc_path is not None and c.ipc_path not in pre_promo_paths:
+                created_sidecars.append(c.ipc_path)
+    except BaseException:
+        for p in created_sidecars:
+            temp_store.remove_file(p)
+        raise
+
+    progress(100, t("engine.csv_engine.fill_right_done"))
+    return new_cols, new_overlay, new_formulas

@@ -418,7 +418,7 @@ class RecipeRunner:
 
         elif kind == "find_replace":
             raw_cols = p.get("cols")
-            col_ids = (
+            replace_col_ids: list[str] | None = (
                 [_resolve_col_id(cols, name) for name in raw_cols]
                 if raw_cols is not None
                 else None
@@ -426,7 +426,7 @@ class RecipeRunner:
             engine.replace_all(
                 query=str(p["query"]),
                 replacement=str(p["replacement"]),
-                col_ids=col_ids,
+                col_ids=replace_col_ids,
                 case_sensitive=bool(p.get("case_sensitive", False)),
                 regex=bool(p.get("regex", False)),
                 cancel=cancel,
@@ -465,7 +465,7 @@ class RecipeRunner:
         elif kind == "convert_date_format":
             raw_cols = p.get("cols") or []
             col_ids = [_resolve_col_id(cols, name) for name in raw_cols]
-            cfg = DateConversionConfig(
+            date_cfg = DateConversionConfig(
                 col_ids=col_ids,
                 source_mode=p.get("source_mode", "auto_dmy"),
                 custom_source_format=str(p.get("custom_source_format", "")),
@@ -475,7 +475,7 @@ class RecipeRunner:
                 in_place=bool(p.get("in_place", True)),
                 new_col_name=p.get("new_col_name"),
             )
-            engine.convert_date_format(cfg, progress_cb=progress, cancel_token=cancel)
+            engine.convert_date_format(date_cfg, progress_cb=progress, cancel_token=cancel)
 
         elif kind == "convert_column_type":
             raw_cols = p.get("cols") or []

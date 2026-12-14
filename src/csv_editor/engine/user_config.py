@@ -290,7 +290,7 @@ def save_user_config(cfg: UserConfig, path: Path | None = None) -> Path:
             except OSError:
                 pass
         os.replace(part_path, target)
-    except Exception:
+    except BaseException:
         try:
             part_path.unlink(missing_ok=True)
         except OSError:

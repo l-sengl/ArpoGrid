@@ -1,0 +1,755 @@
+"""Internal column metadata operations, conversion orchestration, and recipe-step builders.
+
+Extracted from `csv_engine.py` in Phase 33 to keep `CsvEngine` a thin, readable facade.
+No PySide6 / Qt imports are permitted in this module.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import replace
+from typing import Any
+
+import polars as pl
+
+from csv_editor.engine._arrow_utils import (
+    drop_formulas_for_columns,
+    next_default_column_name,
+)
+from csv_editor.engine.mojibake import (
+    MojibakeRepairConfig,
+    collect_non_ascii_sample_from_snapshot,
+)
+from csv_editor.engine.overlay import EditOverlay
+from csv_editor.engine.recipe import RecipeStep, RecipeStepKind
+from csv_editor.engine.temp_store import TempStore
+from csv_editor.engine.types import (
+    CancelToken,
+    ColumnRef,
+    ColumnTypeConversionConfig,
+    CsvExportConfig,
+    CsvImportConfig,
+    DateConversionConfig,
+    ExpressionMode,
+    FilterCondition,
+    SortSpec,
+    TableSnapshot,
+    TextTransformMode,
+)
+from csv_editor.i18n import t
+
+# ---------------------------------------------------------------------------
+# O(1) Column Metadata Operations
+# ---------------------------------------------------------------------------
+
+
+def materialize_extra_columns(
+    snapshot: TableSnapshot,
+    target_col_count: int,
+) -> tuple[list[ColumnRef], list[RecipeStep]]:
+    """Append empty O(1) logical columns up to `target_col_count` without touching IPC data."""
+    cols = list(snapshot.columns)
+    if target_col_count <= len(cols):
+        return cols, []
+
+    existing_names = {c.name for c in cols}
+    steps: list[RecipeStep] = []
+    while len(cols) < target_col_count:
+        col_idx = len(cols)
+        col_name = next_default_column_name(existing_names, col_idx + 1)
+        existing_names.add(col_name)
+        new_col_id = f"col_{uuid.uuid4().hex[:12]}"
+        cols.append(
+            ColumnRef(
+                col_id=new_col_id,
+                name=col_name,
+                ipc_path=None,
+                physical_name=new_col_id,
+                dtype=pl.String(),
+            )
+        )
+        steps.append(
+            RecipeStep(
+                kind="insert_column",
+                params={"at_idx": col_idx, "name": col_name},
+                label=t("engine.csv_engine.insert_col_label", name=col_name),
+            )
+        )
+    return cols, steps
+
+
+def rename_column_op(
+    snapshot: TableSnapshot,
+    col_id: str,
+    new_name: str,
+) -> tuple[TableSnapshot, RecipeStep]:
+    """Rename a column via pure metadata update in O(1)."""
+    found = False
+    old_name = col_id
+    new_cols: list[ColumnRef] = []
+    for col in snapshot.columns:
+        if col.col_id == col_id:
+            found = True
+            old_name = col.name
+            new_cols.append(replace(col, name=new_name))
+        else:
+            new_cols.append(col)
+    if not found:
+        raise KeyError(f"Unknown column id: {col_id!r}")
+
+    new_snap = replace(
+        snapshot,
+        description=t("engine.csv_engine.rename_col_desc", name=new_name),
+        columns=tuple(new_cols),
+    )
+    step = RecipeStep(
+        kind="rename_column",
+        params={"old_name": old_name, "new_name": new_name},
+        label=t("engine.csv_engine.rename_col_label", old=old_name, new=new_name),
+    )
+    return new_snap, step
+
+
+def insert_column_op(
+    snapshot: TableSnapshot,
+    at_idx: int,
+    name: str,
+) -> tuple[TableSnapshot, RecipeStep]:
+    """Insert an empty logical column at 0-based position `at_idx`."""
+    idx = max(0, min(at_idx, len(snapshot.columns)))
+    new_col_id = f"col_{uuid.uuid4().hex[:12]}"
+    new_col = ColumnRef(
+        col_id=new_col_id,
+        name=name,
+        ipc_path=None,
+        physical_name=new_col_id,
+        dtype=pl.String(),
+    )
+    cols = list(snapshot.columns)
+    cols.insert(idx, new_col)
+    step = RecipeStep(
+        kind="insert_column",
+        params={"at_idx": idx, "name": name},
+        label=t("engine.csv_engine.insert_col_label", name=name),
+    )
+    new_snap = replace(
+        snapshot,
+        description=t("engine.csv_engine.insert_col_desc", name=name),
+        columns=tuple(cols),
+    )
+    return new_snap, step
+
+
+def delete_columns_op(
+    snapshot: TableSnapshot,
+    col_ids: list[str],
+    cur_overlay: EditOverlay,
+    cur_formulas: dict[str, dict[int, str]],
+    alloc_overlay_version: Callable[[], int],
+) -> tuple[TableSnapshot, EditOverlay | None, dict[str, dict[int, str]] | None, RecipeStep] | None:
+    """Remove columns from the snapshot metadata in O(1)."""
+    remove_set = set(col_ids)
+    if not remove_set:
+        return None
+
+    removed_names = [c.name for c in snapshot.columns if c.col_id in remove_set]
+    remaining = tuple(c for c in snapshot.columns if c.col_id not in remove_set)
+    removed_count = len(snapshot.columns) - len(remaining)
+    if removed_count == 0:
+        return None
+
+    step = RecipeStep(
+        kind="drop_column",
+        params={"cols": removed_names},
+        label=t("engine.csv_engine.delete_cols_label", names=", ".join(removed_names)),
+    )
+    new_overlay = cur_overlay.without_columns(remove_set)
+    cleaned_formulas = drop_formulas_for_columns(cur_formulas, remove_set)
+    if new_overlay is cur_overlay and cleaned_formulas is None:
+        new_snap = replace(
+            snapshot,
+            description=t("engine.csv_engine.delete_cols_desc", count=removed_count),
+            columns=remaining,
+        )
+        return new_snap, None, None, step
+
+    new_ver = alloc_overlay_version()
+    new_snap = replace(
+        snapshot,
+        description=t("engine.csv_engine.delete_cols_desc", count=removed_count),
+        columns=remaining,
+        overlay_version=new_ver,
+    )
+    return (
+        new_snap,
+        new_overlay,
+        cleaned_formulas if cleaned_formulas is not None else cur_formulas,
+        step,
+    )
+
+
+def reorder_columns_op(
+    snapshot: TableSnapshot,
+    col_ids: list[str],
+) -> tuple[TableSnapshot, RecipeStep] | None:
+    """Reorder columns via O(1) metadata update without rewriting Arrow IPC files."""
+    col_map = {c.col_id: c for c in snapshot.columns}
+    for cid in col_ids:
+        if cid not in col_map:
+            raise KeyError(f"Unknown column id: {cid!r}")
+    ordered: list[ColumnRef] = []
+    seen: set[str] = set()
+    for cid in col_ids:
+        if cid not in seen:
+            seen.add(cid)
+            ordered.append(col_map[cid])
+    for c in snapshot.columns:
+        if c.col_id not in seen:
+            ordered.append(c)
+    new_cols = tuple(ordered)
+    if new_cols == snapshot.columns:
+        return None
+
+    ordered_names = [c.name for c in new_cols]
+    step = RecipeStep(
+        kind="reorder_columns",
+        params={"cols": ordered_names},
+        label=t(
+            "engine.csv_engine.reorder_cols_label",
+            names=", ".join(ordered_names[:4]),
+        ),
+    )
+    new_snap = replace(
+        snapshot,
+        description=t("engine.csv_engine.reorder_cols_desc"),
+        columns=new_cols,
+    )
+    return new_snap, step
+
+
+def duplicate_column_op(
+    snapshot: TableSnapshot,
+    col_id: str,
+    cur_overlay: EditOverlay,
+    cur_formulas: dict[str, dict[int, str]],
+    alloc_overlay_version: Callable[[], int],
+    target_idx: int | None = None,
+    new_name: str | None = None,
+) -> tuple[TableSnapshot, EditOverlay | None, dict[str, dict[int, str]] | None, RecipeStep]:
+    """Duplicate a column in O(1) via Copy-on-Write Arrow metadata sharing."""
+    src_idx = -1
+    src_col: ColumnRef | None = None
+    for idx, col in enumerate(snapshot.columns):
+        if col.col_id == col_id:
+            src_idx = idx
+            src_col = col
+            break
+    if src_col is None:
+        raise KeyError(f"Unknown column id: {col_id!r}")
+
+    if new_name is not None and new_name.strip():
+        resolved_name = new_name.strip()
+    else:
+        existing_names = {c.name for c in snapshot.columns}
+        base = f"{src_col.name}_Kopie"
+        resolved_name = base
+        suffix = 2
+        while resolved_name in existing_names:
+            resolved_name = f"{base}_{suffix}"
+            suffix += 1
+
+    insert_at = (
+        src_idx + 1
+        if target_idx is None
+        else max(0, min(target_idx, len(snapshot.columns)))
+    )
+
+    new_col_id = f"col_{uuid.uuid4().hex[:12]}"
+    new_col = ColumnRef(
+        col_id=new_col_id,
+        name=resolved_name,
+        ipc_path=src_col.ipc_path,
+        physical_name=src_col.physical_name,
+        dtype=src_col.dtype,
+        is_date=src_col.is_date,
+    )
+
+    cols = list(snapshot.columns)
+    cols.insert(insert_at, new_col)
+
+    src_edits = cur_overlay.get(col_id)
+    src_formulas = cur_formulas.get(col_id)
+
+    new_overlay: EditOverlay | None = None
+    new_formulas: dict[str, dict[int, str]] | None = None
+    new_ver = snapshot.overlay_version
+
+    if src_edits or src_formulas:
+        new_ver = alloc_overlay_version()
+        new_overlay = (
+            cur_overlay.with_edits({new_col_id: dict(src_edits)})
+            if src_edits
+            else cur_overlay
+        )
+        if src_formulas:
+            new_formulas = {cid: dict(fmap) for cid, fmap in cur_formulas.items()}
+            new_formulas[new_col_id] = dict(src_formulas)
+
+    step = RecipeStep(
+        kind="duplicate_column",
+        params={
+            "col": src_col.name,
+            "new_name": resolved_name,
+            "target_idx": insert_at,
+        },
+        label=t(
+            "engine.csv_engine.duplicate_col_label",
+            src=src_col.name,
+            dst=resolved_name,
+        ),
+    )
+    new_snap = replace(
+        snapshot,
+        description=t("engine.csv_engine.duplicate_col_desc", src=src_col.name),
+        columns=tuple(cols),
+        overlay_version=new_ver,
+    )
+    return new_snap, new_overlay, new_formulas, step
+
+
+# ---------------------------------------------------------------------------
+# Multi-Column Non-ASCII Sampling Helper (Mojibake)
+# ---------------------------------------------------------------------------
+
+
+def sample_non_ascii_values_multi_op(
+    snapshot: TableSnapshot,
+    col_ids: list[str],
+    overlay: EditOverlay,
+    temp_store: TempStore,
+    max_samples: int = 200,
+    max_scan_batches: int = 20,
+    cancel_token: CancelToken | None = None,
+) -> list[str]:
+    """Collect a balanced global sample of non-ASCII values across multiple columns."""
+    col_map = {c.col_id: c for c in snapshot.columns}
+    target_refs = [col_map[cid] for cid in col_ids if cid in col_map]
+    if not target_refs:
+        return []
+
+    per_col_limit = max(20, (max_samples + len(target_refs) - 1) // len(target_refs))
+    seen: set[str] = set()
+    merged: list[str] = []
+
+    for col_ref in target_refs:
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+        # Also include non-ASCII column header names (e.g. broken BOM 'ï»¿id')
+        if col_ref.name and not col_ref.name.isascii() and col_ref.name not in seen:
+            seen.add(col_ref.name)
+            merged.append(col_ref.name)
+            if len(merged) >= max_samples:
+                break
+        col_samples = collect_non_ascii_sample_from_snapshot(
+            snapshot=snapshot,
+            col_ref=col_ref,
+            overlay=overlay,
+            temp_store=temp_store,
+            max_samples=per_col_limit,
+            max_scan_batches=max_scan_batches,
+            cancel=cancel_token,
+        )
+        for s in col_samples:
+            if s not in seen:
+                seen.add(s)
+                merged.append(s)
+                if len(merged) >= max_samples:
+                    return merged
+    return merged
+
+
+# ---------------------------------------------------------------------------
+# Recipe-Step & Formula-Cleanup Builders for Column & Bulk Operations
+# ---------------------------------------------------------------------------
+
+
+def build_filter_sort_recipe_steps(
+    snapshot: TableSnapshot,
+    filters: list[FilterCondition],
+    sorts: list[SortSpec],
+) -> list[RecipeStep]:
+    """Build recipe steps describing filter and/or sort changes against `snapshot`."""
+    col_name_map = {c.col_id: c.name for c in snapshot.columns}
+    rec_steps: list[RecipeStep] = []
+    if tuple(filters) != snapshot.active_filters:
+        ser_filters = [
+            {
+                "col": col_name_map.get(f.col_id, f.col_id),
+                "op": f.op,
+                "value": (
+                    sorted(f.value)
+                    if isinstance(f.value, (set, frozenset))
+                    else (list(f.value) if isinstance(f.value, tuple) else f.value)
+                ),
+                "value2": f.value2,
+                "case_sensitive": f.case_sensitive,
+            }
+            for f in filters
+        ]
+        if ser_filters:
+
+            def _fmt_filter(sf: dict[str, Any]) -> str:
+                op = sf["op"]
+                if op == "regex":
+                    cs = " [Aa]" if sf.get("case_sensitive") else ""
+                    return f"{sf['col']} =~ /{sf['value']}/{cs}"
+                if op == "not_regex":
+                    cs = " [Aa]" if sf.get("case_sensitive") else ""
+                    return f"{sf['col']} !~ /{sf['value']}/{cs}"
+                return f"{sf['col']} {op} {sf['value']!r}"
+
+            summary = ", ".join(_fmt_filter(sf) for sf in ser_filters[:3])
+            label = t("engine.csv_engine.filter_label", summary=summary)
+        else:
+            label = t("engine.csv_engine.reset_filters_label")
+        rec_steps.append(RecipeStep(kind="filter", params={"filters": ser_filters}, label=label))
+    if tuple(sorts) != snapshot.active_sorts:
+        ser_sorts = [
+            {
+                "col": col_name_map.get(s.col_id, s.col_id),
+                "descending": s.descending,
+                "nulls_last": s.nulls_last,
+            }
+            for s in sorts
+        ]
+        if ser_sorts:
+            summary = ", ".join(
+                f"{ss['col']} {'DESC' if ss['descending'] else 'ASC'}" for ss in ser_sorts
+            )
+            rec_steps.append(
+                RecipeStep(
+                    kind="sort",
+                    params={"sorts": ser_sorts},
+                    label=t("engine.csv_engine.sort_label", summary=summary),
+                )
+            )
+    return rec_steps
+
+
+def build_replace_all_recipe_step(
+    snapshot: TableSnapshot,
+    query: str,
+    replacement: str,
+    col_ids: list[str] | None,
+    regex: bool,
+    case_sensitive: bool,
+) -> RecipeStep:
+    """Build a `find_replace` recipe step."""
+    col_name_map = {c.col_id: c.name for c in snapshot.columns}
+    col_names = [col_name_map.get(cid, cid) for cid in col_ids] if col_ids is not None else None
+    return RecipeStep(
+        kind="find_replace",
+        params={
+            "query": query,
+            "replacement": replacement,
+            "cols": col_names,
+            "regex": regex,
+            "case_sensitive": case_sensitive,
+        },
+        label=t("engine.csv_engine.replace_label", query=query, replacement=replacement),
+    )
+
+
+def build_transform_text_recipe_step(
+    snapshot: TableSnapshot,
+    col_ids: list[str],
+    mode: TextTransformMode,
+) -> RecipeStep:
+    """Build a `trim` / text-transform recipe step."""
+    col_name_map = {c.col_id: c.name for c in snapshot.columns}
+    col_names = [col_name_map.get(cid, cid) for cid in col_ids]
+    mode_labels = {
+        "trim": t("engine.csv_engine.text_mode_trim"),
+        "upper": t("engine.csv_engine.text_mode_upper"),
+        "lower": t("engine.csv_engine.text_mode_lower"),
+        "title": t("engine.csv_engine.text_mode_title"),
+    }
+    return RecipeStep(
+        kind="trim",
+        params={"cols": col_names, "mode": mode},
+        label=f"{mode_labels.get(mode, mode)}: {', '.join(col_names)}",
+    )
+
+
+def build_split_text_recipe_step(
+    snapshot: TableSnapshot,
+    col_id: str,
+    delimiter: str,
+    max_splits: int,
+    trim_whitespace: bool,
+) -> RecipeStep:
+    """Build a `split_text_to_columns` recipe step."""
+    col_name_map = {c.col_id: c.name for c in snapshot.columns}
+    src_name = col_name_map.get(col_id, col_id)
+    trim_suffix = t("engine.csv_engine.split_trim_suffix") if trim_whitespace else ""
+    return RecipeStep(
+        kind="split_text_to_columns",
+        params={
+            "col": src_name,
+            "delimiter": delimiter,
+            "max_splits": max_splits,
+            "trim_whitespace": bool(trim_whitespace),
+        },
+        label=t(
+            "engine.csv_engine.split_label",
+            col=src_name,
+            delim=delimiter,
+            trim=trim_suffix,
+        ),
+    )
+
+
+def build_expression_column_recipe_step(
+    snapshot: TableSnapshot,
+    target_col_name: str,
+    overwrite_col_id: str | None,
+    expr_text: str,
+    mode: ExpressionMode,
+    only_visible: bool,
+) -> RecipeStep:
+    """Build a `formula_column` / `expression_column` recipe step."""
+    col_name_map = {c.col_id: c.name for c in snapshot.columns}
+    overwrite_name = (
+        col_name_map.get(overwrite_col_id, overwrite_col_id)
+        if overwrite_col_id is not None
+        else None
+    )
+    step_kind: RecipeStepKind = "formula_column" if mode == "calc" else "expression_column"
+    step_label = (
+        t("engine.csv_engine.formula_col_label", name=target_col_name, expr=expr_text)
+        if mode == "calc"
+        else t(
+            "engine.csv_engine.calc_col_label",
+            name=target_col_name,
+            mode=mode,
+            expr=expr_text,
+        )
+    )
+    return RecipeStep(
+        kind=step_kind,
+        params={
+            "target_col_name": target_col_name,
+            "overwrite_col": overwrite_name,
+            "expr_text": expr_text,
+            "mode": mode,
+            "only_visible": only_visible,
+            "col_names": [c.name for c in snapshot.columns],
+        },
+        label=step_label,
+    )
+
+
+def build_mojibake_repair_recipe_step(
+    snapshot: TableSnapshot,
+    config: MojibakeRepairConfig,
+) -> RecipeStep:
+    """Build a `mojibake_repair` recipe step."""
+    col_name_map = {c.col_id: c.name for c in snapshot.columns}
+    col_names = [col_name_map.get(cid, cid) for cid in config.col_ids]
+    return RecipeStep(
+        kind="mojibake_repair",
+        params={
+            "cols": col_names,
+            "encode_as": config.encode_as,
+            "decode_as": config.decode_as,
+            "passes": config.passes,
+            "only_suspicious": config.only_suspicious,
+            "target_chars": config.target_chars,
+            "in_place": config.in_place,
+        },
+        label=t(
+            "engine.csv_engine.mojibake_label",
+            enc=config.encode_as,
+            dec=config.decode_as,
+            count=len(col_names),
+        ),
+    )
+
+
+def build_date_conversion_recipe_step(
+    snapshot: TableSnapshot,
+    config: DateConversionConfig,
+) -> RecipeStep:
+    """Build a `convert_date_format` recipe step."""
+    col_name_map = {c.col_id: c.name for c in snapshot.columns}
+    col_names = [col_name_map.get(cid, cid) for cid in config.col_ids]
+    return RecipeStep(
+        kind="convert_date_format",
+        params={
+            "cols": col_names,
+            "source_mode": config.source_mode,
+            "custom_source_format": config.custom_source_format,
+            "target_format": config.target_format,
+            "locale": config.locale,
+            "keep_unparsed": config.keep_unparsed,
+            "in_place": config.in_place,
+            "new_col_name": config.new_col_name,
+        },
+        label=t(
+            "engine.csv_engine.date_format_label",
+            cols=", ".join(col_names),
+            fmt=config.target_format,
+        ),
+    )
+
+
+def build_column_type_recipe_step(
+    snapshot: TableSnapshot,
+    config: ColumnTypeConversionConfig,
+) -> RecipeStep:
+    """Build a `convert_column_type` recipe step."""
+    col_name_map = {c.col_id: c.name for c in snapshot.columns}
+    col_names = [col_name_map.get(cid, cid) for cid in config.col_ids]
+    type_labels = {
+        "text": t("engine.numbers.short_types.text"),
+        "number": t("engine.numbers.short_types.number"),
+        "float": t("engine.numbers.short_types.float"),
+        "integer": t("engine.numbers.short_types.integer"),
+    }
+    t_lbl = type_labels.get(config.target_type, config.target_type)
+    return RecipeStep(
+        kind="convert_column_type",
+        params={
+            "cols": col_names,
+            "target_type": config.target_type,
+            "decimal_separator": config.decimal_separator,
+            "on_unparsable": config.on_unparsable,
+            "in_place": config.in_place,
+            "new_col_name": config.new_col_name,
+        },
+        label=t(
+            "engine.csv_engine.column_type_label",
+            cols=", ".join(col_names),
+            type=t_lbl,
+        ),
+    )
+
+
+def drop_cleared_formulas(
+    cur_formulas: dict[str, dict[int, str]],
+    cleared_formulas: Mapping[str, Iterable[int]],
+) -> dict[str, dict[int, str]] | None:
+    """Return a copy of `cur_formulas` with `cleared_formulas` entries removed, or None."""
+    new_formulas: dict[str, dict[int, str]] | None = None
+    for cid, pids in cleared_formulas.items():
+        col_f = cur_formulas.get(cid)
+        if not col_f:
+            continue
+        hit = [pid for pid in pids if pid in col_f]
+        if hit:
+            if new_formulas is None:
+                new_formulas = {k: dict(v) for k, v in cur_formulas.items()}
+            for pid in hit:
+                new_formulas[cid].pop(pid, None)
+            if not new_formulas[cid]:
+                new_formulas.pop(cid, None)
+    return new_formulas
+
+
+def build_delete_filtered_recipe_step(keep_instead_of_delete: bool) -> RecipeStep:
+    """Build a `delete_filtered_rows` recipe step."""
+    label = (
+        t("engine.csv_engine.keep_filtered_label")
+        if keep_instead_of_delete
+        else t("engine.csv_engine.delete_filtered_label")
+    )
+    return RecipeStep(
+        kind="delete_filtered_rows",
+        params={"keep_instead_of_delete": keep_instead_of_delete},
+        label=label,
+    )
+
+
+def build_delete_nth_recipe_step(n: int, offset: int, on_visible_only: bool) -> RecipeStep:
+    """Build a `delete_every_nth_row` recipe step."""
+    return RecipeStep(
+        kind="delete_every_nth_row",
+        params={"n": n, "offset": offset, "on_visible_only": on_visible_only},
+        label=t("engine.csv_engine.delete_nth_label", n=n, offset=offset),
+    )
+
+
+def build_deduplicate_recipe_step(
+    snapshot: TableSnapshot, subset_col_ids: list[str], keep: str
+) -> RecipeStep:
+    """Build a `deduplicate` recipe step."""
+    col_name_map = {c.col_id: c.name for c in snapshot.columns}
+    col_names = [col_name_map.get(cid, cid) for cid in subset_col_ids]
+    return RecipeStep(
+        kind="deduplicate",
+        params={"cols": col_names, "keep": keep},
+        label=t("engine.csv_engine.dedup_label", cols=", ".join(col_names), keep=keep),
+    )
+
+
+def build_new_document_snapshot(
+    columns: list[str] | None = None,
+    initial_rows: int = 0,
+) -> TableSnapshot:
+    """Construct an empty initial `TableSnapshot` for `CsvEngine.new_document`."""
+    if initial_rows < 0:
+        raise ValueError(f"initial_rows must be >= 0, got {initial_rows}")
+    col_refs: list[ColumnRef] = []
+    if columns is not None:
+        for raw_name in columns:
+            col_id = f"col_{uuid.uuid4().hex[:12]}"
+            col_refs.append(
+                ColumnRef(
+                    col_id=col_id,
+                    name=str(raw_name),
+                    ipc_path=None,
+                    physical_name=col_id,
+                    dtype=pl.String(),
+                )
+            )
+    return TableSnapshot(
+        description=t("engine.csv_engine.new_csv"),
+        physical_row_count=initial_rows,
+        columns=tuple(col_refs),
+        base_row_ids_path=None,
+        total_rows=initial_rows,
+        view_row_ids_path=None,
+        visible_rows=initial_rows,
+        active_filters=(),
+        active_sorts=(),
+        overlay_version=0,
+    )
+
+
+def serialize_import_config(cfg: CsvImportConfig) -> dict[str, Any]:
+    """Serialize `CsvImportConfig` into the recipe-recorder metadata dict."""
+    return {
+        "encoding": cfg.encoding,
+        "delimiter": cfg.delimiter,
+        "quote_char": cfg.quote_char,
+        "line_terminator": cfg.line_terminator,
+        "has_header": cfg.has_header,
+        "skip_rows": cfg.skip_rows,
+        "all_as_text": cfg.all_as_text,
+        "column_types": {str(k): v for k, v in cfg.column_types.items()},
+        "import_date_target_format": cfg.import_date_target_format,
+        "trim_whitespace": cfg.trim_whitespace,
+    }
+
+
+def serialize_export_config(cfg: CsvExportConfig, only_visible: bool) -> dict[str, Any]:
+    """Serialize `CsvExportConfig` into the recipe-recorder metadata dict."""
+    return {
+        "encoding": cfg.encoding,
+        "delimiter": cfg.delimiter,
+        "quote_char": cfg.quote_char,
+        "line_terminator": cfg.line_terminator,
+        "include_header": cfg.include_header,
+        "only_visible": only_visible,
+    }

@@ -1,0 +1,561 @@
+"""Shared Arrow/Polars type conversion, RowIndex streaming, and formula-map helpers.
+
+Internal shared module for `src/csv_editor/engine/` eliminating private cross-module
+imports between `csv_engine`, `overlay`, `formulas`, `operations`, `dates`, and `mojibake`.
+
+No PySide6 / Qt imports are permitted in this module.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import polars as pl
+import pyarrow as pa
+
+from csv_editor.engine.exporter import read_columns_for_physical_ids, read_row_ids_slice
+from csv_editor.engine.temp_store import TempStore
+from csv_editor.engine.types import (
+    BATCH_SIZE,
+    INSERTED_ROW_BIT,
+    CancelToken,
+    ProgressCallback,
+    TableSnapshot,
+)
+from csv_editor.i18n import t
+
+ROW_ID_SCHEMA: pa.Schema = pa.schema([pa.field("row_id", pa.uint32())])
+
+
+# ---------------------------------------------------------------------------
+# Arrow <-> Polars Type & Coercion Helpers
+# ---------------------------------------------------------------------------
+
+
+def polars_to_arrow_type(dtype: pl.DataType) -> pa.DataType:
+    """Map a Polars column dtype to its canonical Arrow IPC storage type."""
+    if dtype == pl.Int64:
+        return pa.int64()
+    if dtype == pl.Float64:
+        return pa.float64()
+    if dtype == pl.Boolean:
+        return pa.bool_()
+    return pa.string()
+
+
+def arrow_to_polars_type(arrow_type: pa.DataType) -> pl.DataType:
+    """Map an Arrow storage type to its canonical Polars dtype."""
+    if pa.types.is_int64(arrow_type):
+        return pl.Int64()
+    if pa.types.is_float64(arrow_type):
+        return pl.Float64()
+    if pa.types.is_boolean(arrow_type):
+        return pl.Boolean()
+    return pl.String()
+
+
+def resolve_target_arrow_type(
+    base_arrow_type: pa.DataType,
+    values: Iterable[Any],
+) -> pa.DataType:
+    """Determine a lossless Arrow type capable of storing `base_arrow_type` plus `values`."""
+    if pa.types.is_string(base_arrow_type) or pa.types.is_large_string(base_arrow_type):
+        return pa.string()
+
+    if pa.types.is_int64(base_arrow_type):
+        saw_float = False
+        for v in values:
+            if v is None:
+                continue
+            if isinstance(v, bool):
+                return pa.string()
+            if isinstance(v, int):
+                continue
+            if isinstance(v, float):
+                saw_float = True
+                continue
+            return pa.string()
+        return pa.float64() if saw_float else pa.int64()
+
+    if pa.types.is_float64(base_arrow_type):
+        for v in values:
+            if v is None:
+                continue
+            if isinstance(v, bool):
+                return pa.string()
+            if isinstance(v, (int, float)):
+                continue
+            return pa.string()
+        return pa.float64()
+
+    if pa.types.is_boolean(base_arrow_type):
+        for v in values:
+            if v is None or isinstance(v, bool):
+                continue
+            return pa.string()
+        return pa.bool_()
+
+    return pa.string()
+
+
+def infer_arrow_type_from_sample(values: Sequence[Any]) -> pa.DataType:
+    """Infer the narrowest lossless Arrow storage type from a Python value sample."""
+    saw_int = False
+    saw_float = False
+    saw_bool = False
+    for v in values:
+        if v is None:
+            continue
+        if isinstance(v, bool):
+            saw_bool = True
+        elif isinstance(v, int):
+            saw_int = True
+        elif isinstance(v, float):
+            saw_float = True
+        else:
+            return pa.string()
+    if saw_bool and not (saw_int or saw_float):
+        return pa.bool_()
+    if saw_float:
+        return pa.float64()
+    if saw_int:
+        return pa.int64()
+    return pa.string()
+
+
+def coerce_for_arrow(value: Any, target_type: pa.DataType) -> Any:
+    """Coerce a Python scalar for `pa.array(..., target_type)`."""
+    if value is None:
+        return None
+    if pa.types.is_string(target_type):
+        return value if isinstance(value, str) else str(value)
+    if pa.types.is_float64(target_type):
+        return float(value)
+    if pa.types.is_int64(target_type):
+        return int(value)
+    if pa.types.is_boolean(target_type):
+        return bool(value)
+    return value
+
+
+def try_parse_float(value: Any) -> float | None:
+    """Parse a Python scalar or numeric-looking string (including German comma decimal)."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        f = float(value)
+        return f if math.isfinite(f) else None
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return None
+        try:
+            f = float(s)
+            return f if math.isfinite(f) else None
+        except ValueError:
+            pass
+        # Handle German decimal comma ("12,50") and optional thousands dot ("1.234,56")
+        if "," in s:
+            if "." in s and s.rfind(",") > s.rfind("."):
+                candidate = s.replace(".", "").replace(",", ".")
+            elif "." not in s and s.count(",") == 1:
+                candidate = s.replace(",", ".")
+            else:
+                return None
+            try:
+                f = float(candidate)
+                return f if math.isfinite(f) else None
+            except ValueError:
+                return None
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Out-of-Core Row-ID Streaming & Membership Helpers
+# ---------------------------------------------------------------------------
+
+
+def active_row_ids_path(snapshot: TableSnapshot) -> Path | None:
+    """Return the active UInt32 row-ID index path (`view` if set, otherwise `base`)."""
+    return (
+        snapshot.view_row_ids_path
+        if snapshot.view_row_ids_path is not None
+        else snapshot.base_row_ids_path
+    )
+
+
+def iter_row_id_chunks(
+    row_ids_path: Path | None,
+    total_rows: int,
+    temp_store: TempStore,
+) -> Iterator[np.ndarray]:
+    """Yield `UInt32` NumPy chunks of row IDs without loading the entire vector into RAM."""
+    if total_rows <= 0:
+        return
+    if row_ids_path is None:
+        pos = 0
+        while pos < total_rows:
+            end = min(total_rows, pos + BATCH_SIZE)
+            yield np.arange(pos, end, dtype=np.uint32)
+            pos = end
+        return
+
+    reader = temp_store.open_reader(row_ids_path)
+    for b_idx in range(reader.num_record_batches):
+        col = reader.get_batch(b_idx).column(0)
+        arr = col.to_numpy(zero_copy_only=False)
+        if arr.dtype != np.uint32:
+            arr = arr.astype(np.uint32, copy=False)
+        yield arr
+
+
+def write_row_id_chunks(
+    chunks: Iterable[np.ndarray],
+    temp_store: TempStore,
+    prefix: str = "rows",
+    cancel: CancelToken | None = None,
+) -> tuple[Path, int]:
+    """Stream `UInt32` row-ID chunks into a new Arrow IPC store entry (`BATCH_SIZE` batches)."""
+    out_path = temp_store.next_path(prefix=prefix, suffix=".arrow")
+    total_written = 0
+    with temp_store.create_writer(out_path, ROW_ID_SCHEMA) as writer:
+        pending: list[np.ndarray] = []
+        pending_len = 0
+
+        for chunk in chunks:
+            if cancel is not None:
+                cancel.raise_if_cancelled()
+            if chunk.size == 0:
+                continue
+            arr = chunk if chunk.dtype == np.uint32 else chunk.astype(np.uint32, copy=False)
+            offset = 0
+            while offset < arr.size:
+                need = BATCH_SIZE - pending_len
+                take = min(need, arr.size - offset)
+                pending.append(arr[offset : offset + take])
+                pending_len += take
+                offset += take
+                if pending_len == BATCH_SIZE:
+                    merged = pending[0] if len(pending) == 1 else np.concatenate(pending)
+                    writer.write_batch(
+                        pa.RecordBatch.from_arrays(
+                            [pa.array(merged, type=pa.uint32())],
+                            schema=ROW_ID_SCHEMA,
+                        )
+                    )
+                    total_written += BATCH_SIZE
+                    pending.clear()
+                    pending_len = 0
+
+        if pending_len > 0:
+            merged = pending[0] if len(pending) == 1 else np.concatenate(pending)
+            writer.write_batch(
+                pa.RecordBatch.from_arrays(
+                    [pa.array(merged, type=pa.uint32())],
+                    schema=ROW_ID_SCHEMA,
+                )
+            )
+            total_written += pending_len
+    return out_path, total_written
+
+
+def insert_into_row_ids(
+    row_ids_path: Path | None,
+    total_rows: int,
+    insert_pos: int,
+    new_ids: np.ndarray,
+    temp_store: TempStore,
+    cancel: CancelToken | None = None,
+    progress: ProgressCallback | None = None,
+) -> Path:
+    """Return a new `rows_XXXX.arrow` with `new_ids` inserted at `insert_pos`."""
+    expected_total = max(1, total_rows + int(new_ids.size))
+
+    def _gen() -> Iterator[np.ndarray]:
+        pos = 0
+        inserted = False
+        for chunk in iter_row_id_chunks(row_ids_path, total_rows, temp_store):
+            n = int(chunk.size)
+            if not inserted and pos <= insert_pos <= pos + n:
+                local = insert_pos - pos
+                if local > 0:
+                    yield chunk[:local]
+                yield new_ids
+                inserted = True
+                if local < n:
+                    yield chunk[local:]
+            else:
+                yield chunk
+            pos += n
+            if progress is not None and total_rows > BATCH_SIZE:
+                pct = min(95, int((pos * 95) // expected_total))
+                progress(pct, t("engine.csv_engine.extending_row_index", pct=pct))
+        if not inserted:
+            yield new_ids
+
+    out_path, _written = write_row_id_chunks(_gen(), temp_store, prefix="rows", cancel=cancel)
+    return out_path
+
+
+def materialize_extra_rows(
+    snapshot: TableSnapshot,
+    extra_rows: int,
+    temp_store: TempStore,
+    reserve_inserted_row_ids: Callable[[int], np.ndarray],
+    cancel: CancelToken | None = None,
+    progress: ProgressCallback | None = None,
+) -> tuple[Path | None, Path | None, list[int]]:
+    """Append `extra_rows` synthetic (`INSERTED_ROW_BIT`) rows to base/view row indices."""
+    if extra_rows <= 0:
+        return snapshot.base_row_ids_path, snapshot.view_row_ids_path, []
+
+    new_ids = reserve_inserted_row_ids(extra_rows)
+    appended_pids = [int(x) for x in new_ids.tolist()]
+
+    created_paths: list[Path] = []
+    try:
+        if snapshot.view_row_ids_path is None:
+            new_base_path = insert_into_row_ids(
+                snapshot.base_row_ids_path,
+                snapshot.total_rows,
+                snapshot.total_rows,
+                new_ids,
+                temp_store,
+                cancel=cancel,
+                progress=progress,
+            )
+            created_paths.append(new_base_path)
+            new_view_path: Path | None = None
+        else:
+            new_view_path = insert_into_row_ids(
+                snapshot.view_row_ids_path,
+                snapshot.visible_rows,
+                snapshot.visible_rows,
+                new_ids,
+                temp_store,
+                cancel=cancel,
+                progress=progress,
+            )
+            created_paths.append(new_view_path)
+            new_base_path = insert_into_row_ids(
+                snapshot.base_row_ids_path,
+                snapshot.total_rows,
+                snapshot.total_rows,
+                new_ids,
+                temp_store,
+                cancel=cancel,
+                progress=progress,
+            )
+            created_paths.append(new_base_path)
+    except BaseException:
+        for p in created_paths:
+            temp_store.remove_file(p)
+        raise
+
+    return new_base_path, new_view_path, appended_pids
+
+
+def resolve_visual_rows(
+    snapshot: TableSnapshot,
+    visual_rows: Sequence[int],
+    temp_store: TempStore,
+) -> list[int]:
+    """Map visual row indices to physical row IDs in bulk using O(1) batch seeks."""
+    if not visual_rows:
+        return []
+    row_ids_path = active_row_ids_path(snapshot)
+    if row_ids_path is None:
+        return list(visual_rows)
+
+    reader = temp_store.open_reader(row_ids_path)
+    num_batches = reader.num_record_batches
+    batch0_rows = reader.get_batch(0).num_rows if num_batches > 0 else 0
+    uniform = num_batches <= 1 or batch0_rows == BATCH_SIZE
+
+    if not uniform:
+        return [
+            read_row_ids_slice(row_ids_path, vrow, 1, temp_store)[0]
+            for vrow in visual_rows
+        ]
+
+    by_batch: dict[int, list[tuple[int, int]]] = {}
+    for out_pos, vrow in enumerate(visual_rows):
+        b_idx = vrow // BATCH_SIZE
+        b_off = vrow % BATCH_SIZE
+        bucket = by_batch.get(b_idx)
+        if bucket is None:
+            by_batch[b_idx] = [(out_pos, b_off)]
+        else:
+            bucket.append((out_pos, b_off))
+
+    phys_ids = [0] * len(visual_rows)
+    for b_idx, items in by_batch.items():
+        col = reader.get_batch(b_idx).column(0)
+        for out_pos, b_off in items:
+            phys_ids[out_pos] = int(col[b_off].as_py())
+    return phys_ids
+
+
+def build_pid_membership(
+    row_ids_path: Path | None,
+    total_rows: int,
+    physical_row_count: int,
+    temp_store: TempStore,
+    cancel: CancelToken | None = None,
+) -> tuple[np.ndarray, set[int]]:
+    """Build an O(1)-lookup membership mask (for base IDs) + set (for synthetic IDs)."""
+    phys_mask = np.zeros(max(physical_row_count, 0), dtype=np.bool_)
+    inserted_set: set[int] = set()
+    for chunk in iter_row_id_chunks(row_ids_path, total_rows, temp_store):
+        if cancel is not None:
+            cancel.raise_if_cancelled()
+        base_mask = chunk < INSERTED_ROW_BIT
+        if np.any(base_mask):
+            base_ids = chunk[base_mask]
+            if physical_row_count > 0:
+                valid = base_ids[base_ids < physical_row_count]
+                phys_mask[valid] = True
+        if not np.all(base_mask):
+            inserted_set.update(int(x) for x in chunk[~base_mask].tolist())
+    return phys_mask, inserted_set
+
+
+# ---------------------------------------------------------------------------
+# Formula-Map & Column Naming Helpers
+# ---------------------------------------------------------------------------
+
+
+def drop_formulas_for_columns(
+    cur_formulas: dict[str, dict[int, str]],
+    col_ids: Iterable[str],
+) -> dict[str, dict[int, str]] | None:
+    """Return a new formulas map with `col_ids` removed, or `None` if unchanged."""
+    remove_set = set(col_ids)
+    if not any(cid in cur_formulas for cid in remove_set):
+        return None
+    return {cid: dict(fmap) for cid, fmap in cur_formulas.items() if cid not in remove_set}
+
+
+def drop_formulas_for_edits(
+    cur_formulas: dict[str, dict[int, str]],
+    edits_by_col: Mapping[str, Iterable[int]],
+) -> dict[str, dict[int, str]] | None:
+    """Return a new formulas map with overwritten `(col_id, pid)` entries removed."""
+    if not cur_formulas:
+        return None
+    changed = False
+    out = {cid: dict(fmap) for cid, fmap in cur_formulas.items()}
+    for cid, pids in edits_by_col.items():
+        fmap = out.get(cid)
+        if not fmap:
+            continue
+        for pid in pids:
+            if pid in fmap:
+                fmap.pop(pid, None)
+                changed = True
+        if not fmap:
+            out.pop(cid, None)
+    return out if changed else None
+
+
+def next_default_column_name(existing_names: set[str], target_1based_idx: int) -> str:
+    """Return a collision-free default column name like `Spalte_4` / `Column_4`."""
+    prefix = t("common.column_prefix")
+    n = max(1, target_1based_idx)
+    candidate = f"{prefix}_{n}"
+    while candidate in existing_names:
+        n += 1
+        candidate = f"{prefix}_{n}"
+    return candidate
+
+
+# ---------------------------------------------------------------------------
+# Viewport Page Read Helpers
+# ---------------------------------------------------------------------------
+
+
+def fetch_page_from_snapshot(
+    snapshot: TableSnapshot,
+    overlay: Mapping[str, Mapping[int, Any]],
+    temp_store: TempStore,
+    start_visual_row: int,
+    count: int,
+    col_ids: list[str] | None = None,
+) -> dict[str, list[Any]]:
+    """Fetch a visual-row slice as plain Python lists without exposing live Arrow buffers."""
+    if col_ids is None:
+        target_cols = snapshot.columns
+    else:
+        col_map = {c.col_id: c for c in snapshot.columns}
+        target_cols = tuple(col_map[cid] for cid in col_ids if cid in col_map)
+    if count <= 0 or snapshot.visible_rows <= 0:
+        return {c.col_id: [] for c in target_cols}
+    start = max(0, start_visual_row)
+    if start >= snapshot.visible_rows:
+        return {c.col_id: [] for c in target_cols}
+    actual_count = min(count, snapshot.visible_rows - start)
+    row_ids_path = active_row_ids_path(snapshot)
+    phys_ids: Sequence[int] = (
+        read_row_ids_slice(row_ids_path, start, actual_count, temp_store)
+        if row_ids_path is not None
+        else range(start, start + actual_count)
+    )
+    return read_columns_for_physical_ids(target_cols, phys_ids, temp_store, overlay=overlay)
+
+
+def fetch_page_formulas_from_snapshot(
+    snapshot: TableSnapshot,
+    formulas: Mapping[str, Mapping[int, str]],
+    temp_store: TempStore,
+    start_visual_row: int,
+    count: int,
+    col_ids: list[str] | None = None,
+) -> dict[tuple[int, str], str]:
+    """Fetch session-cached Calc formulas for a visual-row slice."""
+    start = max(0, start_visual_row)
+    if not formulas or count <= 0 or start >= snapshot.visible_rows:
+        return {}
+    allowed_cols = (
+        [c.col_id for c in snapshot.columns if c.col_id in formulas]
+        if col_ids is None
+        else [cid for cid in col_ids if cid in formulas]
+    )
+    if not allowed_cols:
+        return {}
+    actual_count = min(count, snapshot.visible_rows - start)
+    row_ids_path = active_row_ids_path(snapshot)
+    phys_ids: Sequence[int] = (
+        read_row_ids_slice(row_ids_path, start, actual_count, temp_store)
+        if row_ids_path is not None
+        else range(start, start + actual_count)
+    )
+    out: dict[tuple[int, str], str] = {}
+    for cid in allowed_cols:
+        col_fmap = formulas.get(cid)
+        if col_fmap:
+            for off, pid in enumerate(phys_ids):
+                f_str = col_fmap.get(pid)
+                if f_str is not None:
+                    out[(start + off, cid)] = f_str
+    return out
+
+
+def get_cell_formula_from_snapshot(
+    snapshot: TableSnapshot,
+    formulas: Mapping[str, Mapping[int, str]],
+    temp_store: TempStore,
+    visual_row: int,
+    col_id: str,
+) -> str | None:
+    """Return the session-cached Calc formula for `(visual_row, col_id)`, or None."""
+    if visual_row < 0 or visual_row >= snapshot.visible_rows:
+        return None
+    col_formulas = formulas.get(col_id)
+    if not col_formulas:
+        return None
+    pid = resolve_visual_rows(snapshot, [visual_row], temp_store)[0]
+    return col_formulas.get(pid)

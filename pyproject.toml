@@ -22,6 +22,7 @@ dev = [
     "pytest>=8.2.0",
     "pytest-qt>=4.4.0",
     "ruff>=0.6.0",
+    "mypy>=1.11.0",
     "pyinstaller>=6.10.0",
 ]
 
@@ -49,3 +50,21 @@ src = ["src", "tests", "tools"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
+
+[tool.mypy]
+python_version = "3.11"
+mypy_path = "src"
+files = ["src/csv_editor/engine"]
+check_untyped_defs = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+no_implicit_optional = true
+pretty = false
+
+[[tool.mypy.overrides]]
+module = [
+    "pyarrow.*",
+    "psutil.*",
+    "charset_normalizer.*",
+]
+ignore_missing_imports = true

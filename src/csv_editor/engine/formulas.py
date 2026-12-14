@@ -31,6 +31,12 @@ import numpy as np
 import polars as pl
 import pyarrow as pa
 
+from csv_editor.engine._arrow_utils import (
+    arrow_to_polars_type,
+    build_pid_membership,
+    infer_arrow_type_from_sample,
+    iter_row_id_chunks,
+)
 from csv_editor.engine.calc_parser import (
     CALC_ERROR_CODES,
     ERR_DIV0,
@@ -1062,13 +1068,13 @@ class FormulaCompiler:
                 # Numeric Arrow columns may still contain string overlay edits (widened to String
                 # in `_make_polars_series`), so keep `kind="any"` only if overlay has non-numeric
                 # edits in this column; otherwise fast `kind="num"` with zero overhead!
-                has_non_num_edit = bool(col_ov) and any(
+                has_non_num_edit = col_ov is not None and any(
                     isinstance(v, (str, bool)) for v in col_ov.values()
                 )
                 if not has_non_num_edit:
                     return _CompiledNode(val=pl.col(cid), err=None, kind="num")
             if dtype == pl.Boolean:
-                has_non_bool_edit = bool(col_ov) and any(
+                has_non_bool_edit = col_ov is not None and any(
                     not isinstance(v, bool) and v is not None for v in col_ov.values()
                 )
                 if not has_non_bool_edit:
@@ -1437,13 +1443,13 @@ class FormulaCompiler:
                         and isinstance(node.args[0], RangeRefNode)
                         and _is_fully_absolute_range(node.args[0])
                     ):
-                        rn = node.args[0]
-                        sr1, sr2 = rn.start_row, rn.end_row
+                        range_node = node.args[0]
+                        sr1, sr2 = range_node.start_row, range_node.end_row
                         if sr1 is not None and sr2 is not None:
                             sr1, sr2 = min(sr1, sr2), max(sr1, sr2)
                         ref = RangeRef(
-                            start_col=min(rn.start_col, rn.end_col),
-                            end_col=max(rn.start_col, rn.end_col),
+                            start_col=min(range_node.start_col, range_node.end_col),
+                            end_col=max(range_node.start_col, range_node.end_col),
                             start_row=sr1,
                             end_row=sr2,
                         )
@@ -1469,8 +1475,8 @@ class FormulaCompiler:
                             for cn in expanded:
                                 item_nodes.append((cn, False))
                         else:
-                            cn = _compile(arg)
-                            if cn is None:
+                            comp_arg = _compile(arg)
+                            if comp_arg is None:
                                 return None
                             is_lit = isinstance(arg, (StringNode, NumberNode, BoolNode))
                             if is_lit and isinstance(arg, StringNode) and canon != "COUNT":
@@ -1480,7 +1486,7 @@ class FormulaCompiler:
                                         err=pl.lit(ERR_VALUE),
                                         kind="num",
                                     )
-                            item_nodes.append((cn, is_lit))
+                            item_nodes.append((comp_arg, is_lit))
                     if not item_nodes:
                         return None
 
@@ -1686,11 +1692,11 @@ class FormulaCompiler:
                                 str_parts.append(_str_expr(cn))
                                 errs.append(cn.err)
                         else:
-                            cn = _compile(arg)
-                            if cn is None:
+                            comp_part = _compile(arg)
+                            if comp_part is None:
                                 return None
-                            str_parts.append(_str_expr(cn))
-                            errs.append(cn.err)
+                            str_parts.append(_str_expr(comp_part))
+                            errs.append(comp_part.err)
                     return _CompiledNode(
                         val=pl.concat_str(str_parts),
                         err=_coalesce_errs(*errs),
@@ -1755,10 +1761,10 @@ class FormulaCompiler:
                     b_exprs: list[pl.Expr] = []
                     errs = []
                     for arg in node.args:
-                        cn = _compile(arg)
-                        if cn is None:
+                        comp_bool = _compile(arg)
+                        if comp_bool is None:
                             return None
-                        be, berr = _bool_expr(cn)
+                        be, berr = _bool_expr(comp_bool)
                         b_exprs.append(be)
                         errs.append(berr)
                     res = b_exprs[0]
@@ -1773,10 +1779,10 @@ class FormulaCompiler:
                     b_exprs = []
                     errs = []
                     for arg in node.args:
-                        cn = _compile(arg)
-                        if cn is None:
+                        comp_bool = _compile(arg)
+                        if comp_bool is None:
                             return None
-                        be, berr = _bool_expr(cn)
+                        be, berr = _bool_expr(comp_bool)
                         b_exprs.append(be)
                         errs.append(berr)
                     res = b_exprs[0]
@@ -2062,7 +2068,7 @@ def eval_batch_polars_series(
     ]
 
 
-def _eval_batch_polars_expr(
+def eval_batch_polars_expr(
     expr: pl.Expr,
     ref_cols: Sequence[ColumnRef],
     phys_ids: Sequence[int] | np.ndarray,
@@ -2073,6 +2079,7 @@ def _eval_batch_polars_expr(
     *,
     use_cache: bool = True,
 ) -> list[Any]:
+    """Evaluate a Polars expression on `phys_ids` and return a Python list of results."""
     if len(phys_ids) == 0:
         return []
     res = eval_batch_polars_series(
@@ -2086,6 +2093,10 @@ def _eval_batch_polars_expr(
         use_cache=use_cache,
     )
     return res.to_list() if isinstance(res, pl.Series) else res
+
+
+# Backwards-compatible alias for existing tests.
+_eval_batch_polars_expr = eval_batch_polars_expr
 
 
 def preview_expression_op(
@@ -2167,53 +2178,24 @@ def preview_expression_op(
     return list(zip(before_vals, after_vals, strict=True))
 
 
-def _infer_arrow_type_from_sample(values: Sequence[Any]) -> pa.DataType:
-    saw_int = False
-    saw_float = False
-    saw_bool = False
-    for v in values:
-        if v is None:
-            continue
-        if isinstance(v, bool):
-            saw_bool = True
-        elif isinstance(v, int):
-            saw_int = True
-        elif isinstance(v, float):
-            saw_float = True
-        else:
-            return pa.string()
-    if saw_bool and not (saw_int or saw_float):
-        return pa.bool_()
-    if saw_float:
-        return pa.float64()
-    if saw_int:
-        return pa.int64()
-    return pa.string()
-
-
-def _arrow_to_polars(arrow_type: pa.DataType) -> pl.DataType:
-    if pa.types.is_int64(arrow_type):
-        return pl.Int64()
-    if pa.types.is_float64(arrow_type):
-        return pl.Float64()
-    if pa.types.is_boolean(arrow_type):
-        return pl.Boolean()
-    return pl.String()
+# Backwards-compatible aliases (canonical implementations live in `_arrow_utils.py`).
+_infer_arrow_type_from_sample = infer_arrow_type_from_sample
+_arrow_to_polars = arrow_to_polars_type
 
 
 def _values_to_arrow_array(values: Sequence[Any], arrow_type: pa.DataType) -> pa.Array:
     if pa.types.is_string(arrow_type):
-        coerced = [None if v is None else (v if isinstance(v, str) else str(v)) for v in values]
-        return pa.array(coerced, type=pa.string())
+        coerced_s = [None if v is None else (v if isinstance(v, str) else str(v)) for v in values]
+        return pa.array(coerced_s, type=pa.string())
     if pa.types.is_float64(arrow_type):
-        coerced = [None if v is None else float(v) for v in values]
-        return pa.array(coerced, type=pa.float64())
+        coerced_f = [None if v is None else float(v) for v in values]
+        return pa.array(coerced_f, type=pa.float64())
     if pa.types.is_int64(arrow_type):
-        coerced = [None if v is None else int(v) for v in values]
-        return pa.array(coerced, type=pa.int64())
+        coerced_i = [None if v is None else int(v) for v in values]
+        return pa.array(coerced_i, type=pa.int64())
     if pa.types.is_boolean(arrow_type):
-        coerced = [None if v is None else bool(v) for v in values]
-        return pa.array(coerced, type=pa.bool_())
+        coerced_b = [None if v is None else bool(v) for v in values]
+        return pa.array(coerced_b, type=pa.bool_())
     return pa.array(values, type=arrow_type)
 
 
@@ -2266,9 +2248,7 @@ def apply_expression_column_op(
     # Optional visible-row mask when `only_visible=True` and filter is active
     vis_mask: np.ndarray | None = None
     if only_visible and snapshot.view_row_ids_path is not None and snapshot.physical_row_count > 0:
-        from csv_editor.engine.operations import _build_pid_membership
-
-        vis_mask, _ = _build_pid_membership(
+        vis_mask, _ = build_pid_membership(
             snapshot.view_row_ids_path,
             snapshot.visible_rows,
             snapshot.physical_row_count,
@@ -2282,8 +2262,6 @@ def apply_expression_column_op(
     target_arrow_type: pa.DataType = pa.string()
 
     # Build visual-row mapping for non-vectorizable Calc formulas & collect synthetic inserted rows
-    from csv_editor.engine.operations import _iter_row_id_chunks
-
     phys_to_vis_vrow: np.ndarray | None = None
     phys_to_base_vrow: np.ndarray | None = None
     unfiltered_snap: TableSnapshot | None = None
@@ -2307,7 +2285,7 @@ def apply_expression_column_op(
 
     if active_ids_path is not None and active_row_total > 0:
         vpos = 0
-        for chunk in _iter_row_id_chunks(active_ids_path, active_row_total, temp_store):
+        for chunk in iter_row_id_chunks(active_ids_path, active_row_total, temp_store):
             if cancel is not None:
                 cancel.raise_if_cancelled()
             for off_i, raw_pid in enumerate(chunk.tolist()):
@@ -2328,7 +2306,7 @@ def apply_expression_column_op(
             phys_to_base_vrow = np.full(phys_count, -1, dtype=np.int32)
         if snapshot.base_row_ids_path is not None or need_calc_map:
             bpos = 0
-            for chunk in _iter_row_id_chunks(
+            for chunk in iter_row_id_chunks(
                 snapshot.base_row_ids_path, snapshot.total_rows, temp_store
             ):
                 if cancel is not None:

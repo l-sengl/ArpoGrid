@@ -8,10 +8,9 @@ All operations adhere strictly to the 8 GB RAM budget:
 
 from __future__ import annotations
 
-import math
 import re
 import uuid
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
@@ -21,6 +20,13 @@ import polars as pl
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from csv_editor.engine._arrow_utils import (
+    ROW_ID_SCHEMA,
+    build_pid_membership,
+    iter_row_id_chunks,
+    try_parse_float,
+    write_row_id_chunks,
+)
 from csv_editor.engine._out_of_core import (
     deduplicate_key_batches_hybrid,
     sort_key_batches_hybrid,
@@ -54,7 +60,7 @@ from csv_editor.engine.types import (
 )
 from csv_editor.i18n import t
 
-_ROW_ID_SCHEMA = pa.schema([pa.field("row_id", pa.uint32())])
+_ROW_ID_SCHEMA = ROW_ID_SCHEMA
 _REGEX_PROBE_SERIES = pl.Series("", [""], dtype=pl.String)
 
 
@@ -63,7 +69,7 @@ def is_polars_regex_supported(pattern: str, case_sensitive: bool = False) -> boo
     effective = pattern if case_sensitive else f"(?i){pattern}"
     try:
         _REGEX_PROBE_SERIES.str.contains(effective, literal=False)
-    except Exception:  # noqa: BLE001
+    except (pl.exceptions.PolarsError, ValueError):
         return False
     return True
 
@@ -109,78 +115,11 @@ def get_regex_fallback_warning(pattern: str, case_sensitive: bool = False) -> st
 # ---------------------------------------------------------------------------
 
 
-def _iter_row_id_chunks(
-    row_ids_path: Path | None,
-    total_rows: int,
-    temp_store: TempStore,
-) -> Iterator[np.ndarray]:
-    if total_rows <= 0:
-        return
-    if row_ids_path is None:
-        pos = 0
-        while pos < total_rows:
-            end = min(total_rows, pos + BATCH_SIZE)
-            yield np.arange(pos, end, dtype=np.uint32)
-            pos = end
-        return
-
-    reader = temp_store.open_reader(row_ids_path)
-    for b_idx in range(reader.num_record_batches):
-        col = reader.get_batch(b_idx).column(0)
-        arr = col.to_numpy(zero_copy_only=False)
-        if arr.dtype != np.uint32:
-            arr = arr.astype(np.uint32, copy=False)
-        yield arr
-
-
-def _write_row_id_chunks(
-    chunks: Iterable[np.ndarray],
-    temp_store: TempStore,
-    prefix: str = "view_row_ids",
-    cancel: CancelToken | None = None,
-) -> tuple[Path, int]:
-    """Stream `UInt32` row-ID chunks into a new Arrow IPC store entry with `BATCH_SIZE` batches."""
-    out_path = temp_store.next_path(prefix=prefix, suffix=".arrow")
-    total_written = 0
-    with temp_store.create_writer(out_path, _ROW_ID_SCHEMA) as writer:
-        pending: list[np.ndarray] = []
-        pending_len = 0
-
-        for chunk in chunks:
-            if cancel is not None:
-                cancel.raise_if_cancelled()
-            if chunk.size == 0:
-                continue
-            arr = chunk if chunk.dtype == np.uint32 else chunk.astype(np.uint32, copy=False)
-            offset = 0
-            while offset < arr.size:
-                need = BATCH_SIZE - pending_len
-                take = min(need, arr.size - offset)
-                pending.append(arr[offset : offset + take])
-                pending_len += take
-                offset += take
-                if pending_len == BATCH_SIZE:
-                    merged = pending[0] if len(pending) == 1 else np.concatenate(pending)
-                    writer.write_batch(
-                        pa.RecordBatch.from_arrays(
-                            [pa.array(merged, type=pa.uint32())],
-                            schema=_ROW_ID_SCHEMA,
-                        )
-                    )
-                    total_written += BATCH_SIZE
-                    pending.clear()
-                    pending_len = 0
-
-        if pending_len > 0:
-            merged = pending[0] if len(pending) == 1 else np.concatenate(pending)
-            writer.write_batch(
-                pa.RecordBatch.from_arrays(
-                    [pa.array(merged, type=pa.uint32())],
-                    schema=_ROW_ID_SCHEMA,
-                )
-            )
-            total_written += pending_len
-    return out_path, total_written
+# Canonical shared helpers live in `_arrow_utils.py`.
+_iter_row_id_chunks = iter_row_id_chunks
+_write_row_id_chunks = write_row_id_chunks
+_try_parse_float = try_parse_float
+_build_pid_membership = build_pid_membership
 
 
 def _make_polars_series(name: str, values: list[Any], dtype: pl.DataType) -> pl.Series:
@@ -189,45 +128,13 @@ def _make_polars_series(name: str, values: list[Any], dtype: pl.DataType) -> pl.
         return pl.Series(name=name, values=[], dtype=dtype)
     try:
         return pl.Series(name=name, values=values, dtype=dtype, strict=True)
-    except Exception:  # noqa: BLE001
+    except (pl.exceptions.PolarsError, TypeError, ValueError, OverflowError):
         # Mixed types (e.g. string edited into an Int64 column): fall back losslessly to pl.String
         str_vals = [
             None if v is None else (v if isinstance(v, str) else str(v))
             for v in values
         ]
         return pl.Series(name=name, values=str_vals, dtype=pl.String)
-
-
-def _try_parse_float(value: Any) -> float | None:
-    """Parse a Python scalar or numeric-looking string (including German comma decimal)."""
-    if value is None or isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        f = float(value)
-        return f if math.isfinite(f) else None
-    if isinstance(value, str):
-        s = value.strip()
-        if not s:
-            return None
-        try:
-            f = float(s)
-            return f if math.isfinite(f) else None
-        except ValueError:
-            pass
-        # Handle German decimal comma ("12,50") and optional thousands dot ("1.234,56")
-        if "," in s:
-            if "." in s and s.rfind(",") > s.rfind("."):
-                candidate = s.replace(".", "").replace(",", ".")
-            elif "." not in s and s.count(",") == 1:
-                candidate = s.replace(",", ".")
-            else:
-                return None
-            try:
-                f = float(candidate)
-                return f if math.isfinite(f) else None
-            except ValueError:
-                return None
-    return None
 
 
 def _numeric_expr(col_name: str, dtype: pl.DataType) -> pl.Expr:
@@ -1729,7 +1636,7 @@ def _polars_accumulate_series(
             n,
             non_empty,
             cnt,
-            float(finite.sum()),  # type: ignore[arg-type]
+            float(finite.sum()),
             float(finite.min()),  # type: ignore[arg-type]
             float(finite.max()),  # type: ignore[arg-type]
         )
@@ -1781,11 +1688,11 @@ def _polars_accumulate_series(
         min_val: float | None = None
         max_val: float | None = None
         if direct_finite.len() > 0:
-            sum_val += float(direct_finite.sum())  # type: ignore[arg-type]
+            sum_val += float(direct_finite.sum())
             min_val = float(direct_finite.min())  # type: ignore[arg-type]
             max_val = float(direct_finite.max())  # type: ignore[arg-type]
         if de_finite.len() > 0:
-            sum_val += float(de_finite.sum())  # type: ignore[arg-type]
+            sum_val += float(de_finite.sum())
             d_min = float(de_finite.min())  # type: ignore[arg-type]
             d_max = float(de_finite.max())  # type: ignore[arg-type]
             min_val = d_min if min_val is None else min(min_val, d_min)
@@ -1800,7 +1707,7 @@ def _polars_accumulate_series(
         n,
         non_empty,
         cnt,
-        float(finite.sum()),  # type: ignore[arg-type]
+        float(finite.sum()),
         float(finite.min()),  # type: ignore[arg-type]
         float(finite.max()),  # type: ignore[arg-type]
     )
@@ -2015,30 +1922,6 @@ def compute_selection_stats_op(
 # ---------------------------------------------------------------------------
 
 
-def _build_pid_membership(
-    row_ids_path: Path | None,
-    total_rows: int,
-    physical_row_count: int,
-    temp_store: TempStore,
-    cancel: CancelToken | None = None,
-) -> tuple[np.ndarray, set[int]]:
-    """Build an O(1)-lookup membership mask (for base IDs) + set (for synthetic IDs)."""
-    phys_mask = np.zeros(max(physical_row_count, 0), dtype=np.bool_)
-    inserted_set: set[int] = set()
-    for chunk in _iter_row_id_chunks(row_ids_path, total_rows, temp_store):
-        if cancel is not None:
-            cancel.raise_if_cancelled()
-        base_mask = chunk < INSERTED_ROW_BIT
-        if np.any(base_mask):
-            base_ids = chunk[base_mask]
-            if physical_row_count > 0:
-                valid = base_ids[base_ids < physical_row_count]
-                phys_mask[valid] = True
-        if not np.all(base_mask):
-            inserted_set.update(int(x) for x in chunk[~base_mask].tolist())
-    return phys_mask, inserted_set
-
-
 def _filter_chunk_by_membership(
     chunk: np.ndarray,
     phys_mask: np.ndarray,
@@ -2213,7 +2096,7 @@ def delete_every_nth_row_op(
                 prefix="rows",
                 cancel=cancel,
             )
-        except Exception:
+        except BaseException:
             temp_store.remove_file(new_view_path)
             raise
 
@@ -2267,7 +2150,7 @@ def delete_every_nth_row_op(
         temp_store.remove_file(new_base_path)
         return snapshot
 
-    new_view_path: Path | None = None
+    synced_view_path: Path | None = None
     new_visible = new_total
     if has_view and snapshot.view_row_ids_path is not None:
         def _sync_view_chunks() -> Iterator[np.ndarray]:
@@ -2283,13 +2166,13 @@ def delete_every_nth_row_op(
                     yield kept
 
         try:
-            new_view_path, new_visible = _write_row_id_chunks(
+            synced_view_path, new_visible = _write_row_id_chunks(
                 _sync_view_chunks(),
                 temp_store=temp_store,
                 prefix="view_row_ids",
                 cancel=cancel,
             )
-        except Exception:
+        except BaseException:
             temp_store.remove_file(new_base_path)
             raise
 
@@ -2300,7 +2183,7 @@ def delete_every_nth_row_op(
         description=t("engine.operations.delete_nth_desc", n=n, removed=removed_cnt),
         base_row_ids_path=new_base_path,
         total_rows=new_total,
-        view_row_ids_path=new_view_path,
+        view_row_ids_path=synced_view_path,
         visible_rows=new_visible,
     )
 
@@ -2400,7 +2283,7 @@ def deduplicate_op(
                 prefix="view_row_ids",
                 cancel=cancel,
             )
-        except Exception:
+        except BaseException:
             temp_store.remove_file(new_base_path)
             raise
 
@@ -2674,7 +2557,7 @@ def split_text_to_columns_op(
                 cancel.raise_if_cancelled()
             s = _read_str_batch(b_idx)
             batch_max = s.str.count_matches(delimiter, literal=True).max()
-            if batch_max is not None and int(batch_max) > max_delims:
+            if isinstance(batch_max, (int, float)) and int(batch_max) > max_delims:
                 max_delims = int(batch_max)
             pct = min(30, int(((b_idx + 1) * 30) // max(num_batches, 1)))
             progress(pct, t("engine.operations.split_count_cols", pct=pct))

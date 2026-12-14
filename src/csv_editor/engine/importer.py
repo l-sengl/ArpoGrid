@@ -534,7 +534,7 @@ def _choose_fast_import_backend(
     )
     try:
         avail = int(psutil.virtual_memory().available)
-    except Exception:  # noqa: BLE001
+    except (psutil.Error, OSError):
         return None, False
 
     pyarrow_min_ram = min(effective_min_ram, _FAST_IMPORT_ECO_MIN_FREE_RAM)
@@ -756,7 +756,7 @@ def _try_polars_fast_import(
                 )
                 probe_names = list(probe_lf.collect_schema().keys())
                 schema_overrides = {
-                    orig_name: pl.String
+                    orig_name: pl.String()
                     for idx, orig_name in enumerate(probe_names)
                     if cfg.column_types.get(idx, "auto") != "auto"
                 }
@@ -1219,8 +1219,8 @@ def import_csv_to_ipc(
                     None if (nv := parse_number_scalar(v)) is None else float(nv)
                     for v in col_vals
                 ]
-                for off, (raw_v, pv) in enumerate(zip(col_vals, parsed_f, strict=True)):
-                    if pv is None and raw_v is not None and raw_v.strip():
+                for off, (raw_v, pv_f) in enumerate(zip(col_vals, parsed_f, strict=True)):
+                    if pv_f is None and raw_v is not None and raw_v.strip():
                         col_unparsable.setdefault(c_idx, {})[batch_start_row + off] = raw_v
                 if len(col_unparsable.get(c_idx, ())) > unparsable_overlay_limit:
                     widened_to_text_cols.add(c_idx)
@@ -1237,8 +1237,8 @@ def import_csv_to_ipc(
             ):
                 return None, pa.float64()
 
-            for off, (raw_v, pv) in enumerate(zip(col_vals, parsed_n, strict=True)):
-                if pv is None and raw_v is not None and raw_v.strip():
+            for off, (raw_v, pv_n) in enumerate(zip(col_vals, parsed_n, strict=True)):
+                if pv_n is None and raw_v is not None and raw_v.strip():
                     col_unparsable.setdefault(c_idx, {})[batch_start_row + off] = raw_v
             if len(col_unparsable.get(c_idx, ())) > unparsable_overlay_limit:
                 widened_to_text_cols.add(c_idx)

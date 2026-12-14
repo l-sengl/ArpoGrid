@@ -91,14 +91,14 @@ def has_external_modification(
 def _current_user() -> str:
     try:
         return getpass.getuser()
-    except Exception:  # noqa: BLE001
+    except (OSError, KeyError, ImportError):
         return os.environ.get("USER") or os.environ.get("USERNAME") or "unknown"
 
 
 def _current_hostname() -> str:
     try:
         return socket.gethostname()
-    except Exception:  # noqa: BLE001
+    except OSError:
         return "localhost"
 
 
@@ -115,7 +115,14 @@ def _read_lock_info(lock_path: Path) -> FileLockInfo | None:
             lock_path=lock_path,
             token=str(data.get("token", "")),
         )
-    except Exception:  # noqa: BLE001
+    except (
+        OSError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        ValueError,
+        TypeError,
+        AttributeError,
+    ):
         return None
 
 
@@ -142,7 +149,7 @@ def _is_lock_stale(
         try:
             if not psutil.pid_exists(info.pid):
                 return True
-        except Exception:  # noqa: BLE001
+        except (psutil.Error, OSError):
             pass
 
     if info.heartbeat_at > 0 and (now - info.heartbeat_at) > stale_heartbeat_seconds:

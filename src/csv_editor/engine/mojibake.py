@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 import polars as pl
 import pyarrow as pa
 
+from csv_editor.engine._arrow_utils import build_pid_membership
 from csv_editor.engine.overlay import EditOverlay
 from csv_editor.engine.temp_store import TempStore
 from csv_editor.engine.types import (
@@ -395,9 +396,7 @@ def collect_non_ascii_sample_from_snapshot(
     live_phys_mask = None
     live_inserted_set: set[int] | None = None
     if snapshot.base_row_ids_path is not None:
-        from csv_editor.engine.operations import _build_pid_membership
-
-        live_phys_mask, live_inserted_set = _build_pid_membership(
+        live_phys_mask, live_inserted_set = build_pid_membership(
             snapshot.base_row_ids_path,
             snapshot.total_rows,
             snapshot.physical_row_count,
@@ -478,9 +477,7 @@ def repair_column_mojibake_op(
     live_phys_mask = None
     live_inserted_set: set[int] | None = None
     if snapshot.base_row_ids_path is not None:
-        from csv_editor.engine.operations import _build_pid_membership
-
-        live_phys_mask, live_inserted_set = _build_pid_membership(
+        live_phys_mask, live_inserted_set = build_pid_membership(
             snapshot.base_row_ids_path,
             snapshot.total_rows,
             phys_count,
