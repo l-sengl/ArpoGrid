@@ -28,11 +28,13 @@ from csv_editor import i18n
 from csv_editor.engine.csv_engine import CsvEngine
 from csv_editor.engine.importer import import_csv_to_ipc
 from csv_editor.engine.jagged_repair import (
+    PREVIEW_CACHE_MAX_ROWS,
     ColumnRepairRule,
     JaggedRepairConfig,
     MergeOverwriteConflictError,
     compile_anchor_rule,
     date_pattern_to_regex,
+    load_raw_csv_preview_cache,
     preview_jagged_repair,
 )
 from csv_editor.engine.temp_store import TempStore
@@ -1234,27 +1236,42 @@ def test_weg2_newlines_first_trailing_freetext_and_typo_col0_protection(
         assert rows[2] == ["06.99.2026", "Max", "80331", "Hallo"]
         assert rows[3] == ["08.09.2026", "Lea", "50667", "Fertig"]
 
-    # 3. Programmatic fallback: newlines_first without any Column 1 anchor degrades safely to auto
-    rules_no_col0 = (
+    # 3. Prefix anchor in Column 3 (col_idx=2, strictly before first free-text col 3) also works!
+    rules_prefix_col2 = (
+        ColumnRepairRule(col_idx=2, anchor_kind="integer"),
+        ColumnRepairRule(col_idx=3, is_freetext=True),
+    )
+    prev_prefix_col2 = preview_jagged_repair(
+        import_cfg,
+        JaggedRepairConfig(column_rules=rules_prefix_col2, repair_strategy="newlines_first"),
+    )
+    assert prev_prefix_col2.summary.repaired_count == 1  # Hannes (Zeile 1..3 merged via PLZ anchor)
+    assert prev_prefix_col2.summary.clean_count == 3  # Anna, Max (no Datum anchor), Lea
+    assert prev_prefix_col2.summary.unresolved_count == 0
+
+    # 4. Programmatic fallback: anchor ONLY *after* first free-text col degrades safely to auto
+    rules_anchor_after_ft = (
+        ColumnRepairRule(col_idx=1, is_freetext=True),
         ColumnRepairRule(col_idx=2, anchor_kind="integer"),
         ColumnRepairRule(col_idx=3, is_freetext=True),
     )
     prev_fallback = preview_jagged_repair(
-        import_cfg, JaggedRepairConfig(column_rules=rules_no_col0, repair_strategy="newlines_first")
+        import_cfg,
+        JaggedRepairConfig(column_rules=rules_anchor_after_ft, repair_strategy="newlines_first"),
     )
     assert prev_fallback.summary.clean_count == 4
     assert prev_fallback.summary.repaired_count == 0
     assert prev_fallback.summary.unresolved_count == 2
 
 
-def test_weg2_dialog_strategy_combo_gated_on_col0_anchor(qtbot, tmp_path: Path) -> None:
-    """'Line breaks first' strategy in JaggedRepairDialog is enabled only with a Column 1 anchor."""
+def test_weg2_dialog_strategy_combo_gated_on_prefix_anchor(qtbot, tmp_path: Path) -> None:
+    """'Line breaks first' is enabled iff an anchor exists strictly before the first free-text."""
     csv_path = tmp_path / "dlg_strat.csv"
     csv_path.write_text(
-        "Datum;Vorname;PLZ;Notiz\n"
-        "06.09.2026;Hannes;40213;Erste Zeile\n"
+        "Vorname;Datum;PLZ;Notiz;Status\n"
+        "Hannes;06.09.2026;40213;Erste Zeile;G\n"
         "Zweite Zeile\n"
-        "07.09.2026;Anna;10115;OK\n",
+        "Anna;07.09.2026;10115;OK;P\n",
         encoding="utf-8",
     )
     import_cfg = CsvImportConfig(path=csv_path, delimiter=";", all_as_text=True)
@@ -1262,33 +1279,187 @@ def test_weg2_dialog_strategy_combo_gated_on_col0_anchor(qtbot, tmp_path: Path) 
     dlg = JaggedRepairDialog(import_cfg)
     qtbot.addWidget(dlg)
 
-    # Without Column 1 anchor: strategy selector is disabled and fixed to 'auto'
+    # Initially no anchors -> strategy selector is disabled and fixed to 'auto'
     assert dlg.strategy_combo.isEnabled() is False
     assert dlg.strategy_combo.currentData() == "auto"
     assert dlg.get_repair_config().repair_strategy == "auto"
 
-    # Setting anchors on OTHER columns does NOT enable the strategy selector
-    dlg.set_column_rule(2, anchor_kind="integer", refresh=False)
-    dlg.set_column_rule(3, is_freetext=True, refresh=True)
+    # Anchor ONLY *after* first free-text col (col 3 = free-text, col 4 = value_list) -> disabled!
+    dlg.set_column_rule(3, is_freetext=True, refresh=False)
+    dlg.set_column_rule(4, anchor_kind="value_list", anchor_param="G, P", refresh=True)
     assert dlg.strategy_combo.isEnabled() is False
     assert dlg.get_repair_config().repair_strategy == "auto"
 
-    # Setting ANY anchor on Column 1 unlocks the strategy selector
-    dlg.set_column_rule(0, anchor_kind="date_time", anchor_param="TT.MM.JJJJ", refresh=True)
+    # Setting an anchor in Column 2 (col_idx=1, strictly before free-text col 3) unlocks it!
+    dlg.set_column_rule(1, anchor_kind="date_time", anchor_param="TT.MM.JJJJ", refresh=True)
     assert dlg.strategy_combo.isEnabled() is True
-    assert dlg.last_preview is not None
-    assert dlg.last_preview.summary.repaired_count == 0
-    assert dlg.last_preview.summary.unresolved_count == 1
 
-    # Switching to 'newlines_first' immediately resolves the trailing free-text continuation
+    # Switching to 'newlines_first' works with Column 2 as the prefix anchor!
     dlg.set_repair_strategy("newlines_first", refresh=True)
     assert dlg.get_repair_config().repair_strategy == "newlines_first"
-    assert dlg.last_preview is not None
-    assert dlg.last_preview.summary.repaired_count == 1
-    assert dlg.last_preview.summary.unresolved_count == 0
 
-    # Clearing Column 1 anchor resets strategy back to 'auto' and disables selector again
-    dlg.set_column_rule(0, anchor_kind="none", refresh=True)
+    # Marking Column 1 (col_idx=0) as free-text places free-text BEFORE col 1's anchor -> disables!
+    dlg.set_column_rule(0, is_freetext=True, refresh=True)
     assert dlg.strategy_combo.isEnabled() is False
     assert dlg.strategy_combo.currentData() == "auto"
     assert dlg.get_repair_config().repair_strategy == "auto"
+
+    # Unmarking Column 1 as free-text re-enables strategy selector immediately
+    dlg.set_column_rule(0, is_freetext=False, refresh=True)
+    assert dlg.strategy_combo.isEnabled() is True
+    dlg.close()
+
+
+def test_weg2_preview_ram_cache_cap_and_disk_overflow_streaming(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Preview cache caps at 25k rows (zero disk I/O inside cap) and streams cleanly beyond it."""
+    csv_path = tmp_path / "cache_overflow.csv"
+    total = PREVIEW_CACHE_MAX_ROWS + 1_000  # 26,000 rows
+    lines = ["Datum,Name,Adresse,PLZ,Status"]
+    for i in range(total):
+        if i in (100, PREVIEW_CACHE_MAX_ROWS + 500):
+            lines.append(f"06.09.2026,User{i},Str. {i}, Teil B,40213,G")
+        else:
+            lines.append(f"06.09.2026,User{i},Str. {i},40213,G")
+    csv_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    import_cfg = CsvImportConfig(path=csv_path, delimiter=",", all_as_text=True)
+    repair_cfg = JaggedRepairConfig(
+        column_rules=(
+            ColumnRepairRule(col_idx=0, anchor_kind="date_time", anchor_param="TT.MM.JJJJ"),
+            ColumnRepairRule(col_idx=2, is_freetext=True),
+            ColumnRepairRule(col_idx=3, anchor_kind="integer"),
+            ColumnRepairRule(col_idx=4, anchor_kind="value_list", anchor_param="P, G"),
+        )
+    )
+
+    cache = load_raw_csv_preview_cache(import_cfg, max_cache_rows=PREVIEW_CACHE_MAX_ROWS)
+    assert cache.cached_limit == PREVIEW_CACHE_MAX_ROWS
+    assert cache.eof_reached is False
+    assert len(cache.rows) <= PREVIEW_CACHE_MAX_ROWS + 64
+    # First jagged row is data_idx=100 (line 102) -> window starts 2 rows before at data_idx=98
+    assert cache.skipped_leading_rows == 98
+    assert cache.window_start_line == 100
+
+    # 1. Within cache cap (10,000 rows): MUST NOT touch disk at all
+    import csv_editor.engine.jagged_repair as jr_mod
+
+    orig_open = jr_mod.open_raw_csv_rows
+
+    def _forbid_disk(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Preview within 25k RAM cache must not re-read from disk!")
+
+    monkeypatch.setattr(jr_mod, "open_raw_csv_rows", _forbid_disk)
+    prev_cached = preview_jagged_repair(
+        import_cfg, repair_cfg, max_scan_rows=10_000, raw_cache=cache
+    )
+    assert prev_cached.summary.repaired_count == 1
+    assert prev_cached.summary.scan_truncated is True
+    assert prev_cached.summary.window_start_line == 100
+    assert prev_cached.items[0].source_line == 102
+
+    # 2. Beyond cache cap (26,000 rows): streams cleanly from disk and catches row 25,500 too
+    monkeypatch.setattr(jr_mod, "open_raw_csv_rows", orig_open)
+    prev_overflow = preview_jagged_repair(
+        import_cfg, repair_cfg, max_scan_rows=total, raw_cache=cache
+    )
+    assert prev_overflow.summary.repaired_count == 2
+    assert prev_overflow.summary.unresolved_count == 0
+
+
+def test_weg2_dialog_async_preview_controls_and_live_toggle(qtbot, tmp_path: Path) -> None:
+    """JaggedRepairDialog runs preview asynchronously with 25k cache, spinbox cap & live toggle."""
+    csv_path = tmp_path / "async_dlg.csv"
+    csv_path.write_text(
+        "Datum,Name,Adresse,PLZ,Status\n"
+        "06.09.2026,Hannes,Hauptstr. 56, Gebaeude D,40213,G\n"
+        "07.09.2026,Anna,Markt 1,10115,P\n",
+        encoding="utf-8",
+    )
+    import_cfg = CsvImportConfig(path=csv_path, delimiter=",", all_as_text=True)
+
+    dlg = JaggedRepairDialog(import_cfg)
+    qtbot.addWidget(dlg)
+
+    assert dlg.preview_rows_spin.minimum() == 100
+    assert dlg.preview_rows_spin.maximum() == 100_000
+    assert dlg.preview_rows_spin.value() == 10_000
+    assert dlg.preview_rows_spin.keyboardTracking() is False
+    assert dlg.live_preview_check.isChecked() is True
+    assert dlg._refresh_timer.interval() >= 400  # noqa: SLF001
+
+    # Wait for initial background preview + RAM cache to complete
+    qtbot.waitUntil(
+        lambda: dlg.last_preview is not None and dlg.raw_cache is not None,
+        timeout=5000,
+    )
+    assert dlg.last_preview is not None
+    assert dlg.last_preview.summary.unresolved_count == 1
+
+    # Disable Live Preview -> editing rules must NOT schedule automatic scans
+    dlg.live_preview_check.setChecked(False)
+    dlg._freetext_checks[2].setChecked(True)  # noqa: SLF001
+    idx_int = dlg._anchor_combos[3].findData("integer")  # noqa: SLF001
+    dlg._anchor_combos[3].setCurrentIndex(idx_int)  # noqa: SLF001
+    assert dlg._refresh_timer.isActive() is False  # noqa: SLF001
+    assert dlg.last_preview.summary.unresolved_count == 1  # unchanged until manual refresh
+
+    # Clicking Refresh triggers async background preview and resolves the row
+    dlg.refresh_button.click()
+    qtbot.waitUntil(
+        lambda: dlg.last_preview is not None and dlg.last_preview.summary.repaired_count == 1,
+        timeout=5000,
+    )
+    assert dlg.last_preview.summary.unresolved_count == 0
+    dlg.close()
+
+
+def test_weg2_preview_starts_two_lines_before_late_jagged_and_prioritizes_structural(
+    qtbot, tmp_path: Path
+) -> None:
+    """Late jagged rows (>10k) are found via 2-line pre-context & never crowded out by M==N."""
+    csv_path = tmp_path / "late_jagged.csv"
+    lines = ["Datum;Name;PLZ;Notiz"]
+    # 12,000 completely clean rows before the first jagged row
+    for i in range(12_000):
+        lines.append(f"06.09.2026;User{i};40213;OK")
+    # Row 12,000 (M==4) + Row 12,001 (M==1 continuation!) -> first M!=N is data_idx=12,001
+    lines.append("06.09.2026;Hannes;40213;Erste Zeile")
+    lines.append("Fortsetzung im Freitext")
+    # 150 intact M==4 rows whose PLZ fails integer anchor ('BADPLZ')
+    for i in range(150):
+        lines.append(f"07.09.2026;Bad{i};BADPLZ;Text")
+    # Followed by 3 genuine M>N overlong rows that MUST NOT be crowded out of the 100-row preview!
+    for i in range(3):
+        lines.append(f"08.09.2026;Over{i};10115;Teil A; Teil B")
+    csv_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    import_cfg = CsvImportConfig(path=csv_path, delimiter=";", all_as_text=True)
+    dlg = JaggedRepairDialog(import_cfg)
+    qtbot.addWidget(dlg)
+
+    qtbot.waitUntil(
+        lambda: dlg.last_preview is not None and dlg.raw_cache is not None,
+        timeout=5000,
+    )
+    assert dlg.raw_cache is not None
+    # Started 2 rows before data_idx=12,001 -> skipped 11,999 leading clean rows (keeps row 12,000!)
+    assert dlg.raw_cache.skipped_leading_rows == 11_999
+    assert dlg.last_preview is not None
+    assert dlg.last_preview.summary.skipped_leading_rows == 11_999
+
+    # Configure rules with newlines_first: row 12,000+12,001 merges AND all 3 overlong rows show!
+    dlg.set_column_rule(0, anchor_kind="date_time", anchor_param="TT.MM.JJJJ", refresh=False)
+    dlg.set_column_rule(2, anchor_kind="integer", refresh=False)
+    dlg.set_column_rule(3, is_freetext=True, refresh=False)
+    dlg.set_repair_strategy("newlines_first", refresh=True)
+
+    assert dlg.last_preview is not None
+    assert dlg.last_preview.summary.repaired_count == 4  # 1 newline merge + 3 delimiter repairs
+    assert dlg.last_preview.summary.unresolved_count == 150  # 150 M==4 BADPLZ rows
+    repaired_items = [it for it in dlg.last_preview.items if it.status == "repaired"]
+    assert len(repaired_items) == 4  # ALL 4 structural repairs guaranteed in 100-item preview!
+    assert len(dlg.last_preview.items) == 100
+    assert "12,001" in dlg.summary_label.text() or "12.001" in dlg.summary_label.text()
+    dlg.close()

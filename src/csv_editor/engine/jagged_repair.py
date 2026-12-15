@@ -127,6 +127,28 @@ class JaggedRepairSummary:
     ambiguous_count: int = 0
     unresolved_count: int = 0
     scan_truncated: bool = False
+    skipped_leading_rows: int = 0
+    window_start_line: int = 0
+    window_end_line: int = 0
+
+
+PREVIEW_CACHE_MAX_ROWS: int = 25_000
+_PREVIEW_CACHE_LOOKAHEAD_PAD: int = 64
+
+
+@dataclass(frozen=True, slots=True)
+class RawCsvPreviewCache:
+    """Capped in-memory raw CSV sample (up to `PREVIEW_CACHE_MAX_ROWS`) for fast dialog previews."""
+
+    headers: tuple[str, ...]
+    initial_buffered: tuple[tuple[int, list[str]], ...]
+    next_line_no: int
+    rows: tuple[list[str], ...]
+    cached_limit: int
+    eof_reached: bool
+    expected_col_count: int | None = None
+    skipped_leading_rows: int = 0
+    window_start_line: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -339,6 +361,7 @@ class _CompiledRule:
     anchor_kind: AnchorRuleKind
     pattern: re.Pattern[str] | None
     allow_empty: bool
+    value_set: frozenset[str] | None = None
 
 
 def _cell_matches_rule(
@@ -348,14 +371,20 @@ def _cell_matches_rule(
     trim: bool,
     strict_empty: bool,
 ) -> bool:
-    if rule.pattern is None:
+    pat = rule.pattern
+    if pat is None:
         return True
     s = value.strip() if trim else value
-    if rule.anchor_kind == "not_empty":
-        return bool(rule.pattern.match(s))
+    kind = rule.anchor_kind
+    if kind == "not_empty":
+        return bool(s if trim else s.strip())
     if s == "":
         return rule.allow_empty if strict_empty else True
-    return bool(rule.pattern.match(s))
+    if kind == "value_list" and rule.value_set is not None:
+        return s in rule.value_set
+    if kind == "integer" and s.isascii() and s.isdigit():
+        return True
+    return pat.match(s) is not None
 
 
 def _first_anchor_failure(
@@ -365,11 +394,12 @@ def _first_anchor_failure(
     trim: bool,
     strict_empty: bool,
 ) -> _CompiledRule | None:
+    row_len = len(row)
     for idx, rule in enumerate(compiled_rules):
-        if idx >= len(row):
-            if rule.pattern is not None:
-                return rule
+        if rule.pattern is None:
             continue
+        if idx >= row_len:
+            return rule
         if not _cell_matches_rule(row[idx], rule, trim=trim, strict_empty=strict_empty):
             return rule
     return None
@@ -499,6 +529,11 @@ def _build_compiled_rules(
             errors[idx] = err
         if rule.is_freetext:
             freetext.append(idx)
+        val_set: frozenset[str] | None = None
+        if rule.anchor_kind == "value_list" and err is None:
+            val_set = frozenset(
+                tok.strip() for tok in _VALUE_LIST_SPLIT_RE.split(rule.anchor_param) if tok.strip()
+            )
         compiled.append(
             _CompiledRule(
                 col_idx=idx,
@@ -507,6 +542,7 @@ def _build_compiled_rules(
                 anchor_kind=rule.anchor_kind,
                 pattern=pat,
                 allow_empty=rule.allow_empty,
+                value_set=val_set,
             )
         )
     return compiled, tuple(freetext), errors
@@ -549,6 +585,37 @@ def _read_header_and_initial_rows(
     return [], line_no + 1, []
 
 
+def _prefix_start_anchor_rules(
+    compiled_rules: Sequence[_CompiledRule],
+    freetext_cols: tuple[int, ...],
+) -> tuple[_CompiledRule, ...]:
+    """Return all anchored rules strictly before the first free-text column."""
+    first_ft = freetext_cols[0] if freetext_cols else len(compiled_rules)
+    return tuple(r for r in compiled_rules[:first_ft] if r.pattern is not None)
+
+
+def _matches_prefix_start_anchors(
+    row: Sequence[str],
+    prefix_anchors: Sequence[_CompiledRule],
+    *,
+    trim: bool,
+) -> bool:
+    """Return True if `row` matches every non-empty anchor rule before the first free-text col."""
+    if not prefix_anchors:
+        return False
+    row_len = len(row)
+    for rule in prefix_anchors:
+        if rule.col_idx >= row_len:
+            return False
+        raw_val = row[rule.col_idx]
+        val = raw_val.strip() if trim else raw_val
+        if val == "":
+            return False
+        if not _cell_matches_rule(val, rule, trim=False, strict_empty=True):
+            return False
+    return True
+
+
 def _is_standalone_next_record(
     nxt_row: list[str],
     compiled_rules: Sequence[_CompiledRule],
@@ -584,50 +651,38 @@ def _is_standalone_next_record(
         ):
             return True
     if m_nxt >= n_cols and compiled_rules:
-        col0 = compiled_rules[0]
-        if (
-            col0.pattern is not None
-            and col0.anchor_kind != "not_empty"
-            and nxt_row
-            and _cell_matches_rule(nxt_row[0], col0, trim=trim, strict_empty=True)
-        ):
+        strict_prefix = tuple(
+            r
+            for r in _prefix_start_anchor_rules(compiled_rules, freetext_cols)
+            if r.anchor_kind != "not_empty"
+        )
+        if strict_prefix and _matches_prefix_start_anchors(nxt_row, strict_prefix, trim=trim):
             return True
     return False
 
 
-def _matches_col0_start_anchor(
-    row: Sequence[str],
-    col0_rule: _CompiledRule,
-    *,
-    trim: bool,
-) -> bool:
-    """Return True if `row` starts with a non-empty value matching the Column 1 anchor."""
-    if col0_rule.pattern is None or not row:
-        return False
-    first = row[0].strip() if trim else row[0]
-    if first == "":
-        return False
-    return bool(col0_rule.pattern.match(first))
-
-
-def _looks_like_full_row_with_bad_col0(
+def _looks_like_full_row_with_bad_prefix_anchor(
     nxt_row: Sequence[str],
     compiled_rules: Sequence[_CompiledRule],
     *,
     trim: bool,
 ) -> bool:
-    """Return True if `nxt_row` has exact width `N` and passes every anchor after Column 1."""
-    if len(nxt_row) != len(compiled_rules) or len(compiled_rules) <= 1:
+    """Return True if `nxt_row` has exact width `N` with 1 bad anchor & >=1 other strong match."""
+    if len(nxt_row) != len(compiled_rules):
         return False
-    has_later_anchor = False
-    for idx in range(1, len(compiled_rules)):
-        rule = compiled_rules[idx]
+    matched_strong = 0
+    failed_count = 0
+    for idx, rule in enumerate(compiled_rules):
         if rule.pattern is None:
             continue
-        has_later_anchor = True
-        if not _cell_matches_rule(nxt_row[idx], rule, trim=trim, strict_empty=False):
-            return False
-    return has_later_anchor
+        if _cell_matches_rule(nxt_row[idx], rule, trim=trim, strict_empty=False):
+            if rule.anchor_kind != "not_empty":
+                s = nxt_row[idx].strip() if trim else nxt_row[idx]
+                if s != "":
+                    matched_strong += 1
+        else:
+            failed_count += 1
+    return failed_count == 1 and matched_strong >= 1
 
 
 def _try_lookahead_merge(
@@ -695,25 +750,24 @@ def _try_newlines_first_merge(
     buf: deque[tuple[int, list[str]]],
     compiled_rules: Sequence[_CompiledRule],
     freetext_cols: tuple[int, ...],
+    prefix_anchors: Sequence[_CompiledRule],
     *,
     has_any_anchor: bool,
     joiner: str,
     lookahead_cap: int,
     trim: bool,
 ) -> tuple[RepairStatus | None, list[list[str]], int, list[tuple[str, ...]], int]:
-    """Bundle continuation lines not matching Column 1's anchor before solving delimiters."""
+    """Bundle continuation lines failing prefix anchors (before first free-text col) first."""
     n_cols = len(compiled_rules)
     _line0, row0 = buf[0]
     if (
-        not compiled_rules
-        or compiled_rules[0].pattern is None
+        not prefix_anchors
         or not freetext_cols
         or lookahead_cap <= 0
         or len(buf) <= 1
     ):
         return None, [], 0, [tuple(row0)], 0
 
-    col0_rule = compiled_rules[0]
     combined: list[str] = list(row0) if row0 else [""]
     break_positions: set[int] = set()
     consumed_raw: list[tuple[str, ...]] = [tuple(row0)]
@@ -722,7 +776,7 @@ def _try_newlines_first_merge(
     max_k = min(lookahead_cap, len(buf) - 1)
     for k_lines in range(1, max_k + 1):
         _nxt_line, nxt_row = buf[k_lines]
-        if _matches_col0_start_anchor(nxt_row, col0_rule, trim=trim):
+        if _matches_prefix_start_anchors(nxt_row, prefix_anchors, trim=trim):
             break
         if _is_standalone_next_record(
             nxt_row,
@@ -733,7 +787,7 @@ def _try_newlines_first_merge(
             trim=trim,
         ):
             break
-        if _looks_like_full_row_with_bad_col0(nxt_row, compiled_rules, trim=trim):
+        if _looks_like_full_row_with_bad_prefix_anchor(nxt_row, compiled_rules, trim=trim):
             break
 
         eff_next = nxt_row if nxt_row else [""]
@@ -779,30 +833,59 @@ def _stream_solve_rows(
     trim: bool,
     repair_strategy: RepairStrategy = "auto",
     cancel: CancelToken | None = None,
+    build_preview_items: bool = True,
+    max_preview_items: int | None = None,
 ) -> Iterator[tuple[RepairStatus, list[str], JaggedPreviewItem | None, int]]:
     """Yield `(status, output_row, preview_item_if_problem, raw_lines_consumed)` per output row."""
     n_cols = len(compiled_rules)
-    has_any_anchor = any(r.pattern is not None for r in compiled_rules)
-    use_newlines_first = (
-        repair_strategy == "newlines_first"
-        and bool(compiled_rules)
-        and compiled_rules[0].pattern is not None
-    )
+    # Precompile compact anchor-only check tuples to avoid scanning unanchored columns on clean rows
+    # Entry: (col_idx, kind_code, pat_match, value_set)
+    # kind_code: 0=not_empty, 1=value_list, 2=integer, 3=generic regex
+    anchored_checks: list[tuple[int, int, Any, frozenset[str] | None]] = []
+    for idx, r in enumerate(compiled_rules):
+        if r.pattern is None:
+            continue
+        if r.anchor_kind == "not_empty":
+            kcode = 0
+        elif r.anchor_kind == "value_list" and r.value_set is not None:
+            kcode = 1
+        elif r.anchor_kind == "integer":
+            kcode = 2
+        else:
+            kcode = 3
+        anchored_checks.append((idx, kcode, r.pattern.match, r.value_set))
+    anchored_checks_t = tuple(anchored_checks)
+    has_any_anchor = bool(anchored_checks_t)
+
+    prefix_anchors = _prefix_start_anchor_rules(compiled_rules, freetext_cols)
+    use_newlines_first = repair_strategy == "newlines_first" and bool(prefix_anchors)
     lookahead_cap = max(0, int(max_lookahead))
     buf: deque[tuple[int, list[str]]] = deque(initial_buffered)
+    buf_popleft = buf.popleft
+    buf_append = buf.append
+    reader_next = reader.__next__
     cur_line = next_line_no
     eof = False
+    structural_items_built = 0
+    anchor_items_built = 0
+
+    def _want_item(*, structural: bool = True) -> bool:
+        if not build_preview_items:
+            return False
+        if max_preview_items is None:
+            return True
+        return (structural_items_built if structural else anchor_items_built) < max_preview_items
 
     def _fill_buffer() -> None:
         nonlocal cur_line, eof
         target_len = lookahead_cap + 1
         while not eof and len(buf) < target_len:
             try:
-                nxt = next(reader)
+                nxt = reader_next()
             except StopIteration:
                 eof = True
                 break
-            buf.append((cur_line, nxt))
+            buf_append((cur_line, nxt))
             cur_line += 1
 
     def _emit_merged_outcome(
@@ -813,89 +896,156 @@ def _stream_solve_rows(
         k_lines: int,
         consumed_raw: list[tuple[str, ...]],
         excess: int,
-    ) -> tuple[RepairStatus, list[str], JaggedPreviewItem, int]:
+    ) -> tuple[RepairStatus, list[str], JaggedPreviewItem | None, int]:
+        nonlocal structural_items_built
         if status == "repaired":
             for _ in range(k_lines + 1):
-                buf.popleft()
-            _fill_buffer()
-            reason = (
-                t("engine.jagged.reason_repaired_combined", lines=k_lines + 1, extra=excess)
-                if excess > 0
-                else t("engine.jagged.reason_repaired_newline", lines=k_lines + 1)
-            )
-            item = JaggedPreviewItem(
-                source_line=line_no,
-                lines_consumed=k_lines + 1,
-                status="repaired",
-                raw_rows=tuple(consumed_raw),
-                repaired_row=tuple(sols[0]),
-                candidate_count=1,
-                reason=reason,
-            )
+                buf_popleft()
+            if buf or use_newlines_first:
+                _fill_buffer()
+            item: JaggedPreviewItem | None = None
+            if _want_item(structural=True):
+                structural_items_built += 1
+                reason = (
+                    t("engine.jagged.reason_repaired_combined", lines=k_lines + 1, extra=excess)
+                    if excess > 0
+                    else t("engine.jagged.reason_repaired_newline", lines=k_lines + 1)
+                )
+                item = JaggedPreviewItem(
+                    source_line=line_no,
+                    lines_consumed=k_lines + 1,
+                    status="repaired",
+                    raw_rows=tuple(consumed_raw),
+                    repaired_row=tuple(sols[0]),
+                    candidate_count=1,
+                    reason=reason,
+                )
             return ("repaired", sols[0], item, k_lines + 1)
 
         if ambiguity_policy == "first_match":
             for _ in range(k_lines + 1):
-                buf.popleft()
-            _fill_buffer()
+                buf_popleft()
             out_row = sols[0]
             consumed_cnt = k_lines + 1
         else:
-            buf.popleft()
-            _fill_buffer()
+            buf_popleft()
             out_row = row0
             consumed_cnt = 1
-        item = JaggedPreviewItem(
-            source_line=line_no,
-            lines_consumed=consumed_cnt,
-            status="ambiguous",
-            raw_rows=tuple(consumed_raw),
-            repaired_row=(tuple(sols[0]) if ambiguity_policy == "first_match" else None),
-            candidate_count=len(sols),
-            alternative_rows=tuple(tuple(s) for s in sols),
-            reason=t("engine.jagged.reason_ambiguous", count=len(sols)),
-        )
-        return ("ambiguous", out_row, item, consumed_cnt)
+        if buf or use_newlines_first:
+            _fill_buffer()
+        item_amb: JaggedPreviewItem | None = None
+        if _want_item(structural=True):
+            structural_items_built += 1
+            item_amb = JaggedPreviewItem(
+                source_line=line_no,
+                lines_consumed=consumed_cnt,
+                status="ambiguous",
+                raw_rows=tuple(consumed_raw),
+                repaired_row=(tuple(sols[0]) if ambiguity_policy == "first_match" else None),
+                candidate_count=len(sols),
+                alternative_rows=tuple(tuple(s) for s in sols),
+                reason=t("engine.jagged.reason_ambiguous", count=len(sols)),
+            )
+        return ("ambiguous", out_row, item_amb, consumed_cnt)
 
     step_counter = 0
-    _fill_buffer()
+    if use_newlines_first or buf:
+        _fill_buffer()
 
-    while buf:
-        if (step_counter & 4095) == 0 and cancel is not None:
-            cancel.raise_if_cancelled()
-        step_counter += 1
+    while True:
+        # Fast zero-deque path (auto mode when lookahead buffer is empty):
+        # 95-99.9% of rows in large files are clean M == N and bypass the deque completely!
+        if not use_newlines_first and not buf:
+            if eof:
+                break
+            while True:
+                if (step_counter & 4095) == 0 and cancel is not None:
+                    cancel.raise_if_cancelled()
+                try:
+                    row0 = reader_next()
+                except StopIteration:
+                    eof = True
+                    break
+                line_no = cur_line
+                cur_line += 1
+                step_counter += 1
+                if len(row0) == n_cols:
+                    all_ok = True
+                    for c_idx, kcode, pat_match, val_set in anchored_checks_t:
+                        s = row0[c_idx].strip() if trim else row0[c_idx]
+                        if kcode == 0:
+                            if not (s if trim else s.strip()):
+                                all_ok = False
+                                break
+                        elif s == "":
+                            continue
+                        elif kcode == 1:
+                            if val_set is not None and s not in val_set:
+                                all_ok = False
+                                break
+                        elif kcode == 2:
+                            if not (s.isascii() and s.isdigit()) and pat_match(s) is None:
+                                all_ok = False
+                                break
+                        else:
+                            if pat_match(s) is None:
+                                all_ok = False
+                                break
+                    if all_ok:
+                        yield ("clean", row0, None, 1)
+                        continue
+                # Problematic row -> push into lookahead buffer and enter full solver
+                buf_append((line_no, row0))
+                _fill_buffer()
+                break
+            if not buf:
+                break
+        elif not buf:
+            break
+        else:
+            if (step_counter & 4095) == 0 and cancel is not None:
+                cancel.raise_if_cancelled()
+            step_counter += 1
 
         line_no, row0 = buf[0]
         m0 = len(row0)
 
-        # Optional strategy: Newlines-first (group continuation rows not matching Column 1 anchor)
+        # Optional strategy: Newlines-first (group continuation rows failing prefix start anchors)
         if use_newlines_first:
-            nf_status, nf_sols, nf_k, nf_raw, nf_excess = _try_newlines_first_merge(
-                buf,
-                compiled_rules,
-                freetext_cols,
-                has_any_anchor=has_any_anchor,
-                joiner=joiner,
-                lookahead_cap=lookahead_cap,
-                trim=trim,
-            )
-            if nf_status in ("repaired", "ambiguous"):
-                yield _emit_merged_outcome(
-                    line_no, row0, nf_status, nf_sols, nf_k, nf_raw, nf_excess
+            # Fast skip: if next buffered row already matches all prefix anchors, no continuation!
+            if len(buf) > 1 and not _matches_prefix_start_anchors(
+                buf[1][1], prefix_anchors, trim=trim
+            ):
+                nf_status, nf_sols, nf_k, nf_raw, nf_excess = _try_newlines_first_merge(
+                    buf,
+                    compiled_rules,
+                    freetext_cols,
+                    prefix_anchors,
+                    has_any_anchor=has_any_anchor,
+                    joiner=joiner,
+                    lookahead_cap=lookahead_cap,
+                    trim=trim,
                 )
-                continue
+                if nf_status in ("repaired", "ambiguous"):
+                    yield _emit_merged_outcome(
+                        line_no, row0, nf_status, nf_sols, nf_k, nf_raw, nf_excess
+                    )
+                    continue
 
         # Case 1: Exact expected column count (M == N)
         if m0 == n_cols:
             fail_rule = _first_anchor_failure(row0, compiled_rules, trim=trim, strict_empty=False)
             if fail_rule is None:
-                buf.popleft()
-                _fill_buffer()
+                buf_popleft()
+                if use_newlines_first:
+                    _fill_buffer()
                 yield ("clean", row0, None, 1)
                 continue
 
             # Auto fallback: M == N with failed anchor may be a combined delimiter + newline split
             if has_any_anchor:
+                if len(buf) < lookahead_cap + 1:
+                    _fill_buffer()
                 fb_status, fb_sols, fb_k, fb_raw, fb_excess = _try_lookahead_merge(
                     buf,
                     compiled_rules,
@@ -911,19 +1061,23 @@ def _stream_solve_rows(
                     )
                     continue
 
-            buf.popleft()
-            _fill_buffer()
-            reason = t("engine.jagged.reason_anchor_failed", col=fail_rule.col_name)
-            item = JaggedPreviewItem(
-                source_line=line_no,
-                lines_consumed=1,
-                status="unresolved",
-                raw_rows=(tuple(row0),),
-                repaired_row=None,
-                candidate_count=0,
-                reason=reason,
-            )
-            yield ("unresolved", row0, item, 1)
+            buf_popleft()
+            if use_newlines_first:
+                _fill_buffer()
+            item_unres: JaggedPreviewItem | None = None
+            if _want_item(structural=False):
+                anchor_items_built += 1
+                reason = t("engine.jagged.reason_anchor_failed", col=fail_rule.col_name)
+                item_unres = JaggedPreviewItem(
+                    source_line=line_no,
+                    lines_consumed=1,
+                    status="unresolved",
+                    raw_rows=(tuple(row0),),
+                    repaired_row=None,
+                    candidate_count=0,
+                    reason=reason,
+                )
+            yield ("unresolved", row0, item_unres, 1)
             continue
 
         # Case 2: Overlong row (M > N) -> test delimiter-excess splits across freetext columns
@@ -937,38 +1091,50 @@ def _stream_solve_rows(
                 trim=trim,
             )
             if len(sols) == 1:
-                buf.popleft()
-                _fill_buffer()
-                item = JaggedPreviewItem(
-                    source_line=line_no,
-                    lines_consumed=1,
-                    status="repaired",
-                    raw_rows=(tuple(row0),),
-                    repaired_row=tuple(sols[0]),
-                    candidate_count=1,
-                    reason=t("engine.jagged.reason_repaired_delimiter", extra=m0 - n_cols),
-                )
-                yield ("repaired", sols[0], item, 1)
+                buf_popleft()
+                if use_newlines_first:
+                    _fill_buffer()
+                item_rep: JaggedPreviewItem | None = None
+                if _want_item(structural=True):
+                    structural_items_built += 1
+                    item_rep = JaggedPreviewItem(
+                        source_line=line_no,
+                        lines_consumed=1,
+                        status="repaired",
+                        raw_rows=(tuple(row0),),
+                        repaired_row=tuple(sols[0]),
+                        candidate_count=1,
+                        reason=t("engine.jagged.reason_repaired_delimiter", extra=m0 - n_cols),
+                    )
+                yield ("repaired", sols[0], item_rep, 1)
                 continue
             if len(sols) > 1:
-                buf.popleft()
-                _fill_buffer()
+                buf_popleft()
+                if use_newlines_first:
+                    _fill_buffer()
                 chosen_out = sols[0] if ambiguity_policy == "first_match" else row0
-                item = JaggedPreviewItem(
-                    source_line=line_no,
-                    lines_consumed=1,
-                    status="ambiguous",
-                    raw_rows=(tuple(row0),),
-                    repaired_row=(tuple(sols[0]) if ambiguity_policy == "first_match" else None),
-                    candidate_count=len(sols),
-                    alternative_rows=tuple(tuple(s) for s in sols),
-                    reason=t("engine.jagged.reason_ambiguous", count=len(sols)),
-                )
-                yield ("ambiguous", chosen_out, item, 1)
+                item_amb2: JaggedPreviewItem | None = None
+                if _want_item(structural=True):
+                    structural_items_built += 1
+                    item_amb2 = JaggedPreviewItem(
+                        source_line=line_no,
+                        lines_consumed=1,
+                        status="ambiguous",
+                        raw_rows=(tuple(row0),),
+                        repaired_row=(
+                            tuple(sols[0]) if ambiguity_policy == "first_match" else None
+                        ),
+                        candidate_count=len(sols),
+                        alternative_rows=tuple(tuple(s) for s in sols),
+                        reason=t("engine.jagged.reason_ambiguous", count=len(sols)),
+                    )
+                yield ("ambiguous", chosen_out, item_amb2, 1)
                 continue
 
             # Auto fallback: M > N with 0 single-line solutions may also have an unquoted `\n`
             if has_any_anchor:
+                if len(buf) < lookahead_cap + 1:
+                    _fill_buffer()
                 fb_status, fb_sols, fb_k, fb_raw, fb_excess = _try_lookahead_merge(
                     buf,
                     compiled_rules,
@@ -984,44 +1150,54 @@ def _stream_solve_rows(
                     )
                     continue
 
-            buf.popleft()
-            _fill_buffer()
-            reason = (
-                t("engine.jagged.reason_no_freetext")
-                if not freetext_cols
-                else t("engine.jagged.reason_no_valid_split", actual=m0, expected=n_cols)
-            )
-            item = JaggedPreviewItem(
-                source_line=line_no,
-                lines_consumed=1,
-                status="unresolved",
-                raw_rows=(tuple(row0),),
-                repaired_row=None,
-                candidate_count=0,
-                reason=reason,
-            )
-            yield ("unresolved", row0, item, 1)
+            buf_popleft()
+            if use_newlines_first:
+                _fill_buffer()
+            item_unres2: JaggedPreviewItem | None = None
+            if _want_item(structural=True):
+                structural_items_built += 1
+                reason = (
+                    t("engine.jagged.reason_no_freetext")
+                    if not freetext_cols
+                    else t("engine.jagged.reason_no_valid_split", actual=m0, expected=n_cols)
+                )
+                item_unres2 = JaggedPreviewItem(
+                    source_line=line_no,
+                    lines_consumed=1,
+                    status="unresolved",
+                    raw_rows=(tuple(row0),),
+                    repaired_row=None,
+                    candidate_count=0,
+                    reason=reason,
+                )
+            yield ("unresolved", row0, item_unres2, 1)
             continue
 
         # Case 3: Short row (M < N) -> look ahead up to `max_lookahead` lines for unquoted `\n`
-        if not freetext_cols or lookahead_cap <= 0 or len(buf) <= 1:
-            buf.popleft()
+        if len(buf) < lookahead_cap + 1:
             _fill_buffer()
-            reason = (
-                t("engine.jagged.reason_no_freetext")
-                if not freetext_cols
-                else t("engine.jagged.reason_too_short_unmatched", actual=m0, expected=n_cols)
-            )
-            item = JaggedPreviewItem(
-                source_line=line_no,
-                lines_consumed=1,
-                status="unresolved",
-                raw_rows=(tuple(row0),),
-                repaired_row=None,
-                candidate_count=0,
-                reason=reason,
-            )
-            yield ("unresolved", row0, item, 1)
+        if not freetext_cols or lookahead_cap <= 0 or len(buf) <= 1:
+            buf_popleft()
+            if use_newlines_first:
+                _fill_buffer()
+            item_short: JaggedPreviewItem | None = None
+            if _want_item(structural=True):
+                structural_items_built += 1
+                reason = (
+                    t("engine.jagged.reason_no_freetext")
+                    if not freetext_cols
+                    else t("engine.jagged.reason_too_short_unmatched", actual=m0, expected=n_cols)
+                )
+                item_short = JaggedPreviewItem(
+                    source_line=line_no,
+                    lines_consumed=1,
+                    status="unresolved",
+                    raw_rows=(tuple(row0),),
+                    repaired_row=None,
+                    candidate_count=0,
+                    reason=reason,
+                )
+            yield ("unresolved", row0, item_short, 1)
             continue
 
         resolved_status, resolved_sols, resolved_k, consumed_raw, resolved_excess = (
@@ -1041,18 +1217,248 @@ def _stream_solve_rows(
                 resolved_excess,
             )
         else:
-            buf.popleft()
-            _fill_buffer()
-            item = JaggedPreviewItem(
-                source_line=line_no,
-                lines_consumed=1,
-                status="unresolved",
-                raw_rows=(tuple(row0),),
-                repaired_row=None,
-                candidate_count=0,
-                reason=t("engine.jagged.reason_too_short_unmatched", actual=m0, expected=n_cols),
+            buf_popleft()
+            if use_newlines_first:
+                _fill_buffer()
+            item_short2: JaggedPreviewItem | None = None
+            if _want_item(structural=True):
+                structural_items_built += 1
+                item_short2 = JaggedPreviewItem(
+                    source_line=line_no,
+                    lines_consumed=1,
+                    status="unresolved",
+                    raw_rows=(tuple(row0),),
+                    repaired_row=None,
+                    candidate_count=0,
+                    reason=t(
+                        "engine.jagged.reason_too_short_unmatched", actual=m0, expected=n_cols
+                    ),
+                )
+            yield ("unresolved", row0, item_short2, 1)
+
+
+def read_csv_preview_headers(
+    import_cfg: CsvImportConfig,
+    *,
+    expected_col_count: int | None = None,
+    cancel: CancelToken | None = None,
+) -> tuple[str, ...]:
+    """Read only `skip_rows` + header/first row (< 1 ms) so the repair dialog opens instantly."""
+    probe_cfg = JaggedRepairConfig(expected_col_count=expected_col_count)
+    with open_raw_csv_rows(import_cfg, cancel=cancel, report_progress=False) as reader:
+        headers, _next_line_no, _initial_buf = _read_header_and_initial_rows(
+            reader, import_cfg, probe_cfg
+        )
+    return tuple(headers)
+
+
+def load_raw_csv_preview_cache(
+    import_cfg: CsvImportConfig,
+    *,
+    max_cache_rows: int = PREVIEW_CACHE_MAX_ROWS,
+    expected_col_count: int | None = None,
+    start_at_first_jagged: bool = True,
+    context_rows_before: int = 2,
+    cancel: CancelToken | None = None,
+) -> RawCsvPreviewCache:
+    """Read up to `max_cache_rows` (+ lookahead pad) raw CSV rows for instant dialog preview.
+
+    When `start_at_first_jagged=True`, locates the first row whose field count differs from
+    `len(headers)` and anchors the cache window `context_rows_before` lines before it (with O(1)
+    context memory beyond the initial fallback sample, falling back to the start of the file if
+    no row has a mismatched column count).
+    """
+    cap = max(1, min(int(max_cache_rows), PREVIEW_CACHE_MAX_ROWS))
+    target_read = cap + _PREVIEW_CACHE_LOOKAHEAD_PAD
+    ctx_before = max(0, int(context_rows_before))
+    probe_cfg = JaggedRepairConfig(expected_col_count=expected_col_count)
+
+    with open_raw_csv_rows(import_cfg, cancel=cancel, report_progress=False) as reader:
+        headers, next_line_no, initial_buf = _read_header_and_initial_rows(
+            reader, import_cfg, probe_cfg
+        )
+        expected_n = len(headers)
+
+        def _iter_data_rows() -> Iterator[tuple[int, list[str]]]:
+            yield from initial_buf
+            ln = next_line_no
+            for r in reader:
+                yield ln, r
+                ln += 1
+
+        fallback_start_line = initial_buf[0][0] if initial_buf else next_line_no
+        fallback_rows: list[list[str]] = []
+        fallback_eof = True
+        ring: deque[tuple[int, list[str]]] = deque(maxlen=ctx_before)
+        found_jagged = False
+        window_rows: list[list[str]] = []
+        window_start_line = fallback_start_line
+        skipped_leading = 0
+        eof_reached = True
+
+        for data_idx, (ln, row) in enumerate(_iter_data_rows()):
+            if (data_idx & 4095) == 0 and cancel is not None:
+                cancel.raise_if_cancelled()
+
+            if not found_jagged:
+                if start_at_first_jagged and expected_n > 0 and len(row) != expected_n:
+                    found_jagged = True
+                    fallback_rows.clear()
+                    skipped_leading = max(0, data_idx - len(ring))
+                    window_start_line = ring[0][0] if ring else ln
+                    for _cln, crow in ring:
+                        window_rows.append(crow)
+                    window_rows.append(row)
+                    if len(window_rows) >= target_read:
+                        eof_reached = False
+                        break
+                else:
+                    if len(fallback_rows) < target_read:
+                        fallback_rows.append(row)
+                    else:
+                        fallback_eof = False
+                    if ctx_before > 0:
+                        ring.append((ln, row))
+            else:
+                if len(window_rows) >= target_read:
+                    eof_reached = False
+                    break
+                window_rows.append(row)
+
+        if found_jagged:
+            return RawCsvPreviewCache(
+                headers=tuple(headers),
+                initial_buffered=(),
+                next_line_no=window_start_line,
+                rows=tuple(window_rows),
+                cached_limit=cap,
+                eof_reached=eof_reached,
+                expected_col_count=expected_col_count,
+                skipped_leading_rows=skipped_leading,
+                window_start_line=window_start_line,
             )
-            yield ("unresolved", row0, item, 1)
+
+        return RawCsvPreviewCache(
+            headers=tuple(headers),
+            initial_buffered=(),
+            next_line_no=fallback_start_line,
+            rows=tuple(fallback_rows),
+            cached_limit=cap,
+            eof_reached=fallback_eof,
+            expected_col_count=expected_col_count,
+            skipped_leading_rows=0,
+            window_start_line=fallback_start_line,
+        )
+
+
+def _run_preview_from_stream(
+    headers: Sequence[str],
+    reader: Iterator[list[str]],
+    initial_buf: Sequence[tuple[int, list[str]]],
+    next_line_no: int,
+    import_cfg: CsvImportConfig,
+    repair_cfg: JaggedRepairConfig,
+    *,
+    max_preview_problems: int,
+    max_scan_rows: int,
+    cancel: CancelToken | None,
+    skipped_leading_rows: int = 0,
+    window_start_line: int = 0,
+) -> JaggedPreviewResult:
+    joiner = repair_cfg.joiner if repair_cfg.joiner is not None else import_cfg.delimiter
+    compiled, freetext_cols, rule_errors = _build_compiled_rules(headers, repair_cfg)
+    n_cols = len(headers)
+
+    if not headers or rule_errors:
+        return JaggedPreviewResult(
+            headers=tuple(headers),
+            items=(),
+            summary=JaggedRepairSummary(header_col_count=len(headers)),
+            rule_errors=rule_errors,
+        )
+
+    structural_items: list[JaggedPreviewItem] = []
+    anchor_items: list[JaggedPreviewItem] = []
+    raw_seen = 0
+    out_seen = 0
+    clean_cnt = 0
+    repaired_cnt = 0
+    ambiguous_cnt = 0
+    unresolved_cnt = 0
+    truncated = False
+
+    for status, _out_row, item, consumed in _stream_solve_rows(
+        reader,
+        initial_buf,
+        next_line_no,
+        compiled,
+        freetext_cols,
+        joiner=joiner,
+        max_lookahead=repair_cfg.max_lookahead,
+        ambiguity_policy=repair_cfg.ambiguity_policy,
+        trim=import_cfg.trim_whitespace,
+        repair_strategy=repair_cfg.repair_strategy,
+        cancel=cancel,
+        build_preview_items=True,
+        max_preview_items=max_preview_problems,
+    ):
+        raw_seen += consumed
+        out_seen += 1
+        if status == "clean":
+            clean_cnt += 1
+        elif status == "repaired":
+            repaired_cnt += 1
+        elif status == "ambiguous":
+            ambiguous_cnt += 1
+        else:
+            unresolved_cnt += 1
+
+        if item is not None:
+            is_structural = item.lines_consumed > 1 or (
+                bool(item.raw_rows) and len(item.raw_rows[0]) != n_cols
+            )
+            if is_structural:
+                if len(structural_items) < max_preview_problems:
+                    structural_items.append(item)
+            elif len(anchor_items) < max_preview_problems:
+                anchor_items.append(item)
+
+        if raw_seen >= max_scan_rows:
+            truncated = True
+            break
+
+    # Prioritize genuine structural (M != N / multi-line) problems over M == N anchor-only rows
+    selected_items = list(structural_items[:max_preview_problems])
+    rem_slots = max_preview_problems - len(selected_items)
+    if rem_slots > 0 and anchor_items:
+        selected_items.extend(anchor_items[:rem_slots])
+        selected_items.sort(key=lambda it: it.source_line)
+
+    eff_start_line = (
+        window_start_line
+        if window_start_line > 0
+        else (initial_buf[0][0] if initial_buf else next_line_no)
+    )
+    eff_end_line = (eff_start_line + raw_seen - 1) if raw_seen > 0 else eff_start_line
+
+    return JaggedPreviewResult(
+        headers=tuple(headers),
+        items=tuple(selected_items),
+        summary=JaggedRepairSummary(
+            header_col_count=len(headers),
+            total_raw_rows=raw_seen,
+            total_output_rows=out_seen,
+            clean_count=clean_cnt,
+            repaired_count=repaired_cnt,
+            ambiguous_count=ambiguous_cnt,
+            unresolved_count=unresolved_cnt,
+            scan_truncated=truncated,
+            skipped_leading_rows=skipped_leading_rows,
+            window_start_line=eff_start_line if raw_seen > 0 else 0,
+            window_end_line=eff_end_line if raw_seen > 0 else 0,
+        ),
+        rule_errors={},
+    )
 
 
 def preview_jagged_repair(
@@ -1062,77 +1468,76 @@ def preview_jagged_repair(
     max_preview_problems: int = 100,
     max_scan_rows: int = 10_000,
     cancel: CancelToken | None = None,
+    raw_cache: RawCsvPreviewCache | None = None,
 ) -> JaggedPreviewResult:
-    """Stream-scan up to `max_scan_rows` raw rows and build the live traffic-light preview."""
-    joiner = repair_cfg.joiner if repair_cfg.joiner is not None else import_cfg.delimiter
+    """Stream-scan up to `max_scan_rows` raw rows and build the live traffic-light preview.
+
+    If a compatible `raw_cache` covers `max_scan_rows` (or reached EOF), evaluates purely in-RAM
+    with zero disk I/O; otherwise streams seamlessly from disk starting at the same window offset
+    with bounded O(max_lookahead) RAM.
+    """
+    cache_compatible = raw_cache is not None and (
+        repair_cfg.expected_col_count is None
+        or repair_cfg.expected_col_count == len(raw_cache.headers)
+    )
+    cache_usable = cache_compatible and (
+        raw_cache is not None
+        and (raw_cache.eof_reached or max_scan_rows <= raw_cache.cached_limit)
+    )
+    if cache_usable and raw_cache is not None:
+        return _run_preview_from_stream(
+            raw_cache.headers,
+            iter(raw_cache.rows),
+            raw_cache.initial_buffered,
+            raw_cache.next_line_no,
+            import_cfg,
+            repair_cfg,
+            max_preview_problems=max_preview_problems,
+            max_scan_rows=max_scan_rows,
+            cancel=cancel,
+            skipped_leading_rows=raw_cache.skipped_leading_rows,
+            window_start_line=raw_cache.window_start_line,
+        )
+
+    skip_leading = (
+        raw_cache.skipped_leading_rows if (cache_compatible and raw_cache is not None) else 0
+    )
     with open_raw_csv_rows(import_cfg, cancel=cancel, report_progress=False) as reader:
         headers, next_line_no, initial_buf = _read_header_and_initial_rows(
             reader, import_cfg, repair_cfg
         )
-        compiled, freetext_cols, rule_errors = _build_compiled_rules(headers, repair_cfg)
-
-        if not headers or rule_errors:
-            return JaggedPreviewResult(
-                headers=tuple(headers),
-                items=(),
-                summary=JaggedRepairSummary(header_col_count=len(headers)),
-                rule_errors=rule_errors,
-            )
-
-        items: list[JaggedPreviewItem] = []
-        raw_seen = 0
-        out_seen = 0
-        clean_cnt = 0
-        repaired_cnt = 0
-        ambiguous_cnt = 0
-        unresolved_cnt = 0
-        truncated = False
-
-        for status, _out_row, item, consumed in _stream_solve_rows(
+        eff_initial = list(initial_buf)
+        eff_next_line = next_line_no
+        if skip_leading > 0:
+            to_skip = skip_leading
+            while to_skip > 0 and eff_initial:
+                eff_initial.pop(0)
+                to_skip -= 1
+            for s_idx in range(to_skip):
+                if (s_idx & 4095) == 0 and cancel is not None:
+                    cancel.raise_if_cancelled()
+                try:
+                    next(reader)
+                except StopIteration:
+                    break
+                eff_next_line += 1
+        win_start = (
+            raw_cache.window_start_line
+            if (cache_compatible and raw_cache is not None and raw_cache.window_start_line > 0)
+            else (eff_initial[0][0] if eff_initial else eff_next_line)
+        )
+        return _run_preview_from_stream(
+            headers,
             reader,
-            initial_buf,
-            next_line_no,
-            compiled,
-            freetext_cols,
-            joiner=joiner,
-            max_lookahead=repair_cfg.max_lookahead,
-            ambiguity_policy=repair_cfg.ambiguity_policy,
-            trim=import_cfg.trim_whitespace,
-            repair_strategy=repair_cfg.repair_strategy,
+            eff_initial,
+            eff_next_line,
+            import_cfg,
+            repair_cfg,
+            max_preview_problems=max_preview_problems,
+            max_scan_rows=max_scan_rows,
             cancel=cancel,
-        ):
-            raw_seen += consumed
-            out_seen += 1
-            if status == "clean":
-                clean_cnt += 1
-            elif status == "repaired":
-                repaired_cnt += 1
-            elif status == "ambiguous":
-                ambiguous_cnt += 1
-            else:
-                unresolved_cnt += 1
-
-            if item is not None and len(items) < max_preview_problems:
-                items.append(item)
-
-            if raw_seen >= max_scan_rows:
-                truncated = True
-                break
-
-        return JaggedPreviewResult(
-            headers=tuple(headers),
-            items=tuple(items),
-            summary=JaggedRepairSummary(
-                header_col_count=len(headers),
-                total_raw_rows=raw_seen,
-                total_output_rows=out_seen,
-                clean_count=clean_cnt,
-                repaired_count=repaired_cnt,
-                ambiguous_count=ambiguous_cnt,
-                unresolved_count=unresolved_cnt,
-                scan_truncated=truncated,
-            ),
-            rule_errors={},
+            skipped_leading_rows=skip_leading,
+            window_start_line=win_start,
         )
 
 
@@ -1191,6 +1596,7 @@ def import_repaired_csv_to_ipc(
                 trim=import_cfg.trim_whitespace,
                 repair_strategy=repair_cfg.repair_strategy,
                 cancel=cancel,
+                build_preview_items=False,
             ):
                 counts["raw"] += consumed
                 counts["out"] += 1

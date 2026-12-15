@@ -28,6 +28,7 @@ SETTINGS_LANGUAGE_KEY: str = "ui_language"
 _LOCK = threading.RLock()
 _CURRENT_LANGUAGE: str = DEFAULT_LANGUAGE
 _CUSTOM_LOCALES_DIR: Path | None = None
+_DEFAULT_LOCALES_DIR: Path | None = None
 _CATALOG_CACHE: dict[tuple[Path, str], dict[str, str]] = {}
 
 _PREFERRED_ORDER: dict[str, int] = {"de": 0, "en": 1}
@@ -38,21 +39,27 @@ def get_locales_dir() -> Path:
 
     Supports normal source/wheel installs as well as PyInstaller frozen bundles (`sys._MEIPASS`).
     """
+    global _DEFAULT_LOCALES_DIR
     with _LOCK:
         if _CUSTOM_LOCALES_DIR is not None:
             return _CUSTOM_LOCALES_DIR
+        if _DEFAULT_LOCALES_DIR is not None:
+            return _DEFAULT_LOCALES_DIR
 
     pkg_locales = Path(__file__).resolve().parent / "locales"
     if pkg_locales.is_dir():
-        return pkg_locales
+        resolved = pkg_locales
+    else:
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            bundled = Path(meipass) / "csv_editor" / "locales"
+            resolved = bundled if bundled.is_dir() else pkg_locales
+        else:
+            resolved = pkg_locales
 
-    meipass = getattr(sys, "_MEIPASS", None)
-    if meipass:
-        bundled = Path(meipass) / "csv_editor" / "locales"
-        if bundled.is_dir():
-            return bundled
-
-    return pkg_locales
+    with _LOCK:
+        _DEFAULT_LOCALES_DIR = resolved
+    return resolved
 
 
 def set_locales_dir(path: Path | None) -> None:

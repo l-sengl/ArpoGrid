@@ -7,8 +7,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QBrush, QColor
+from PySide6.QtCore import Qt, QThreadPool, QTimer
+from PySide6.QtGui import QBrush, QCloseEvent, QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
 )
 
 from csv_editor.engine.jagged_repair import (
+    PREVIEW_CACHE_MAX_ROWS,
     AmbiguityPolicy,
     AnchorRuleKind,
     CollapseMode,
@@ -40,15 +41,24 @@ from csv_editor.engine.jagged_repair import (
     ColumnRepairRule,
     JaggedPreviewResult,
     JaggedRepairConfig,
+    RawCsvPreviewCache,
     RepairStrategy,
     anchor_rule_to_regex_pattern,
     compile_anchor_rule,
     get_anchor_date_format_presets,
     get_anchor_rule_kind_options,
+    load_raw_csv_preview_cache,
     preview_jagged_repair,
+    read_csv_preview_headers,
 )
-from csv_editor.engine.types import CsvImportConfig, excel_col_name
+from csv_editor.engine.types import CancelToken, CsvImportConfig, excel_col_name
 from csv_editor.i18n import t
+from csv_editor.ui.workers import TaskWorker
+
+PREVIEW_MIN_SCAN_ROWS = 100
+PREVIEW_MAX_SCAN_ROWS = 100_000
+PREVIEW_DEFAULT_SCAN_ROWS = 10_000
+PREVIEW_DEBOUNCE_MS = 450
 
 _BG_GREEN = QColor("#e6f4ea")
 _BG_YELLOW = QColor("#fff8e1")
@@ -98,12 +108,18 @@ class JaggedRepairDialog(QDialog):
         self._allow_empty_checks: list[QCheckBox] = []
         self._validation_labels: list[QLabel] = []
         self._last_preview: JaggedPreviewResult | None = None
+        self._raw_cache: RawCsvPreviewCache | None = None
+        self._preview_pool = QThreadPool(self)
+        self._preview_pool.setMaxThreadCount(1)
+        self._preview_generation: int = 0
+        self._active_cancel_token: CancelToken | None = None
+        self._active_workers: list[TaskWorker] = []
         self._updating_ui = False
 
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setSingleShot(True)
-        self._refresh_timer.setInterval(150)
-        self._refresh_timer.timeout.connect(self.refresh_preview)
+        self._refresh_timer.setInterval(PREVIEW_DEBOUNCE_MS)
+        self._refresh_timer.timeout.connect(self.start_async_preview)
 
         self.setWindowTitle(t("dialogs.jagged_repair.title", name=import_cfg.path.name))
         self.resize(1040, 720)
@@ -114,6 +130,10 @@ class JaggedRepairDialog(QDialog):
     @property
     def last_preview(self) -> JaggedPreviewResult | None:
         return self._last_preview
+
+    @property
+    def raw_cache(self) -> RawCsvPreviewCache | None:
+        return self._raw_cache
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -157,8 +177,26 @@ class JaggedRepairDialog(QDialog):
         opts_row.addWidget(self.ambiguity_combo)
 
         opts_row.addStretch(1)
+        opts_row.addWidget(QLabel(t("dialogs.jagged_repair.preview_rows_label"), self))
+        self.preview_rows_spin = QSpinBox(self)
+        self.preview_rows_spin.setRange(PREVIEW_MIN_SCAN_ROWS, PREVIEW_MAX_SCAN_ROWS)
+        self.preview_rows_spin.setSingleStep(1_000)
+        self.preview_rows_spin.setValue(PREVIEW_DEFAULT_SCAN_ROWS)
+        self.preview_rows_spin.setKeyboardTracking(False)
+        self.preview_rows_spin.setToolTip(t("dialogs.jagged_repair.preview_rows_tooltip"))
+        self.preview_rows_spin.valueChanged.connect(self._schedule_refresh)
+        opts_row.addWidget(self.preview_rows_spin)
+
+        opts_row.addSpacing(8)
+        self.live_preview_check = QCheckBox(t("dialogs.jagged_repair.live_preview_label"), self)
+        self.live_preview_check.setChecked(True)
+        self.live_preview_check.setToolTip(t("dialogs.jagged_repair.live_preview_tooltip"))
+        self.live_preview_check.toggled.connect(self._on_live_preview_toggled)
+        opts_row.addWidget(self.live_preview_check)
+
+        opts_row.addSpacing(8)
         self.refresh_button = QPushButton(t("dialogs.jagged_repair.refresh_btn"), self)
-        self.refresh_button.clicked.connect(self.refresh_preview)
+        self.refresh_button.clicked.connect(self.start_async_preview)
         opts_row.addWidget(self.refresh_button)
         root.addLayout(opts_row)
 
@@ -265,13 +303,12 @@ class JaggedRepairDialog(QDialog):
 
     def _init_from_file(self, initial_repair_cfg: JaggedRepairConfig | None) -> None:
         base_cfg = initial_repair_cfg or JaggedRepairConfig(joiner=self._import_cfg.delimiter)
-        initial_preview = preview_jagged_repair(
-            self._import_cfg,
-            base_cfg,
-            max_preview_problems=100,
-            max_scan_rows=10_000,
+        self._headers = list(
+            read_csv_preview_headers(
+                self._import_cfg,
+                expected_col_count=base_cfg.expected_col_count,
+            )
         )
-        self._headers = list(initial_preview.headers)
 
         self.header_info_label.setText(
             t(
@@ -300,7 +337,7 @@ class JaggedRepairDialog(QDialog):
         finally:
             self._updating_ui = False
 
-        self._apply_preview_result(initial_preview)
+        self.start_async_preview()
 
     def _populate_rules_table(self, repair_cfg: JaggedRepairConfig) -> None:
         rule_by_idx = {r.col_idx: r for r in repair_cfg.column_rules}
@@ -326,7 +363,7 @@ class JaggedRepairDialog(QDialog):
             # Col 1: Free-Text checkbox
             ft_wrap, ft_cb = _centered_checkbox(self.rules_table)
             ft_cb.setChecked(rule.is_freetext)
-            ft_cb.toggled.connect(self._schedule_refresh)
+            ft_cb.toggled.connect(self._on_freetext_toggled)
             self.rules_table.setCellWidget(col_idx, 1, ft_wrap)
             self._freetext_checks.append(ft_cb)
 
@@ -445,16 +482,23 @@ class JaggedRepairDialog(QDialog):
             lbl.setToolTip("")
         return None
 
-    def _has_col0_anchor(self) -> bool:
-        if not self._anchor_combos:
-            return False
-        kind: AnchorRuleKind = self._anchor_combos[0].currentData() or "none"
-        return kind != "none"
+    def _has_prefix_anchor_before_freetext(self) -> bool:
+        """Return True if at least one column strictly before the first free-text col has anchor."""
+        first_ft = len(self._anchor_combos)
+        for idx, cb in enumerate(self._freetext_checks):
+            if cb.isChecked():
+                first_ft = idx
+                break
+        for idx in range(first_ft):
+            kind: AnchorRuleKind = self._anchor_combos[idx].currentData() or "none"
+            if kind != "none":
+                return True
+        return False
 
     def _sync_strategy_control(self) -> None:
-        has_col0 = self._has_col0_anchor()
-        self.strategy_combo.setEnabled(has_col0)
-        if not has_col0:
+        has_prefix = self._has_prefix_anchor_before_freetext()
+        self.strategy_combo.setEnabled(has_prefix)
+        if not has_prefix:
             if self.strategy_combo.currentData() != "auto":
                 prev_upd = self._updating_ui
                 self._updating_ui = True
@@ -462,17 +506,21 @@ class JaggedRepairDialog(QDialog):
                     self.strategy_combo.setCurrentIndex(0)
                 finally:
                     self._updating_ui = prev_upd
-            hint = t("dialogs.jagged_repair.strategy_requires_col0_anchor")
+            hint = t("dialogs.jagged_repair.strategy_requires_prefix_anchor")
             self.strategy_combo.setToolTip(hint)
             self.strategy_hint_label.setText(hint)
         else:
             self.strategy_combo.setToolTip(t("dialogs.jagged_repair.strategy_tooltip"))
             self.strategy_hint_label.setText("")
 
+    def _on_freetext_toggled(self, _checked: bool) -> None:
+        self._sync_strategy_control()
+        if not self._updating_ui:
+            self._schedule_refresh()
+
     def _on_anchor_kind_changed(self, col_idx: int) -> None:
         self._sync_param_widget_for_row(col_idx)
-        if col_idx == 0:
-            self._sync_strategy_control()
+        self._sync_strategy_control()
         if not self._updating_ui:
             self._schedule_refresh()
 
@@ -481,9 +529,141 @@ class JaggedRepairDialog(QDialog):
         if not self._updating_ui:
             self._schedule_refresh()
 
+    def _on_live_preview_toggled(self, checked: bool) -> None:
+        if not checked:
+            self._refresh_timer.stop()
+        elif not self._updating_ui:
+            self.start_async_preview()
+
+    def _validate_all_rows(self) -> int:
+        error_count = 0
+        for col_idx in range(len(self._headers)):
+            if self._update_row_validation(col_idx) is not None:
+                error_count += 1
+        if self.import_button is not None:
+            self.import_button.setEnabled(error_count == 0 and len(self._headers) > 0)
+        return error_count
+
+    def _cancel_active_preview(self) -> None:
+        self._refresh_timer.stop()
+        self._preview_generation += 1
+        if self._active_cancel_token is not None:
+            self._active_cancel_token.cancel()
+            self._active_cancel_token = None
+
     def _schedule_refresh(self) -> None:
-        if not self._updating_ui:
-            self._refresh_timer.start()
+        if self._updating_ui:
+            return
+        self._validate_all_rows()
+        if not self.live_preview_check.isChecked():
+            return
+        if self._active_cancel_token is not None:
+            self._active_cancel_token.cancel()
+        self._refresh_timer.start()
+
+    def start_async_preview(self) -> None:
+        """Compute preview off the main thread with cooperative cancellation & 25k RAM cache."""
+        self._cancel_active_preview()
+        gen = self._preview_generation
+        error_count = self._validate_all_rows()
+        if error_count > 0:
+            self._apply_validation_error_summary(error_count)
+            return
+
+        cfg = self.get_repair_config()
+        max_scan = self.preview_rows_spin.value()
+        import_cfg = self._import_cfg
+        existing_cache = self._raw_cache
+
+        self.summary_label.setText(t("dialogs.jagged_repair.summary_loading", rows=max_scan))
+        self.summary_label.setStyleSheet(
+            "QLabel { font-weight: bold; color: #1c4e80; background: #e8f1fa; "
+            "padding: 5px; border-radius: 4px; }"
+        )
+
+        tok = CancelToken()
+        self._active_cancel_token = tok
+
+        def _task(
+            cancel_tok: CancelToken, _progress: object
+        ) -> tuple[RawCsvPreviewCache, JaggedPreviewResult]:
+            cache = existing_cache
+            if cache is None or (
+                cfg.expected_col_count is not None
+                and len(cache.headers) != cfg.expected_col_count
+            ):
+                cache = load_raw_csv_preview_cache(
+                    import_cfg,
+                    max_cache_rows=PREVIEW_CACHE_MAX_ROWS,
+                    expected_col_count=cfg.expected_col_count,
+                    cancel=cancel_tok,
+                )
+            res = preview_jagged_repair(
+                import_cfg,
+                cfg,
+                max_preview_problems=100,
+                max_scan_rows=max_scan,
+                cancel=cancel_tok,
+                raw_cache=cache,
+            )
+            return cache, res
+
+        worker = TaskWorker(_task, cancel_token=tok)
+        self._active_workers.append(worker)
+
+        def _cleanup() -> None:
+            if worker in self._active_workers:
+                self._active_workers.remove(worker)
+            if self._active_cancel_token is tok:
+                self._active_cancel_token = None
+
+        def _on_finished(payload: object) -> None:
+            _cleanup()
+            if not isinstance(payload, tuple) or len(payload) != 2:
+                return
+            cache, res = payload
+            if self._raw_cache is None and isinstance(cache, RawCsvPreviewCache):
+                self._raw_cache = cache
+            if gen != self._preview_generation:
+                return
+            if isinstance(res, JaggedPreviewResult):
+                self._apply_preview_result(res, error_count=0)
+
+        def _on_cancelled() -> None:
+            _cleanup()
+
+        def _on_failed(err_msg: str) -> None:
+            _cleanup()
+            if gen != self._preview_generation:
+                return
+            self.summary_label.setText(err_msg)
+            self.summary_label.setStyleSheet(
+                "QLabel { font-weight: bold; color: #b3261e; background: #fce8e6; "
+                "padding: 5px; border-radius: 4px; }"
+            )
+
+        worker.signals.finished.connect(_on_finished)
+        worker.signals.cancelled.connect(_on_cancelled)
+        worker.signals.failed.connect(_on_failed)
+        self._preview_pool.start(worker)
+
+    def _apply_validation_error_summary(self, err_cnt: int) -> None:
+        self.summary_label.setText(t("dialogs.jagged_repair.summary_errors", count=err_cnt))
+        self.summary_label.setStyleSheet(
+            "QLabel { font-weight: bold; color: #b3261e; background: #fce8e6; "
+            "padding: 5px; border-radius: 4px; }"
+        )
+        self.preview_table.setRowCount(0)
+
+    def done(self, result: int) -> None:
+        self._cancel_active_preview()
+        self._preview_pool.waitForDone(2000)
+        super().done(result)
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self._cancel_active_preview()
+        self._preview_pool.waitForDone(2000)
+        super().closeEvent(event)
 
     def _build_rule_for_row(self, col_idx: int) -> ColumnRepairRule:
         kind: AnchorRuleKind = self._anchor_combos[col_idx].currentData() or "none"
@@ -535,8 +715,7 @@ class JaggedRepairDialog(QDialog):
             if allow_empty is not None:
                 self._allow_empty_checks[col_idx].setChecked(allow_empty)
             self._sync_param_widget_for_row(col_idx)
-            if col_idx == 0:
-                self._sync_strategy_control()
+            self._sync_strategy_control()
         finally:
             self._updating_ui = False
         if refresh:
@@ -581,19 +760,25 @@ class JaggedRepairDialog(QDialog):
         )
 
     def refresh_preview(self) -> JaggedPreviewResult:
-        """Re-evaluate the streaming preview against the current rules and update the table."""
-        self._refresh_timer.stop()
-        error_count = 0
-        for col_idx in range(len(self._headers)):
-            if self._update_row_validation(col_idx) is not None:
-                error_count += 1
-
+        """Synchronously re-evaluate the preview using the 25k RAM cache (used by tests/scripts)."""
+        self._cancel_active_preview()
+        error_count = self._validate_all_rows()
         cfg = self.get_repair_config()
+        if self._raw_cache is None or (
+            cfg.expected_col_count is not None
+            and len(self._raw_cache.headers) != cfg.expected_col_count
+        ):
+            self._raw_cache = load_raw_csv_preview_cache(
+                self._import_cfg,
+                max_cache_rows=PREVIEW_CACHE_MAX_ROWS,
+                expected_col_count=cfg.expected_col_count,
+            )
         res = preview_jagged_repair(
             self._import_cfg,
             cfg,
             max_preview_problems=100,
-            max_scan_rows=10_000,
+            max_scan_rows=self.preview_rows_spin.value(),
+            raw_cache=self._raw_cache,
         )
         self._apply_preview_result(res, error_count=error_count)
         return res
@@ -608,20 +793,20 @@ class JaggedRepairDialog(QDialog):
             self.import_button.setEnabled(err_cnt == 0 and len(self._headers) > 0)
 
         if err_cnt > 0:
-            self.summary_label.setText(t("dialogs.jagged_repair.summary_errors", count=err_cnt))
-            self.summary_label.setStyleSheet(
-                "QLabel { font-weight: bold; color: #b3261e; background: #fce8e6; "
-                "padding: 5px; border-radius: 4px; }"
-            )
-            self.preview_table.setRowCount(0)
+            self._apply_validation_error_summary(err_cnt)
             return
 
         s = res.summary
-        trunc_part = (
-            t("dialogs.jagged_repair.summary_truncated", rows=s.total_raw_rows)
-            if s.scan_truncated
-            else ""
-        )
+        if s.skipped_leading_rows > 0 and s.window_start_line > 0:
+            trunc_part = t(
+                "dialogs.jagged_repair.summary_window",
+                start=s.window_start_line,
+                end=s.window_end_line,
+            )
+        elif s.scan_truncated:
+            trunc_part = t("dialogs.jagged_repair.summary_truncated", rows=s.total_raw_rows)
+        else:
+            trunc_part = ""
         self.summary_label.setText(
             t(
                 "dialogs.jagged_repair.summary_text",

@@ -192,8 +192,23 @@ def _pa_type_to_polars(arrow_type: pa.DataType) -> pl.DataType:
     return pl.String()
 
 
+_VECTORIZED_COL_THRESHOLD = 1024
+
+
 def _infer_column_type(values: list[str | None]) -> pa.DataType:
     """Infer Int64, Float64, or String for a column batch without data loss."""
+    if len(values) >= _VECTORIZED_COL_THRESHOLD:
+        s_raw = pl.Series("_c", values, dtype=pl.String)
+        if s_raw.filter(s_raw.is_not_null() & (s_raw != "")).len() == 0:
+            return pa.string()
+        s_trim = s_raw.str.strip_chars()
+        non_empty = s_trim.filter(s_trim.is_not_null() & (s_trim != ""))
+        if _can_parse_series_as_int64(non_empty):
+            return pa.int64()
+        if _can_parse_series_as_float64(non_empty):
+            return pa.float64()
+        return pa.string()
+
     saw_non_empty = False
     all_int = True
     all_float = True
@@ -237,6 +252,28 @@ def _convert_column_values(
     """Convert raw column strings to `target_type`, or return (None, widened_type)."""
     if pa.types.is_string(target_type):
         return pa.array(values, type=pa.string()), pa.string()
+
+    if len(values) >= _VECTORIZED_COL_THRESHOLD and (
+        pa.types.is_int64(target_type) or pa.types.is_float64(target_type)
+    ):
+        s_raw = pl.Series("_c", values, dtype=pl.String)
+        s_trim = s_raw.str.strip_chars()
+        non_empty = s_trim.filter(s_trim.is_not_null() & (s_trim != ""))
+        if pa.types.is_int64(target_type):
+            if _can_parse_series_as_int64(non_empty):
+                arr = s_trim.replace("", None).cast(pl.Int64, strict=False).to_arrow()
+                if isinstance(arr, pa.ChunkedArray):
+                    arr = arr.combine_chunks()
+                return arr, pa.int64()
+            if _can_parse_series_as_float64(non_empty):
+                return None, pa.float64()
+            return None, pa.string()
+        if _can_parse_series_as_float64(non_empty):
+            arr = s_trim.replace("", None).cast(pl.Float64, strict=False).to_arrow()
+            if isinstance(arr, pa.ChunkedArray):
+                arr = arr.combine_chunks()
+            return arr, pa.float64()
+        return None, pa.string()
 
     if pa.types.is_int64(target_type):
         out_int: list[int | None] = []
@@ -331,8 +368,19 @@ def _rows_to_columns(
     rows: list[list[str]],
     num_cols: int,
     trim_whitespace: bool = False,
+    *,
+    uniform_width: bool = False,
 ) -> list[list[str | None]]:
     """Transpose row-major CSV rows into column-major lists padded/capped to num_cols."""
+    if not rows or num_cols <= 0:
+        return [[] for _ in range(num_cols)]
+
+    # Fast C-level zip transpose when every row in the batch has exact width `num_cols`
+    if uniform_width or all(len(r) == num_cols for r in rows):
+        if not trim_whitespace:
+            return [list(col) for col in zip(*rows, strict=True)]
+        return [[v.strip() for v in col] for col in zip(*rows, strict=True)]
+
     cols: list[list[str | None]] = [[] for _ in range(num_cols)]
     if trim_whitespace:
         for row in rows:
