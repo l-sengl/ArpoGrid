@@ -41,7 +41,11 @@ from csv_editor.engine.exporter import (
     read_columns_for_physical_ids,
     read_row_ids_slice,
 )
-from csv_editor.engine.importer import import_row_iterator_to_ipc, open_raw_csv_rows
+from csv_editor.engine.importer import (
+    RawCsvStreamStats,
+    import_row_iterator_to_ipc,
+    open_raw_csv_rows,
+)
 from csv_editor.engine.operations import reconcile_view_after_column_drop
 from csv_editor.engine.overlay import EditOverlay, promote_oversized_columns
 from csv_editor.engine.temp_store import TempStore
@@ -1573,7 +1577,10 @@ def import_repaired_csv_to_ipc(
         "unresolved": 0,
     }
 
-    with open_raw_csv_rows(import_cfg, cancel=cancel, progress=progress) as reader:
+    stream_stats = RawCsvStreamStats()
+    with open_raw_csv_rows(
+        import_cfg, cancel=cancel, progress=progress, stream_stats=stream_stats
+    ) as reader:
         headers, next_line_no, initial_buf = _read_header_and_initial_rows(
             reader, import_cfg, repair_cfg
         )
@@ -1617,6 +1624,7 @@ def import_repaired_csv_to_ipc(
             unparsable_overlay_limit=unparsable_overlay_limit,
             diagnostics_out=diagnostics_out,
             snapshot_description=t("engine.jagged.repaired_opened", name=file_path.name),
+            stream_stats=stream_stats,
         )
 
     if summary_out is not None:

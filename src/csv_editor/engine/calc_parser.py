@@ -68,6 +68,8 @@ class CalcError(Exception):
 _UNARY_FUNC_NAMES: frozenset[str] = frozenset(
     {
         "ABS",
+        "INT",
+        "GANZZAHL",
         "LEN",
         "LÄNGE",
         "LAENGE",
@@ -80,6 +82,20 @@ _UNARY_FUNC_NAMES: frozenset[str] = frozenset(
         "KLEIN",
         "NOT",
         "NICHT",
+        "YEAR",
+        "JAHR",
+        "MONTH",
+        "MONAT",
+        "DAY",
+        "TAG",
+        "ISOWEEKNUM",
+        "KALENDERWOCHE",
+        "ISBLANK",
+        "ISTLEER",
+        "ISNUMBER",
+        "ISTZAHL",
+        "ISERROR",
+        "ISTFEHLER",
     }
 )
 

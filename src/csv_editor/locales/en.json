@@ -568,7 +568,8 @@
       "col_before": "Before",
       "col_after": "After",
       "apply_btn": "Apply to Table",
-      "expr_error": "Expression error: {error}"
+      "expr_error": "Expression error: {error}",
+      "calc_help_label": "<b>Calc Functions (EN / DE):</b> Date: TODAY/HEUTE, NOW/JETZT, YEAR/JAHR, MONTH/MONAT, DAY/TAG, WEEKDAY/WOCHENTAG, ISOWEEKNUM/KALENDERWOCHE, DATE/DATUM, DAYS/TAGE · Text: LEFT/LINKS, RIGHT/RECHTS, MID/TEIL, LEN/LÄNGE, TRIM/GLÄTTEN, UPPER/GROSS, LOWER/KLEIN, CONCAT/VERKETTEN, TEXTJOIN/TEXTVERKETTEN, FIND/FINDEN, SEARCH/SUCHEN, REPLACE/ERSETZEN, SUBSTITUTE/WECHSELN · Logic & Check: IF/WENN, IFS/WENNS, IFERROR/WENNFEHLER, AND/UND, OR/ODER, NOT/NICHT, ISBLANK/ISTLEER, ISNUMBER/ISTZAHL, ISERROR/ISTFEHLER · Math: ROUND/RUNDEN, ROUNDUP/AUFRUNDEN, ROUNDDOWN/ABRUNDEN, INT/GANZZAHL, MOD/REST, ABS · Aggregates: SUM/SUMME, AVG/MITTELWERT, MIN, MAX, COUNT/ANZAHL, COUNTA/ANZAHL2, COUNTIF/ZÄHLENWENN, SUMIF/SUMMEWENN, AVERAGEIF/MITTELWERTWENN"
     },
     "mojibake": {
       "title": "Repair Encoding / Mojibake (Anti-Mojibaker)",
@@ -734,6 +735,14 @@
       "ok_btn": "OK",
       "dont_show_again": "Do not show again (can be re-enabled in Settings)"
     },
+    "import_integrity_warning": {
+      "title": "Import Data Integrity Notice",
+      "decoding_errors": "• Decoding errors: {count:,} invalid byte sequence(s) could not be decoded with encoding '{encoding}' and were replaced with the replacement character \"\ufffd\".\n  Note: Saving (Ctrl+S) would permanently write these replacement characters to the file. Consider re-opening with a different encoding in the Import Wizard or using \"Tools → Fix Encoding (Anti-Mojibaker)\".",
+      "nul_bytes": "• NUL bytes: {count:,} embedded NUL byte(s) (\\x00) were replaced with \"\ufffd\".",
+      "unclosed_quote": "• Unclosed quote at end of file: A quotation mark ({quote_char}) was not closed before EOF; trailing lines may have been merged into a single cell.",
+      "suspicious_multiline": "• Suspiciously large multiline cell(s): {count:,} cell(s) contain more than {threshold:,} line breaks — this may indicate a missing or unescaped quote in the source file.",
+      "ok_btn": "OK"
+    },
     "collapse_overlong": {
       "title": "Collapse Cells / Overlong Rows",
       "mode_group": "Mode",
@@ -834,7 +843,10 @@
       "overwrite_locked": "Target file '{name}' could not be overwritten (it may be open in another program such as Excel or read-only): {error}",
       "start": "Exporting to {name}...",
       "progress": "Exporting ({written:,} / {total:,} rows)...",
-      "done": "Export finished ({rows:,} rows)."
+      "done": "Export finished ({rows:,} rows).",
+      "encoding_error": "Export aborted: The character {char} ({codepoint}) cannot be encoded in the selected encoding '{encoding}'. Please save the file as UTF-8 instead to prevent data loss.",
+      "row_count_mismatch": "Export aborted: Unexpected row count mismatch at offset {offset:,} (read {actual:,} rows instead of {expected:,}). The target file was left unchanged.",
+      "total_row_mismatch": "Export aborted: Incomplete export (wrote {actual:,} rows instead of {expected:,}). The target file was left unchanged."
     },
     "overlay": {
       "materializing": "Materializing column '{name}' ({pct} %)..."
@@ -927,6 +939,7 @@
       "err_invalid_value": "Invalid value or data type.",
       "err_invalid_args": "Invalid number of arguments for {name}.",
       "err_invalid_num": "Numeric overflow or invalid result.",
+      "err_na": "No matching value found (#N/A).",
       "blocked_python_symbol": "For security reasons, '{symbol}' is not permitted in Python/Polars expressions."
     },
     "operations": {

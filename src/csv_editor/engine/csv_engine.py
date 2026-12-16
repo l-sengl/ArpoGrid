@@ -432,6 +432,15 @@ class CsvEngine:
                 snapshot, cur_formulas, self._temp_store, start_visual_row, count, col_ids
             )
 
+    def fetch_page_with_formulas(
+        self, start_visual_row: int, count: int, col_ids: list[str] | None = None
+    ) -> tuple[dict[str, list[Any]], dict[tuple[int, str], str]]:
+        """Atomically fetch visual-row values and cached Calc formulas under one snapshot pin."""
+        with self._pin_snapshot_with_formulas() as (snap, ov, forms):
+            return _arrow_utils.fetch_page_with_formulas_from_snapshot(
+                snap, ov, forms, self._temp_store, start_visual_row, count, col_ids
+            )
+
     def get_cell_formula(self, visual_row: int, col_id: str) -> str | None:
         """Return the session-cached formula string (e.g. '=B2*1.19') if entered in this session."""
         with self._try_pin_snapshot_with_formulas() as pinned:
@@ -1134,9 +1143,7 @@ class CsvEngine:
             if res is None:
                 return snap, None
             tpl, new_ov, new_f, preview = res
-            return (
-                self._commit_with_overlay(
-                    tpl, source_snapshot=snap, overlay=new_ov, formulas=new_f
-                ),
-                preview,
+            committed = self._commit_with_overlay(
+                tpl, source_snapshot=snap, overlay=new_ov, formulas=new_f
             )
+            return committed, preview

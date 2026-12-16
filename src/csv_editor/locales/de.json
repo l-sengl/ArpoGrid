@@ -568,7 +568,8 @@
       "col_before": "Vorher",
       "col_after": "Nachher",
       "apply_btn": "Auf Tabelle anwenden",
-      "expr_error": "Fehler im Ausdruck: {error}"
+      "expr_error": "Fehler im Ausdruck: {error}",
+      "calc_help_label": "<b>Calc-Funktionen (DE / EN):</b> Datum: HEUTE/TODAY, JETZT/NOW, JAHR/YEAR, MONAT/MONTH, TAG/DAY, WOCHENTAG/WEEKDAY, KALENDERWOCHE/ISOWEEKNUM, DATUM/DATE, TAGE/DAYS · Text: LINKS/LEFT, RECHTS/RIGHT, TEIL/MID, LÄNGE/LEN, GLÄTTEN/TRIM, GROSS/UPPER, KLEIN/LOWER, VERKETTEN/CONCAT, TEXTVERKETTEN/TEXTJOIN, FINDEN/FIND, SUCHEN/SEARCH, ERSETZEN/REPLACE, WECHSELN/SUBSTITUTE · Logik & Prüfung: WENN/IF, WENNS/IFS, WENNFEHLER/IFERROR, UND/AND, ODER/OR, NICHT/NOT, ISTLEER/ISBLANK, ISTZAHL/ISNUMBER, ISTFEHLER/ISERROR · Mathe: RUNDEN/ROUND, AUFRUNDEN/ROUNDUP, ABRUNDEN/ROUNDDOWN, GANZZAHL/INT, REST/MOD, ABS · Aggregate: SUMME/SUM, MITTELWERT/AVG, MIN, MAX, ANZAHL/COUNT, ANZAHL2/COUNTA, ZÄHLENWENN/COUNTIF, SUMMEWENN/SUMIF, MITTELWERTWENN/AVERAGEIF"
     },
     "mojibake": {
       "title": "Encoding / Mojibake reparieren (Anti-Mojibaker)",
@@ -734,6 +735,14 @@
       "ok_btn": "OK",
       "dont_show_again": "Nicht wieder anzeigen (in Einstellungen wieder aktivierbar)"
     },
+    "import_integrity_warning": {
+      "title": "Hinweise zur Datenintegrität beim Import",
+      "decoding_errors": "• Dekodierfehler: {count:,} ungültige Byte-Sequenz(en) konnten mit dem Zeichensatz '{encoding}' nicht gelesen werden und wurden durch das Ersatzzeichen „\ufffd“ ersetzt.\n  Hinweis: Beim Speichern (Strg+S) würden diese Ersatzzeichen dauerhaft in die Datei geschrieben. Prüfen Sie ggf. einen anderen Zeichensatz im Import-Assistenten oder nutzen Sie „Werkzeuge → Encoding reparieren (Anti-Mojibaker)“.",
+      "nul_bytes": "• NUL-Bytes: {count:,} eingebettete(s) NUL-Byte(s) (\\x00) wurden durch „\ufffd“ ersetzt.",
+      "unclosed_quote": "• Offenes Anführungszeichen am Dateiende: Ein Anführungszeichen ({quote_char}) wurde vor dem Dateiende nicht geschlossen; nachfolgende Zeilen wurden möglicherweise in einer einzigen Zelle zusammengefasst.",
+      "suspicious_multiline": "• Verdächtig große mehrzeilige Zelle(n): {count:,} Zelle(n) enthalten mehr als {threshold:,} Zeilenumbrüche — dies kann auf ein fehlendes oder nicht maskiertes Anführungszeichen in der Quelldatei hinweisen.",
+      "ok_btn": "OK"
+    },
     "collapse_overlong": {
       "title": "Zellen / Überlange Zeilen einkürzen",
       "mode_group": "Modus",
@@ -834,7 +843,10 @@
       "overwrite_locked": "Zieldatei '{name}' konnte nicht überschrieben werden (möglicherweise in einem anderen Programm wie Excel geöffnet oder schreibgeschützt): {error}",
       "start": "Exportiere nach {name}...",
       "progress": "Exportiere ({written:,} / {total:,} Zeilen)...",
-      "done": "Export abgeschlossen ({rows:,} Zeilen)."
+      "done": "Export abgeschlossen ({rows:,} Zeilen).",
+      "encoding_error": "Export abgebrochen: Das Zeichen {char} ({codepoint}) kann im gewählten Zeichensatz '{encoding}' nicht dargestellt werden. Speichern Sie die Datei stattdessen als UTF-8, um Datenverlust zu vermeiden.",
+      "row_count_mismatch": "Export abgebrochen: Unerwarteter Zeilen-Versatz ab Zeile {offset:,} ({actual:,} statt {expected:,} Zeilen gelesen). Die Zieldatei wurde nicht verändert.",
+      "total_row_mismatch": "Export abgebrochen: Unvollständiger Export ({actual:,} statt {expected:,} Zeilen geschrieben). Die Zieldatei wurde nicht verändert."
     },
     "overlay": {
       "materializing": "Materialisiere Spalte '{name}' ({pct} %)..."
@@ -927,6 +939,7 @@
       "err_invalid_value": "Ungültiger Wert oder Datentyp.",
       "err_invalid_args": "Ungültige Argumentanzahl für {name}.",
       "err_invalid_num": "Numerischer Überlauf oder ungültiges Ergebnis.",
+      "err_na": "Kein passender Wert gefunden (#N/A).",
       "blocked_python_symbol": "Aus Sicherheitsgründen ist '{symbol}' in Python-/Polars-Ausdrücken nicht erlaubt."
     },
     "operations": {

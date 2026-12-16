@@ -68,6 +68,7 @@ from csv_editor.engine.importers import SPREADSHEET_EXTENSIONS, is_non_csv_sourc
 from csv_editor.engine.jagged_repair import JaggedRepairConfig, JaggedRepairSummary
 from csv_editor.engine.recipe import Recipe, RecipeRunner
 from csv_editor.engine.types import (
+    SUSPICIOUS_MULTILINE_NEWLINE_THRESHOLD,
     CancelToken,
     ConcreteLineTerminator,
     CsvExportConfig,
@@ -1626,6 +1627,8 @@ class MainWindow(QMainWindow):
                 5000,
             )
             diag = self._engine.last_import_diagnostics
+            if diag.has_decoding_errors or diag.has_quote_anomalies:
+                self._show_import_integrity_warning(cfg, diag)
             if diag.has_jagged_rows and self._user_config.warn_jagged_rows_on_import:
                 self._show_jagged_rows_warning(cfg, diag, open_mode=resolved_mode)
 
@@ -1640,6 +1643,54 @@ class MainWindow(QMainWindow):
             on_failed=lambda _err: self._restore_previous_lock_state(*prev_lock),
         )
         return True
+
+    def _show_import_integrity_warning(
+        self,
+        cfg: CsvImportConfig,
+        diag: ImportDiagnostics,
+    ) -> None:
+        """Display localized warning for decoding replacements or conservative quote anomalies."""
+        lines: list[str] = []
+        if diag.decoding_error_count > 0:
+            lines.append(
+                t(
+                    "dialogs.import_integrity_warning.decoding_errors",
+                    count=diag.decoding_error_count,
+                    encoding=cfg.encoding,
+                )
+            )
+        if diag.nul_byte_count > 0 and (
+            diag.decoding_error_count > 0 or diag.has_quote_anomalies
+        ):
+            lines.append(
+                t("dialogs.import_integrity_warning.nul_bytes", count=diag.nul_byte_count)
+            )
+        if diag.unclosed_quote_at_eof:
+            lines.append(
+                t(
+                    "dialogs.import_integrity_warning.unclosed_quote",
+                    quote_char=cfg.quote_char or '"',
+                )
+            )
+        if diag.suspicious_multiline_cell_count > 0:
+            lines.append(
+                t(
+                    "dialogs.import_integrity_warning.suspicious_multiline",
+                    count=diag.suspicious_multiline_cell_count,
+                    threshold=SUSPICIOUS_MULTILINE_NEWLINE_THRESHOLD,
+                )
+            )
+        if not lines:
+            return
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(t("dialogs.import_integrity_warning.title"))
+        box.setText("\n\n".join(lines))
+        btn_ok = box.addButton(
+            t("dialogs.import_integrity_warning.ok_btn"), QMessageBox.ButtonRole.AcceptRole
+        )
+        box.setDefaultButton(btn_ok)
+        box.exec()
 
     def _show_jagged_rows_warning(
         self,
@@ -1766,6 +1817,9 @@ class MainWindow(QMainWindow):
                 ),
                 8000,
             )
+            diag = self._engine.last_import_diagnostics
+            if diag.has_decoding_errors or diag.has_quote_anomalies:
+                self._show_import_integrity_warning(cfg, diag)
 
         self._run_background_task(
             title=t("tasks.jagged_import_title"),

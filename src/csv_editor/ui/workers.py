@@ -6,7 +6,7 @@ No `pyarrow` imports and no blocking file I/O on the Qt main thread are permitte
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from typing import Any
 
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
@@ -181,9 +181,9 @@ class _PageFetchRunnable(QRunnable):
     def run(self) -> None:
         try:
             start_row = self._page_idx * self._page_size
-            data = self._engine.fetch_page(start_row, self._page_size)
-            formulas = self._engine.fetch_page_formulas(start_row, self._page_size)
-            payload: object = (data, formulas)
+            payload: object = self._engine.fetch_page_with_formulas(
+                start_row, self._page_size
+            )
         except Exception:  # noqa: BLE001
             # Engine may have been reset or closed while fetch was queued
             payload = None
@@ -212,6 +212,7 @@ class DebouncedPageFetcher(QObject):
         self._generation = 0
         self._pending_page: int | None = None
         self._pending_max_page: int = 0
+        self._cached_hint: Collection[int] | None = None
         self._last_target_page: int | None = None
         self._in_flight: set[tuple[int, int]] = set()
         self._active_signals: set[_PageFetchSignals] = set()
@@ -224,6 +225,7 @@ class DebouncedPageFetcher(QObject):
         """Invalidate any pending or in-flight fetches from older model snapshots."""
         self._generation = generation
         self._pending_page = None
+        self._cached_hint = None
         self._last_target_page = None
         self._timer.stop()
 
@@ -232,10 +234,16 @@ class DebouncedPageFetcher(QObject):
         page_idx: int,
         generation: int,
         max_page: int,
-        cached_pages: set[int] | None = None,
+        cached_pages: Collection[int] | None = None,
     ) -> None:
         """Queue a LIFO page fetch (latest requested page wins)."""
         if generation != self._generation or page_idx < 0 or page_idx > max_page:
+            return
+        if (
+            self._debounce_ms > 0
+            and self._pending_page == page_idx
+            and self._timer.isActive()
+        ):
             return
         self._pending_page = page_idx
         self._pending_max_page = max_page
@@ -251,7 +259,7 @@ class DebouncedPageFetcher(QObject):
         target = self._pending_page
         max_page = self._pending_max_page
         generation = self._generation
-        cached_hint = getattr(self, "_cached_hint", None) or set()
+        cached_hint: Collection[int] = self._cached_hint if self._cached_hint is not None else ()
         self._pending_page = None
 
         # Choose adjacent prefetch page based on scroll direction (default: next page)

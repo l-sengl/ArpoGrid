@@ -9,6 +9,7 @@ Designed for 1M-10M+ rows at 60 FPS:
 
 from __future__ import annotations
 
+import functools
 import math
 import re
 from collections import OrderedDict
@@ -62,6 +63,7 @@ _DATE_VALUE_RE = re.compile(
 )
 
 
+@functools.lru_cache(maxsize=4096)
 def _is_recognized_date_text(val: str) -> bool:
     """Return True if a non-empty string matches a recognized date/datetime display pattern."""
     s = val.strip()
@@ -413,7 +415,7 @@ class VirtualCsvTableModel(QAbstractTableModel):
 
         # Kick off an immediate fetch of page 0 so the initial viewport populates right away
         if self._row_count > 0 and self._col_count > 0:
-            self._fetcher.request_page(0, self._generation, self._max_page, set())
+            self._fetcher.request_page(0, self._generation, self._max_page, self._page_cache.keys())
 
     def apply_snapshot(self, snapshot: TableSnapshot | None) -> None:
         """Update the model to `snapshot`, preserving selection when structure is unchanged."""
@@ -483,7 +485,7 @@ class VirtualCsvTableModel(QAbstractTableModel):
                     Qt.ItemDataRole.TextAlignmentRole,
                 ],
             )
-            self._fetcher.request_page(0, self._generation, self._max_page, set())
+            self._fetcher.request_page(0, self._generation, self._max_page, self._page_cache.keys())
 
     def rowCount(
         self,
@@ -654,7 +656,7 @@ class VirtualCsvTableModel(QAbstractTableModel):
             page_idx,
             self._generation,
             self._max_page,
-            set(self._page_cache.keys()),
+            self._page_cache.keys(),
         )
         return ""
 

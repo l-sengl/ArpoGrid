@@ -33,6 +33,9 @@ MAX_UNDO_STEPS: int = 25
 # Physical row IDs with bit 31 set (>= 2^31) represent manually inserted rows stored in EditOverlay.
 INSERTED_ROW_BIT: int = 1 << 31
 
+# High conservative threshold of line breaks in a single CSV cell before flagging a quote anomaly.
+SUSPICIOUS_MULTILINE_NEWLINE_THRESHOLD: int = 100
+
 ProgressCallback = Callable[[int, str], None]
 LineTerminatorOption = Literal["auto", "\r\n", "\n", "\r"]
 ConcreteLineTerminator = Literal["\r\n", "\n", "\r"]
@@ -179,6 +182,7 @@ class CsvExportConfig:
     quote_char: str = '"'
     line_terminator: ConcreteLineTerminator = "\r\n"
     include_header: bool = True
+    strict_encoding: bool = True
 
 
 @dataclass(slots=True)
@@ -261,12 +265,16 @@ MemoryMode = Literal["eco", "auto", "turbo"]
 
 @dataclass(frozen=True, slots=True)
 class ImportDiagnostics:
-    """Diagnostics captured during CSV import regarding jagged row widths."""
+    """Diagnostics captured during CSV import regarding jagged rows, decoding, and quotes."""
 
     header_col_count: int = 0
     max_col_count: int = 0
     too_long_row_count: int = 0
     too_short_row_count: int = 0
+    decoding_error_count: int = 0
+    nul_byte_count: int = 0
+    unclosed_quote_at_eof: bool = False
+    suspicious_multiline_cell_count: int = 0
 
     @property
     def jagged_row_count(self) -> int:
@@ -275,6 +283,14 @@ class ImportDiagnostics:
     @property
     def has_jagged_rows(self) -> bool:
         return self.jagged_row_count > 0
+
+    @property
+    def has_decoding_errors(self) -> bool:
+        return self.decoding_error_count > 0
+
+    @property
+    def has_quote_anomalies(self) -> bool:
+        return self.unclosed_quote_at_eof or self.suspicious_multiline_cell_count > 0
 
 
 @dataclass(frozen=True, slots=True)

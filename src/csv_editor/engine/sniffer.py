@@ -12,7 +12,7 @@ import io
 import re
 import sys
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 from charset_normalizer import from_bytes as cn_from_bytes
@@ -263,17 +263,21 @@ def _parse_csv_record(record: str, delimiter: str, quote_char: str | None) -> li
     return fields
 
 
-def _record_ends_in_quotes(record: str, delimiter: str, quote_char: str) -> bool:
-    """Return True if `record` ends inside an unclosed quoted field."""
-    in_quotes = False
-    at_field_start = True
-    n = len(record)
+def advance_quote_state(
+    text: str,
+    delimiter: str,
+    quote_char: str,
+    in_quotes: bool = False,
+    at_field_start: bool = True,
+) -> tuple[bool, bool]:
+    """Advance RFC-4180 quote state across `text`, returning `(in_quotes, at_field_start)`."""
+    n = len(text)
     i = 0
     while i < n:
-        ch = record[i]
+        ch = text[i]
         if in_quotes:
             if ch == quote_char:
-                if i + 1 < n and record[i + 1] == quote_char:
+                if i + 1 < n and text[i + 1] == quote_char:
                     i += 2
                     continue
                 in_quotes = False
@@ -282,11 +286,17 @@ def _record_ends_in_quotes(record: str, delimiter: str, quote_char: str) -> bool
             if at_field_start and ch == quote_char:
                 in_quotes = True
                 at_field_start = False
-            elif ch == delimiter:
+            elif ch == delimiter or ch == "\n" or ch == "\r":
                 at_field_start = True
             else:
                 at_field_start = False
         i += 1
+    return in_quotes, at_field_start
+
+
+def _record_ends_in_quotes(record: str, delimiter: str, quote_char: str) -> bool:
+    """Return True if `record` ends inside an unclosed quoted field."""
+    in_quotes, _ = advance_quote_state(record, delimiter, quote_char)
     return in_quotes
 
 
@@ -296,6 +306,8 @@ def iter_csv_rows_explicit_eol(
     quote_char: str | None,
     line_terminator: str,
     cancel: CancelToken | None = None,
+    *,
+    on_unclosed_quote: Callable[[], None] | None = None,
 ) -> Iterator[list[str]]:
     """Stream-parse CSV rows splitting strictly on `line_terminator` (e.g. '\\r', '\\n', '\\r\\n').
 
@@ -347,8 +359,20 @@ def iter_csv_rows_explicit_eol(
     # Flush remaining tail at EOF
     if pending_record is not None:
         tail = pending_record + (line_terminator + buf if buf else "")
+        if (
+            on_unclosed_quote is not None
+            and quote_char is not None
+            and _record_ends_in_quotes(tail, delimiter, quote_char)
+        ):
+            on_unclosed_quote()
         yield _parse_csv_record(tail, delimiter, quote_char)
     elif buf:
+        if (
+            on_unclosed_quote is not None
+            and quote_char is not None
+            and _record_ends_in_quotes(buf, delimiter, quote_char)
+        ):
+            on_unclosed_quote()
         yield _parse_csv_record(buf, delimiter, quote_char)
 
 

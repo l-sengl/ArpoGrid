@@ -64,7 +64,7 @@ class PythonCalcDialog(QDialog):
             if self.mode_combo.itemData(idx) == initial_mode:
                 self.mode_combo.setCurrentIndex(idx)
                 break
-        self.mode_combo.currentIndexChanged.connect(self._schedule_preview)
+        self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
 
         self.expr_edit = QLineEdit(self)
         self.expr_edit.setText(initial_expr)
@@ -74,6 +74,18 @@ class PythonCalcDialog(QDialog):
         form.addRow(t("dialogs.python_calc.mode_label"), self.mode_combo)
         form.addRow(t("dialogs.python_calc.expr_label"), self.expr_edit)
         root.addLayout(form)
+
+        # Compact Calc function quick-reference (visible when Calc mode is active)
+        self.calc_help_label = QLabel(t("dialogs.python_calc.calc_help_label"), self)
+        self.calc_help_label.setWordWrap(True)
+        self.calc_help_label.setTextFormat(Qt.TextFormat.RichText)
+        self.calc_help_label.setStyleSheet(
+            "QLabel { font-size: 11px; color: palette(window-text); "
+            "background-color: palette(alternate-base); border: 1px solid palette(mid); "
+            "border-radius: 3px; padding: 5px 7px; }"
+        )
+        self.calc_help_label.setVisible(self.mode_combo.currentData() == "calc")
+        root.addWidget(self.calc_help_label)
 
         # --- Target column choice ---
         target_row = QHBoxLayout()
@@ -154,6 +166,10 @@ class PythonCalcDialog(QDialog):
     def _on_target_toggled(self, new_checked: bool) -> None:
         self.new_col_name_edit.setEnabled(new_checked)
         self.overwrite_combo.setEnabled(not new_checked)
+        self._schedule_preview()
+
+    def _on_mode_changed(self, *_args: object) -> None:
+        self.calc_help_label.setVisible(self.mode_combo.currentData() == "calc")
         self._schedule_preview()
 
     def _schedule_preview(self, *_args: object) -> None:

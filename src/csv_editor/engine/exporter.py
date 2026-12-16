@@ -891,6 +891,37 @@ def _atomic_replace_with_retry(
     ) from last_exc
 
 
+class ExportEncodingError(UnicodeEncodeError):
+    """Raised when strict CSV export encounters characters unrepresentable in target encoding."""
+
+    def __init__(self, orig: UnicodeEncodeError, message: str) -> None:
+        super().__init__(
+            orig.encoding,
+            orig.object,
+            orig.start,
+            orig.end,
+            orig.reason,
+        )
+        self.localized_message = message
+
+    def __str__(self) -> str:
+        return self.localized_message
+
+
+def _format_encoding_error(exc: UnicodeEncodeError, target_encoding: str) -> ExportEncodingError:
+    bad_slice = exc.object[exc.start : exc.end]
+    first_char = bad_slice[:1] if bad_slice else "?"
+    codepoint = f"U+{ord(first_char):04X}"
+    char_repr = repr(first_char)
+    msg = t(
+        "engine.exporter.encoding_error",
+        char=char_repr,
+        codepoint=codepoint,
+        encoding=target_encoding,
+    )
+    return ExportEncodingError(exc, msg)
+
+
 def export_snapshot_to_csv(
     snapshot: TableSnapshot,
     cfg: CsvExportConfig,
@@ -931,88 +962,109 @@ def export_snapshot_to_csv(
 
     progress(0, t("engine.exporter.start", name=out_path.name))
 
+    error_policy = "strict" if cfg.strict_encoding else "replace"
+    written_rows = 0
+
     try:
-        with open(
-            tmp_path,
-            mode="w",
-            encoding=cfg.encoding,
-            errors="replace",
-            newline="",
-        ) as fh:
-            if cfg.quote_char:
-                writer = csv.writer(
-                    fh,
-                    delimiter=cfg.delimiter,
-                    quotechar=cfg.quote_char,
-                    quoting=csv.QUOTE_MINIMAL,
-                    lineterminator=cfg.line_terminator,
-                )
-            else:
-                writer = csv.writer(
-                    fh,
-                    delimiter=cfg.delimiter,
-                    quoting=csv.QUOTE_NONE,
-                    escapechar="\\",
-                    lineterminator=cfg.line_terminator,
-                )
+        try:
+            with open(
+                tmp_path,
+                mode="w",
+                encoding=cfg.encoding,
+                errors=error_policy,
+                newline="",
+            ) as fh:
+                if cfg.quote_char:
+                    writer = csv.writer(
+                        fh,
+                        delimiter=cfg.delimiter,
+                        quotechar=cfg.quote_char,
+                        quoting=csv.QUOTE_MINIMAL,
+                        lineterminator=cfg.line_terminator,
+                    )
+                else:
+                    writer = csv.writer(
+                        fh,
+                        delimiter=cfg.delimiter,
+                        quoting=csv.QUOTE_NONE,
+                        escapechar="\\",
+                        lineterminator=cfg.line_terminator,
+                    )
 
-            if cfg.include_header:
-                writer.writerow([col.name for col in columns])
+                if cfg.include_header:
+                    writer.writerow([col.name for col in columns])
 
-            written_rows = 0
-            while written_rows < total_rows:
-                if cancel is not None:
-                    cancel.raise_if_cancelled()
+                while written_rows < total_rows:
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
 
-                chunk_len = min(batch_size, total_rows - written_rows)
-                if row_ids_path is not None:
-                    phys_ids: Sequence[int] = read_row_ids_slice(
-                        row_ids_path,
-                        written_rows,
-                        chunk_len,
+                    chunk_len = min(batch_size, total_rows - written_rows)
+                    if row_ids_path is not None:
+                        phys_ids: Sequence[int] = read_row_ids_slice(
+                            row_ids_path,
+                            written_rows,
+                            chunk_len,
+                            temp_store,
+                        )
+                    else:
+                        phys_ids = range(written_rows, written_rows + chunk_len)
+
+                    actual_chunk = len(phys_ids)
+                    if actual_chunk != chunk_len:
+                        raise RuntimeError(
+                            t(
+                                "engine.exporter.row_count_mismatch",
+                                expected=chunk_len,
+                                actual=actual_chunk,
+                                offset=written_rows,
+                            )
+                        )
+
+                    col_data = read_columns_for_physical_ids(
+                        columns,
+                        phys_ids,
                         temp_store,
+                        overlay=overlay,
+                        use_cache=False,
                     )
-                else:
-                    phys_ids = range(written_rows, written_rows + chunk_len)
+                    ordered_cols = [col_data[cid] for cid in col_ids]
 
-                col_data = read_columns_for_physical_ids(
-                    columns,
-                    phys_ids,
-                    temp_store,
-                    overlay=overlay,
-                    use_cache=False,
-                )
-                ordered_cols = [col_data[cid] for cid in col_ids]
-                actual_chunk = len(phys_ids)
+                    if ordered_cols:
+                        rows_iter = (
+                            [_format_csv_cell(col_vals[i]) for col_vals in ordered_cols]
+                            for i in range(actual_chunk)
+                        )
+                        writer.writerows(rows_iter)
+                    else:
+                        writer.writerows([] for _ in range(actual_chunk))
 
-                if ordered_cols:
-                    rows_iter = (
-                        [_format_csv_cell(col_vals[i]) for col_vals in ordered_cols]
-                        for i in range(actual_chunk)
+                    written_rows += actual_chunk
+                    pct = (
+                        min(99, int((written_rows * 100) // total_rows))
+                        if total_rows > 0
+                        else 99
                     )
-                    writer.writerows(rows_iter)
-                else:
-                    writer.writerows([] for _ in range(actual_chunk))
+                    progress(
+                        pct,
+                        t("engine.exporter.progress", written=written_rows, total=total_rows),
+                    )
 
-                written_rows += actual_chunk
-                pct = (
-                    min(99, int((written_rows * 100) // total_rows))
-                    if total_rows > 0
-                    else 99
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
+        except UnicodeEncodeError as exc:
+            raise _format_encoding_error(exc, cfg.encoding) from exc
+
+        if written_rows != total_rows:
+            raise RuntimeError(
+                t(
+                    "engine.exporter.total_row_mismatch",
+                    expected=total_rows,
+                    actual=written_rows,
                 )
-                progress(
-                    pct,
-                    t("engine.exporter.progress", written=written_rows, total=total_rows),
-                )
-
-                if actual_chunk == 0:
-                    break
-
-            fh.flush()
-            try:
-                os.fsync(fh.fileno())
-            except OSError:
-                pass
+            )
 
         if cancel is not None:
             cancel.raise_if_cancelled()

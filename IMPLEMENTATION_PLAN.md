@@ -2262,6 +2262,161 @@ Aufgabe – Behebe Phase 34b (Bug `Unknown filter column id` beim Löschen gefil
 
 ---
 
+### Phase 34c (Viewport-Performance & Konsistenz-Feinschliff, ~1–1,5 h): Redundante Timer-Starts vermeiden, atomarer Page+Formel-Fetch & Profiling-Check Datums-Ausrichtung
+
+* **Motivation & Ausgangslage:**
+  * Drei gezielte Mikro-Optimierungen im Viewport-/Scrolling-Pfad (`table_model.py`, `workers.py`, `csv_engine.py`, `_arrow_utils.py`), die bei großflächigem Scrollen und gefilterten/sortierten Tabellen mit Calc-Formeln überflüssige Main-Thread- und Engine-Arbeit einsparen — ohne neue Abhängigkeiten und bei 100 % unveränderten bestehenden Verträgen.
+
+* **Lösungsdesign & Teilpakete:**
+  1. **A – Wiederholte Debounce-Timer-Starts & `set`-Allokationen bei Cache-Miss vermeiden (`src/csv_editor/ui/workers.py`, `src/csv_editor/ui/table_model.py`):**
+     * Aktuell ruft `VirtualCsvTableModel.data()` bei jedem einzelnen Zell-Cache-Miss im sichtbaren Bereich `self._fetcher.request_page(page_idx, ..., set(self._page_cache.keys()))` auf (z. B. 40 Zeilen × 15 Spalten = ~600× pro Paint), was sowohl 600× ein neues `set` erzeugt als auch `self._timer.start(self._debounce_ms)` 600× neu startet.
+     * In `DebouncedPageFetcher.request_page()`: Wenn `self._pending_page == page_idx and self._timer.isActive()`, sofort zurückkehren (Timer läuft weiter ohne Reset). Bei einer **anderen** `page_idx` bleibt das bisherige LIFO-Verhalten vollständig erhalten (`_pending_page` aktualisieren + Timer neu starten).
+     * In `table_model.py`: Unnötige per-Zelle-Kopie `set(self._page_cache.keys())` vermeiden (z. B. erst bei Bedarf oder als leichte `Collection[int]`-Referenz übergeben).
+  2. **B – Atomarer Page- + Formel-Fetch ohne doppeltes Row-ID-Lesen (`src/csv_editor/engine/_arrow_utils.py`, `src/csv_editor/engine/csv_engine.py`, `src/csv_editor/ui/workers.py`):**
+     * Aktuell ruft `_PageFetchRunnable.run()` nacheinander `fetch_page()` und `fetch_page_formulas()` auf. Das erwirbt zwei getrennte Snapshot-Pins und liest bei vorhandenen Calc-Formeln + aktivem Filter/Sort/Delete (`row_ids_path is not None`) denselben `read_row_ids_slice(...)` zweimal aus der Arrow-Datei.
+     * Rein additiv (ohne bestehende `fetch_page` / `fetch_page_formulas` zu verändern oder umzubenennen!): Neue gemeinsame Methode `CsvEngine.fetch_page_with_formulas(start_visual_row, count, col_ids=None) -> tuple[dict[str, list[Any]], dict[tuple[int, str], str]]` bzw. `fetch_page_with_formulas_from_snapshot(...)` in `_arrow_utils.py`.
+     * Pinnt Snapshot + Overlay + Formeln **einmal atomar**, löst `phys_ids` genau einmal auf und nutzt sie für Daten und Formeln gemeinsam (garantierte Snapshot-Konsistenz + weniger Lock-Contention + halbierte Row-ID-I/O bei gefilterten Tabellen mit Formeln).
+     * `_PageFetchRunnable.run()` auf die neue gemeinsame Methode umstellen.
+  3. **C – Datums-Regex in `TextAlignmentRole` nur nach Profiling anfassen (`src/csv_editor/ui/table_model.py`, Zeilen 590–616):**
+     * `_is_recognized_date_text(val)` wird beim Rendern nur für Spalten mit `col.is_date == True` und nicht-leere Strings im sichtbaren Viewport aufgerufen (~50–150 Zellen/Frame).
+     * **Zuerst kurz profilieren** (z. B. 10.000 `TextAlignmentRole`-Abrufe auf einer Datums-Spalte). Nur falls messbar relevant: statt eines invalidierungsanfälligen Per-Page-Alignment-Caches bevorzugt ein einfaches `@functools.lru_cache(maxsize=4096)` direkt auf `_is_recognized_date_text` (edit-sicher, minimaler Speicher, 1 Zeile Code).
+
+* **Akzeptanzkriterien:**
+  1. Wiederholte `request_page()`-Aufrufe für dieselbe ausstehende `page_idx` starten den Debounce-Timer nicht erneut; ein Wechsel auf eine andere `page_idx` behält das LIFO-Verhalten exakt bei.
+  2. `_PageFetchRunnable` lädt Daten und Formeln über einen einzigen atomaren Snapshot-Pin (`fetch_page_with_formulas`), sodass bei aktivem Filter/Sort + Formeln `read_row_ids_slice` pro Seite nur noch 1× aufgerufen wird.
+  3. Bestehende öffentliche Signaturen `fetch_page` und `fetch_page_formulas` bleiben unverändert (`engine/` `PySide6`-frei, `ui/` `pyarrow`-frei).
+  4. Punkt C wurde kurz profiliert und entweder begründet unverändert gelassen oder sauber via `lru_cache` optimiert (kein komplexer Cache ohne Messbefund).
+  5. Neue Unit-Tests (Timer-Coalescing + LIFO-Erhalt, einmaliger `read_row_ids_slice`-Aufruf & Snapshot-Konsistenz bei `fetch_page_with_formulas`) sowie `pytest` und `ruff check .` laufen grün.
+
+#### Copy-Paste-Prompt für Phase 34c (Viewport-Performance & Konsistenz-Feinschliff)
+```text
+Kontext: Lies zuerst `AGENTS.md` und `IMPLEMENTATION_PLAN.md` (Abschnitt 5, Phase 34c) sowie `src/csv_editor/ui/table_model.py`, `src/csv_editor/ui/workers.py`, `src/csv_editor/engine/csv_engine.py` und `src/csv_editor/engine/_arrow_utils.py`.
+WICHTIG: Benenne KEINE bestehenden öffentlichen Klassen, Felder oder Methodensignaturen in `types.py` oder `csv_engine.py` um (`fetch_page` und `fetch_page_formulas` unverändert beibehalten; nur neue additive Methode ergänzen)! Halte `engine/` `PySide6`-frei und `ui/` `pyarrow`-frei.
+
+Aufgabe – Implementiere Phase 34c (Viewport-Timer-Coalescing, atomarer Page+Formel-Fetch & Profiling-Check):
+
+1. Timer-Coalescing (`src/csv_editor/ui/workers.py`, `src/csv_editor/ui/table_model.py`):
+   - Vermeide in `DebouncedPageFetcher.request_page()` redundante `self._timer.start(...)`-Aufrufe, wenn `self._pending_page == page_idx and self._timer.isActive()`. Bewahre das LIFO-Verhalten für jede andere `page_idx`.
+   - Vermeide in `VirtualCsvTableModel.data()` unnötiges `set(self._page_cache.keys())`-Kopieren bei jedem einzelnen Zell-Cache-Miss.
+
+2. Atomarer Page+Formel-Fetch (`_arrow_utils.py`, `csv_engine.py`, `workers.py`):
+   - Ergänze `fetch_page_with_formulas_from_snapshot(...)` in `_arrow_utils.py` und `CsvEngine.fetch_page_with_formulas(...)`, die Snapshot, Overlay und Formeln einmal atomar pinnen und `read_row_ids_slice(...)` pro Seite höchstens einmal ausführen.
+   - Nutze diese Methode in `_PageFetchRunnable.run()`.
+
+3. Profiling-Check Datums-Ausrichtung (`table_model.py`):
+   - Miss kurz den Overhead von `_is_recognized_date_text` in `TextAlignmentRole`; falls überhaupt relevant, ergänze lediglich `@functools.lru_cache(maxsize=4096)` auf `_is_recognized_date_text` (kein extra Per-Page-Alignment-Cache).
+
+4. Schreibe gezielte Tests (Timer-Start-Zählung + LIFO-Wechsel, einzelner `read_row_ids_slice`-Aufruf bei gefilterter Tabelle mit Formeln, Konsistenz von `fetch_page_with_formulas`) und führe `pytest` sowie `ruff check .` aus, bis alles grün ist.
+```
+
+---
+
+### Phase 34d (Datenintegrität Import/Export, ~3–4 h): Strenger Export (`errors="strict"`), Zeilen-Vollständigkeits-Check, Import-Dekodierfehler-Diagnose & Quote-Anomalien
+
+* **Motivation & Ausgangslage:**
+  * **Stiller Datenverlust beim Export (`exporter.py`):** `export_snapshot_to_csv()` öffnet die temporäre `.part`-Datei aktuell mit `errors="replace"`. Enthält die Tabelle Zeichen, die im Ziel-Encoding nicht darstellbar sind (z. B. `€`, `–`, Emojis beim Speichern als `latin-1`/`ascii`/`cp1252` via `Strg+S`), ersetzt Python sie still durch `?` und meldet den Export als erfolgreich.
+  * **Fehlender Vollständigkeits-Check beim Export (`exporter.py`):** Falls `read_row_ids_slice()` durch eine vorgelagerte Inkonsistenz weniger Zeilen als erwartet liefert (`actual_chunk < chunk_len` oder `0`), bricht die Export-Schleife leise per `break` ab, führt `_atomic_replace_with_retry()` aus und meldet sogar `total_rows` als geschrieben.
+  * **Unbemerkte Dekodierfehler beim Import (`importer.py`):** PolarsGrid folgt beim Import bewusst dem **LibreOffice-Prinzip** (`errors="replace"` — kein harter Abbruch bei defekten Bytes in 5-GB-Legacy-CSVs). Aktuell werden erzeugte Dekodier-Ersetzungen (`\ufffd`) jedoch weder gezählt noch dem Nutzer gemeldet, sodass beim späteren `Strg+S` beschädigte Zeichen unbemerkt gespeichert werden können.
+  * **Quote-Anomalien (`importer.py`):** `csv.reader(..., strict=False)` bleibt wegen praxisüblicher unescaped Quotes (`24" Monitor`) bewusst aktiv; extrem große/vielzeilige Zellen oder ein am EOF offener Quote-Zustand sollten aber als Diagnose-Hinweis erfassbar sein.
+
+* **Lösungsdesign & Teilpakete:**
+  1. **Strenger Export & Vollständigkeits-Check (`src/csv_editor/engine/exporter.py`, `src/csv_editor/engine/types.py`, `locales/*.json`):**
+     * In `CsvExportConfig` optional additiv `strict_encoding: bool = True` ergänzen (bestehende Signatur bleibt 100 % abwärtskompatibel).
+     * `export_snapshot_to_csv()` nutzt standardmäßig `errors="strict"` (nur bei explizitem `strict_encoding=False` `errors="replace"`). Ein `UnicodeEncodeError` bricht den Export sauber ab (`.part` wird gelöscht, Originaldatei bleibt dank atomarem Export 100 % unbeschädigt) und liefert eine verständliche, lokalisierte Fehlermeldung (mit Zeichen-/Encoding-Hinweis und Empfehlung, als UTF-8 zu speichern).
+     * In der Export-Schleife `if actual_chunk != chunk_len: raise RuntimeError(...)` prüfen und unmittelbar vor `_atomic_replace_with_retry()` zusätzlich `if written_rows != total_rows: raise RuntimeError(...)` erzwingen — niemals darf eine unvollständige Datei als erfolgreicher Export ausgetauscht werden.
+  2. **Import-Dekodierfehler exakt zählen & warnen (`src/csv_editor/engine/importer.py`, `src/csv_editor/engine/types.py`, `src/csv_editor/ui/main_window.py`, `locales/*.json`):**
+     * **LibreOffice-Prinzip bewahren:** Der Import bricht bei ungültigen Bytes weiterhin **nicht** ab (`errors="replace"` bleibt Standard).
+     * Über einen schlanken eigenen `codecs`-Error-Handler (ohne fremde legitime `\ufffd`-Zeichen im Quelldokument fälschlich mitzuzählen) die Anzahl tatsächlicher Dekodier-Ersetzungen (`decoding_error_count`) und optional ersetzter NUL-Bytes (`nul_byte_count`) exakt erfassen und in `ImportDiagnostics` (mit Default `0`) ablegen.
+     * Nach dem Import bei `decoding_error_count > 0` eine klare, lokalisierte Warnung anzeigen (analog zum Jagged-Rows-Warn-Popup aus Phase 34, mit Hinweis auf anderes Encoding / Anti-Mojibaker und Risiko bei `Strg+S`).
+  3. **Quote-Anomalie-Diagnose ohne Fehlalarme (`src/csv_editor/engine/importer.py`, `src/csv_editor/engine/types.py`):**
+     * `strict=False` bewusst beibehalten.
+     * In `ImportDiagnostics` optionale Diagnose-Felder (mit Default `0`/`False`) ergänzen: z. B. `unclosed_quote_at_eof: bool = False` (im expliziten EOL-Parser exakt erkennbar) und `suspicious_multiline_cell_count: int = 0` (hoher Schwellenwert z. B. `> 100` Zeilenumbrüche in einer einzelnen Zelle, damit normale mehrzeilige Produkt-/Adressfelder keine Fehlalarme auslösen) und nur bei echtem Verdacht im Hinweis erwähnen.
+
+* **Akzeptanzkriterien:**
+  1. Export eines nicht im Ziel-Encoding darstellbaren Zeichens (z. B. `€` nach `ascii` oder `latin-1`) schlägt standardmäßig mit verständlicher, lokalisierter Fehlermeldung fehl; eine bereits existierende Zieldatei bleibt dabei bitgenau unverändert und keine `.part`-Datei bleibt zurück.
+  2. Bei erzwungenem Row-ID-Mismatch (`actual_chunk < chunk_len` bzw. `written_rows != total_rows`) bricht der Export mit Exception ab, ohne die Zieldatei zu überschreiben.
+  3. Import einer CSV mit ungültigen Bytefolgen (auch erst ab Zeile `> 100.000` nach dem Sniff-Sample) läuft nach dem LibreOffice-Prinzip fehlertolerant durch, meldet in `ImportDiagnostics.decoding_error_count` die exakte Anzahl Ersetzungen (ohne bereits legitime `\ufffd` doppelt zu zählen) und zeigt in der UI eine klare Warnung.
+  4. Bestehende öffentliche Signaturen in `types.py` und `csv_engine.py` bleiben unverändert (`engine/` `PySide6`-frei, `ui/` `pyarrow`-frei, `locales/de.json` und `locales/en.json` 1:1 synchron); bestehende + neue Tests (`pytest`, `ruff check .`) laufen grün.
+
+#### Copy-Paste-Prompt für Phase 34d (Datenintegrität Import/Export)
+```text
+Kontext: Lies zuerst `AGENTS.md` und `IMPLEMENTATION_PLAN.md` (Abschnitt 5, Phase 34d) sowie `src/csv_editor/engine/exporter.py`, `src/csv_editor/engine/importer.py`, `src/csv_editor/engine/types.py`, `src/csv_editor/ui/main_window.py` und `src/csv_editor/locales/de.json` + `en.json`.
+WICHTIG: Benenne KEINE bestehenden öffentlichen Klassen, Felder oder Methodensignaturen in `types.py` oder `csv_engine.py` um (ergänze nur optionale Felder mit Default-Werten)! Beim Import bleibt das LibreOffice-Prinzip (kein Abbruch bei ungültigen Bytes) verbindlich. Halte `engine/` `PySide6`-frei, `ui/` `pyarrow`-frei und `locales/de.json` + `en.json` 1:1 synchron.
+
+Aufgabe – Implementiere Phase 34d (Export-Encoding-Strenge, Export-Vollständigkeits-Check & Import-Dekodier-/Quote-Diagnose):
+
+1. Export-Härtung (`exporter.py`, `types.py`, `locales/*.json`):
+   - Ergänze `strict_encoding: bool = True` in `CsvExportConfig` und nutze standardmäßig `errors="strict"` in `export_snapshot_to_csv()`. Übersetze `UnicodeEncodeError` in eine klare lokalisierte Fehlermeldung (Hinweis auf UTF-8) und stelle sicher, dass die bestehende Zieldatei unberührt bleibt und `.part` aufgeräumt wird.
+   - Prüfe in der Export-Schleife `actual_chunk != chunk_len` sowie vor `_atomic_replace_with_retry()` `written_rows != total_rows` und brich bei Abweichung mit `RuntimeError` ab.
+
+2. Import-Dekodierfehler & Quote-Anomalien (`importer.py`, `types.py`, `main_window.py`, `locales/*.json`):
+   - Zähle echte Dekodier-Ersetzungen (via eigenem `codecs`-Error-Handler, ohne legitime `\ufffd` mitzuzählen) sowie NUL-Byte-Ersetzungen und speichere sie in `ImportDiagnostics` (`decoding_error_count`, `nul_byte_count`).
+   - Ergänze konservative Quote-Anomalie-Diagnose (`unclosed_quote_at_eof`, `suspicious_multiline_cell_count` ab hohem Schwellenwert > 100 Newlines pro Zelle) ohne `strict=True` zu aktivieren.
+   - Zeige in `MainWindow` nach dem Import eine klare lokalisierte Warnung bei `decoding_error_count > 0` (inkl. Hinweis auf Encoding-Wahl / Anti-Mojibaker).
+
+3. Schreibe gezielte Tests (Export `€` -> `ascii`/`latin-1` schlägt fehl & erhält Originaldatei, Export-Mismatch bricht ab, Import-Dekodierfehler ab Zeile > 100k werden exakt gezählt & gewarnt, legitimes `\ufffd` wird nicht gezählt, Quote-Anomalien) und prüfe bestehende Export-Tests auf Anpassungsbedarf; führe `pytest` und `ruff check .` aus, bis alles grün ist.
+```
+
+---
+
+### Phase 34e (Calc-Formel-Komfort für CSV-Aufbereitung, ~1–1,5 Tage): Datumsfunktionen, Büro-Text-/Prüffunktionen & skalierbares `ZÄHLENWENN` / `SUMMEWENN`
+
+* **Motivation & Ausgangslage:**
+  * PolarsGrid ist bewusst ein **High-Performance-CSV-Editor mit flüchtigen Hilfsformeln** (Werte werden exportiert, kein schwerfälliger Excel-Klon).
+  * Um den Umstieg aus LibreOffice Calc / Excel im CSV-Büroalltag deutlich geschmeidiger zu machen, fehlen vor allem häufig genutzte **zeilenweise Datumsfunktionen**, ein paar **Text-/Logik-Klassiker** (v. a. `FINDEN`/`SUCHEN`, `TEXTVERKETTEN`, `WENNS`, `IST...`) sowie **bedingte Aggregate** (`ZÄHLENWENN`, `SUMMEWENN`, `MITTELWERTWENN`) für typische Datenprüfungs- und Gruppierungsaufgaben (z. B. Duplikat-Markierung `=ZÄHLENWENN(A:A; A2)>1`).
+  * **Bewusste CSV-Editor-Abgrenzung (NICHT ändern / NICHT erzwingen):**
+    * `ANZAHL` (`COUNT`) behält seine konsistente Zahlen-Erkennung (`_parse_calc_float`), damit `all_as_text=True`-CSVs konsistent mit `SUMME`/`MITTELWERT` funktionieren.
+    * `ANZAHL2` (`COUNTA`) ignoriert weiterhin `None` und `""`, weil eine CSV keine Unterscheidung zwischen „leerer Zelle“ und „Formel mit Ergebnis `""`“ kennt.
+    * Dateiübergreifender `SVERWEIS` (`VLOOKUP`) zwischen zwei CSVs gehört perspektivisch in ein eigenes Streaming-Join-Tool („Mit zweiter CSV verknüpfen“), nicht in einen komplexen Formel-Parser.
+
+* **Lösungsdesign & Teilpakete:**
+  1. **Zeilenweise Datumsfunktionen (DE + EN Aliase, nutzt bestehende Parser in `dates.py`):**
+     * `HEUTE()` / `TODAY()`, `JETZT()` / `NOW()`
+     * `JAHR(x)` / `YEAR`, `MONAT(x)` / `MONTH`, `TAG(x)` / `DAY`, `WOCHENTAG(x; [typ])` / `WEEKDAY`, `KALENDERWOCHE(x)` / `ISOWEEKNUM`
+     * `DATUM(j; m; t)` / `DATE(y, m, d)` (liefert ISO-Datumsstring `YYYY-MM-DD` oder konsistentes Datumsformat) und `TAGE(ende; start)` / `DAYS(end, start)`
+     * Zeilenweise auswertbar (Skalar-Pfad + vektorisierter Polars-Pfad für 1M–10M Zeilen ohne Python-Row-Loop).
+  2. **Büro-Text-, Logik- & Mathe-Klassiker (DE + EN Aliase, skalar + vektorisiert):**
+     * Text: `FINDEN` / `FIND` (case-sensitiv, 1-basiert, `#VALUE!` bei Nicht-Treffer), `SUCHEN` / `SEARCH` (case-insensitiv, optional einfache `*`/`?`-Wildcards), `TEXTVERKETTEN` / `TEXTJOIN(trenner; leer_ignorieren; ...)`
+     * Prüf-/Logikfunktionen: `ISTLEER` / `ISBLANK`, `ISTZAHL` / `ISNUMBER`, `ISTFEHLER` / `ISERROR`, `WENNS` / `IFS`
+     * Mathe/Rundung: `AUFRUNDEN` / `ROUNDUP`, `ABRUNDEN` / `ROUNDDOWN`, `GANZZAHL` / `INT`, `REST` / `MOD`
+  3. **Skalierbare bedingte Aggregate (`ZÄHLENWENN` / `COUNTIF`, `SUMMEWENN` / `SUMIF`, `MITTELWERTWENN` / `AVERAGEIF`):**
+     * Unterstützt typische Kriterien: Exaktvergleich (Text case-insensitiv wie Calc, Zahlen), Vergleichsoperatoren (`">10"`, `"<=0"`, `"<>foo"`), einfache Wildcards (`"*abc*"`, `"?"`) sowie Zellbezug als Kriterium (`=ZÄHLENWENN(A:A; A2)`).
+     * **10M-Zeilen-Performance-Schutz ($O(N)$ statt $O(N^2)$!):**
+       * Bei Einzelzell-Auswertung: Streaming über 65k-Batches mit Projektions-Pushdown (nur Kriterien- und ggf. Summenspalte lesen).
+       * Bei spaltenweiter Berechnung / Auto-Fill über eine ganze Spalte (`=ZÄHLENWENN($A:$A; A2)` bzw. `=SUMMEWENN($A:$A; A2; $B:$B)`): Einmalige Batch-Hash-Aggregation (Polars `group_by` bzw. Streaming-Hash-Map über `TempStore`) mit anschließendem $O(1)$-Lookup pro Zeile — niemals $O(N^2)$!
+  4. **Modularität, Formel-Hilfe & i18n (`src/csv_editor/engine/formulas.py` bzw. Hilfsmodul, `formula_dialog.py`, `locales/*.json`):**
+     * Bei weiterem Wachstum von `formulas.py` neue Funktionsgruppen sauber in fokussierte interne Hilfsmodule unter `src/csv_editor/engine/` (z. B. `_formula_dates.py` / `_formula_agg.py`) auslagern.
+     * Funktions-Referenz / Kurz-Hilfe im `FormulaDialog` (DE + EN) um die neuen Funktionen ergänzen.
+
+* **Akzeptanzkriterien:**
+  1. Alle neuen Datums-, Text-, Prüf-, Mathe- und bedingten Aggregatfunktionen funktionieren sowohl unter deutschem als auch englischem Namen (inkl. `WENN`/`IF`-Kombinationen, Semikolon/Komma-Argumenttrennern und korrekter Fehlercodes wie `#VALUE!`/`#DIV/0!`).
+  2. Bestehende Semantik von `ANZAHL` (`COUNT`) und `ANZAHL2` (`COUNTA`) bleibt für CSV/`all_as_text=True` unverändert konsistent.
+  3. Spaltenweite Berechnung von `=ZÄHLENWENN($A:$A; A2)` und `=SUMMEWENN($A:$A; A2; $B:$B)` läuft in $O(N)$ über Hash-Aggregation (Bench-/Performance-Test mit `>= 100.000` Zeilen unter 2 s, kein $O(N^2)$-Hänger) und strikt im 65k-Batch-Modell über `TempStore`.
+  4. Bestehende öffentliche Signaturen in `types.py` und `csv_engine.py` bleiben unverändert (`engine/` `PySide6`-frei, `ui/` `pyarrow`-frei, `locales/de.json` und `locales/en.json` 1:1 synchron); `pytest` und `ruff check .` laufen grün.
+
+#### Copy-Paste-Prompt für Phase 34e (Calc-Formel-Komfort: Datums-, Text-/Prüffunktionen & `ZÄHLENWENN`/`SUMMEWENN`)
+```text
+Kontext: Lies zuerst `AGENTS.md` und `IMPLEMENTATION_PLAN.md` (Abschnitt 5, Phase 34e) sowie `src/csv_editor/engine/formulas.py`, `src/csv_editor/engine/dates.py`, `src/csv_editor/ui/dialogs/formula_dialog.py` und `src/csv_editor/locales/de.json` + `en.json`.
+WICHTIG: Benenne KEINE bestehenden öffentlichen Klassen, Felder oder Methodensignaturen in `types.py` oder `csv_engine.py` um! Ändere NICHT die CSV-Semantik von `ANZAHL`/`ANZAHL2`. Lagere größere neue Funktionsblöcke bei Bedarf in fokussierte interne Module unter `src/csv_editor/engine/` aus. Halte `engine/` `PySide6`-frei, `ui/` `pyarrow`-frei und `locales/de.json` + `en.json` 1:1 synchron.
+
+Aufgabe – Implementiere Phase 34e (Erweiterung der Calc-Formel-Engine für CSV-Büroalltag):
+
+1. Datumsfunktionen (DE + EN, skalar & vektorisiert):
+   - Ergänze `HEUTE`/`TODAY`, `JETZT`/`NOW`, `JAHR`/`YEAR`, `MONAT`/`MONTH`, `TAG`/`DAY`, `WOCHENTAG`/`WEEKDAY`, `KALENDERWOCHE`/`ISOWEEKNUM`, `DATUM`/`DATE` und `TAGE`/`DAYS` unter Nutzung der bestehenden Datumsparser in `dates.py`.
+
+2. Büro-Text-, Prüf- & Mathefunktionen (DE + EN, skalar & vektorisiert):
+   - Ergänze `FINDEN`/`FIND`, `SUCHEN`/`SEARCH`, `TEXTVERKETTEN`/`TEXTJOIN`, `ISTLEER`/`ISBLANK`, `ISTZAHL`/`ISNUMBER`, `ISTFEHLER`/`ISERROR`, `WENNS`/`IFS`, `AUFRUNDEN`/`ROUNDUP`, `ABRUNDEN`/`ROUNDDOWN`, `GANZZAHL`/`INT` und `REST`/`MOD`.
+
+3. Bedingte Aggregate (`ZÄHLENWENN`/`COUNTIF`, `SUMMEWENN`/`SUMIF`, `MITTELWERTWENN`/`AVERAGEIF`):
+   - Implementiere Streaming-Auswertung für Einzelzellen sowie $O(N)$-Hash-Aggregation (Polars/Streaming-Pass über `TempStore`, kein $O(N^2)$!) für spaltenweite Berechnungen wie `=ZÄHLENWENN($A:$A; A2)` und `=SUMMEWENN($A:$A; A2; $B:$B)` (inkl. Vergleichsoperatoren `>`,`>=`,`<`,`<=`,`<>` und Wildcards `*`/`?`).
+
+4. UI-Hilfe & Tests:
+   - Aktualisiere die Formel-Hilfe/Übersicht im `FormulaDialog` (`de.json` & `en.json`).
+   - Schreibe umfassende Tests (alle DE/EN-Aliase, Skalar- vs. Vektor-Parität, Fehlerfälle, `100.000`-Zeilen-Performance-Test für spaltenweites `ZÄHLENWENN`/`SUMMEWENN`) und führe `pytest` sowie `ruff check .` aus, bis alles grün ist.
+```
+
+---
+
 ### Phase 35 (Multi-Format-Importer Basis & Tabellenkalkulation, ~1–2 Tage): `.xlsx`, `.xls`, `.xlsb` & `.ods` (Excel & LibreOffice Calc)
 
 * **Motivation & Ausgangslage:**

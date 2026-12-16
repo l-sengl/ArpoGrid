@@ -131,8 +131,21 @@ def test_export_csv_dialects_encodings_and_eol(tmp_csv_dir: Path, tmp_path: Path
         assert b'001,"Hallo, Welt",'.decode("utf-8").encode("utf-8") in raw_lf
         assert progress_events[-1] == 100
 
-        # 2. Tab + CR + cp1252 (emoji replaced via errors="replace", never crashes)
+        # 2. Tab + CR + cp1252 (Phase 34d: strict by default; explicit opt-out replaces emoji)
         out_cp1252 = tmp_csv_dir / "out_cp1252.tsv"
+        with pytest.raises(UnicodeEncodeError):
+            engine.export_csv(
+                CsvExportConfig(
+                    path=out_cp1252,
+                    encoding="cp1252",
+                    delimiter="\t",
+                    quote_char="'",
+                    line_terminator="\r",
+                    include_header=False,
+                )
+            )
+        assert not out_cp1252.exists()
+
         engine.export_csv(
             CsvExportConfig(
                 path=out_cp1252,
@@ -141,6 +154,7 @@ def test_export_csv_dialects_encodings_and_eol(tmp_csv_dir: Path, tmp_path: Path
                 quote_char="'",
                 line_terminator="\r",
                 include_header=False,
+                strict_encoding=False,
             )
         )
         decoded = out_cp1252.read_bytes().decode("cp1252")

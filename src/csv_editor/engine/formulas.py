@@ -22,7 +22,7 @@ import re
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from decimal import ROUND_DOWN, ROUND_HALF_UP, ROUND_UP, Decimal, InvalidOperation
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
@@ -37,9 +37,27 @@ from csv_editor.engine._arrow_utils import (
     infer_arrow_type_from_sample,
     iter_row_id_chunks,
 )
+from csv_editor.engine._formula_agg import (
+    CondAggKind,
+    build_canonical_match_key_expr,
+    build_hash_lookup_conditional_agg,
+    column_has_dynamic_criteria_syntax,
+    eval_conditional_agg_streaming,
+    has_unescaped_wildcards,
+    unescape_calc_wildcards,
+    wildcard_to_regex,
+)
+from csv_editor.engine._formula_dates import (
+    VALID_WEEKDAY_TYPES,
+    build_date_from_ymd_expr,
+    build_parse_calc_date_expr,
+    compute_weekday_expr,
+    eval_date_func_scalar,
+)
 from csv_editor.engine.calc_parser import (
     CALC_ERROR_CODES,
     ERR_DIV0,
+    ERR_NA,
     ERR_NAME,
     ERR_NUM,
     ERR_REF,
@@ -141,7 +159,62 @@ _FUNC_ALIASES: dict[str, str] = {
     "ODER": "OR",
     "NOT": "NOT",
     "NICHT": "NOT",
+    # Phase 34e — Date functions (DE + EN)
+    "TODAY": "TODAY",
+    "HEUTE": "TODAY",
+    "NOW": "NOW",
+    "JETZT": "NOW",
+    "YEAR": "YEAR",
+    "JAHR": "YEAR",
+    "MONTH": "MONTH",
+    "MONAT": "MONTH",
+    "DAY": "DAY",
+    "TAG": "DAY",
+    "WEEKDAY": "WEEKDAY",
+    "WOCHENTAG": "WEEKDAY",
+    "ISOWEEKNUM": "ISOWEEKNUM",
+    "KALENDERWOCHE": "ISOWEEKNUM",
+    "DATE": "DATE",
+    "DATUM": "DATE",
+    "DAYS": "DAYS",
+    "TAGE": "DAYS",
+    # Phase 34e — Text, Logic, Inspection & Math functions (DE + EN)
+    "FIND": "FIND",
+    "FINDEN": "FIND",
+    "SEARCH": "SEARCH",
+    "SUCHEN": "SEARCH",
+    "TEXTJOIN": "TEXTJOIN",
+    "TEXTVERKETTEN": "TEXTJOIN",
+    "ISBLANK": "ISBLANK",
+    "ISTLEER": "ISBLANK",
+    "ISNUMBER": "ISNUMBER",
+    "ISTZAHL": "ISNUMBER",
+    "ISERROR": "ISERROR",
+    "ISTFEHLER": "ISERROR",
+    "IFS": "IFS",
+    "WENNS": "IFS",
+    "ROUNDUP": "ROUNDUP",
+    "AUFRUNDEN": "ROUNDUP",
+    "ROUNDDOWN": "ROUNDDOWN",
+    "ABRUNDEN": "ROUNDDOWN",
+    "INT": "INT",
+    "GANZZAHL": "INT",
+    "MOD": "MOD",
+    "REST": "MOD",
+    # Phase 34e — Conditional Aggregates (DE + EN)
+    "COUNTIF": "COUNTIF",
+    "ZÄHLENWENN": "COUNTIF",
+    "ZAEHLENWENN": "COUNTIF",
+    "SUMIF": "SUMIF",
+    "SUMMEWENN": "SUMIF",
+    "AVERAGEIF": "AVERAGEIF",
+    "MITTELWERTWENN": "AVERAGEIF",
 }
+
+_DATE_FUNCS: frozenset[str] = frozenset(
+    {"TODAY", "NOW", "YEAR", "MONTH", "DAY", "WEEKDAY", "ISOWEEKNUM", "DATE", "DAYS"}
+)
+_COND_AGG_FUNCS: frozenset[str] = frozenset({"COUNTIF", "SUMIF", "AVERAGEIF"})
 
 _CALC_ERROR_LIST: tuple[str, ...] = tuple(sorted(CALC_ERROR_CODES))
 _SPACES_RE = re.compile(r" +")
@@ -175,6 +248,8 @@ def _error_detail_for_code(code: str) -> str:
         return t("engine.formulas.err_invalid_num")
     if code == ERR_VALUE:
         return t("engine.formulas.err_invalid_value")
+    if code == ERR_NA:
+        return t("engine.formulas.err_na")
     return t("engine.formulas.err_empty_expr")
 
 
@@ -271,6 +346,27 @@ def _calc_round(val: float, digits: int) -> float:
         dec = Decimal(str(nudged))
         quant = Decimal(f"1E{-digits}")
         rounded = float(dec.quantize(quant, rounding=ROUND_HALF_UP))
+    except (InvalidOperation, ValueError, OverflowError) as exc:
+        raise CalcError(ERR_NUM, t("engine.formulas.err_invalid_num")) from exc
+    if not math.isfinite(rounded):
+        raise CalcError(ERR_NUM, t("engine.formulas.err_invalid_num"))
+    return 0.0 if rounded == 0.0 else rounded
+
+
+def _calc_round_directed(val: float, digits: int, mode: Literal["up", "down"]) -> float:
+    """LibreOffice Calc `ROUNDUP` (away from zero) / `ROUNDDOWN` (toward zero)."""
+    if not math.isfinite(val):
+        raise CalcError(ERR_NUM, t("engine.formulas.err_invalid_num"))
+    if val == 0.0:
+        return 0.0
+    if digits > 15:
+        return val
+    if digits < -308:
+        return 0.0
+    try:
+        dec = Decimal(str(val))
+        quant = Decimal(f"1E{-digits}")
+        rounded = float(dec.quantize(quant, rounding=ROUND_UP if mode == "up" else ROUND_DOWN))
     except (InvalidOperation, ValueError, OverflowError) as exc:
         raise CalcError(ERR_NUM, t("engine.formulas.err_invalid_num")) from exc
     if not math.isfinite(rounded):
@@ -700,6 +796,69 @@ def diagnose_calc_formula(
                     _check_error(fallback)
                     return fallback
 
+            # Short-circuit ISERROR / ISTFEHLER (1 arg; catches CalcError -> True)
+            if canon == "ISERROR":
+                if len(node.args) != 1:
+                    raise CalcError(
+                        ERR_VALUE,
+                        t("engine.formulas.err_invalid_args", name=node.name),
+                    )
+                try:
+                    val = _eval(node.args[0])
+                    if isinstance(val, RangeRef):
+                        return True
+                    return is_calc_error_value(val)
+                except CalcError:
+                    return True
+
+            # Short-circuit ISBLANK / ISTLEER (1 arg; errors return False)
+            if canon == "ISBLANK":
+                if len(node.args) != 1:
+                    raise CalcError(
+                        ERR_VALUE,
+                        t("engine.formulas.err_invalid_args", name=node.name),
+                    )
+                try:
+                    val = _eval(node.args[0])
+                except CalcError:
+                    return False
+                if isinstance(val, RangeRef) or is_calc_error_value(val):
+                    return False
+                return val is None or (isinstance(val, str) and val == "")
+
+            # Short-circuit ISNUMBER / ISTZAHL (1 arg; errors/bools/empty return False)
+            if canon == "ISNUMBER":
+                if len(node.args) != 1:
+                    raise CalcError(
+                        ERR_VALUE,
+                        t("engine.formulas.err_invalid_args", name=node.name),
+                    )
+                try:
+                    val = _eval(node.args[0])
+                except CalcError:
+                    return False
+                if isinstance(val, (RangeRef, bool)) or is_calc_error_value(val):
+                    return False
+                return _parse_calc_float(val) is not None
+
+            # Short-circuit IFS / WENNS (even number of args >= 2; #N/A if none match)
+            if canon == "IFS":
+                if len(node.args) < 2 or (len(node.args) % 2) != 0:
+                    raise CalcError(
+                        ERR_VALUE,
+                        t("engine.formulas.err_invalid_args", name=node.name),
+                    )
+                for idx_p in range(0, len(node.args), 2):
+                    cond_v = _to_bool(_eval(node.args[idx_p]))
+                    if cond_v:
+                        res_arg = node.args[idx_p + 1]
+                        if isinstance(res_arg, OmittedArgNode):
+                            return 0
+                        val = _eval(res_arg)
+                        _check_error(val)
+                        return val
+                raise CalcError(ERR_NA, t("engine.formulas.err_na"))
+
             raw_args: list[Any] = []
             is_literal_arg: list[bool] = []
             for arg in node.args:
@@ -960,6 +1119,145 @@ def _eval_calc_func(
         if len(args) != 1:
             raise CalcError(ERR_VALUE, t("engine.formulas.err_invalid_args", name=orig_name))
         return not _to_bool(args[0])
+
+    if canon in _DATE_FUNCS:
+        return eval_date_func_scalar(canon, orig_name, args)
+
+    if canon == "FIND":
+        if not (2 <= len(args) <= 3):
+            raise CalcError(ERR_VALUE, t("engine.formulas.err_invalid_args", name=orig_name))
+        needle = _to_text(args[0])
+        haystack = _to_text(args[1])
+        start_1 = (
+            int(math.trunc(_to_number(args[2])))
+            if len(args) == 3 and args[2] is not None
+            else 1
+        )
+        if start_1 < 1 or start_1 > len(haystack) + 1:
+            raise CalcError(ERR_VALUE, t("engine.formulas.err_invalid_value"))
+        if needle == "":
+            return start_1
+        idx = haystack.find(needle, start_1 - 1)
+        if idx == -1:
+            raise CalcError(ERR_VALUE, t("engine.formulas.err_invalid_value"))
+        return idx + 1
+
+    if canon == "SEARCH":
+        if not (2 <= len(args) <= 3):
+            raise CalcError(ERR_VALUE, t("engine.formulas.err_invalid_args", name=orig_name))
+        needle = _to_text(args[0])
+        haystack = _to_text(args[1])
+        start_1 = (
+            int(math.trunc(_to_number(args[2])))
+            if len(args) == 3 and args[2] is not None
+            else 1
+        )
+        if start_1 < 1 or start_1 > len(haystack) + 1:
+            raise CalcError(ERR_VALUE, t("engine.formulas.err_invalid_value"))
+        sub = haystack[start_1 - 1 :]
+        if has_unescaped_wildcards(needle):
+            m = re.search(wildcard_to_regex(needle, anchor=False), sub)
+            if m is None:
+                raise CalcError(ERR_VALUE, t("engine.formulas.err_invalid_value"))
+            return start_1 + m.start()
+        lit = unescape_calc_wildcards(needle)
+        if lit == "":
+            return start_1
+        idx = sub.lower().find(lit.lower())
+        if idx == -1:
+            raise CalcError(ERR_VALUE, t("engine.formulas.err_invalid_value"))
+        return start_1 + idx
+
+    if canon == "TEXTJOIN":
+        if len(args) < 3:
+            raise CalcError(ERR_VALUE, t("engine.formulas.err_invalid_args", name=orig_name))
+        delim = _to_text(args[0])
+        ignore_empty = _to_bool(args[1])
+        joined: list[str] = []
+        for a in args[2:]:
+            if isinstance(a, RangeRef):
+                for v in _stream_range_values(a, snapshot, overlay, temp_store):
+                    txt = _to_text(v)
+                    if ignore_empty and txt == "":
+                        continue
+                    joined.append(txt)
+            else:
+                txt = _to_text(a)
+                if ignore_empty and txt == "":
+                    continue
+                joined.append(txt)
+        return delim.join(joined)
+
+    if canon == "ROUNDUP":
+        if not (1 <= len(args) <= 2):
+            raise CalcError(ERR_VALUE, t("engine.formulas.err_invalid_args", name=orig_name))
+        val = _to_number(args[0])
+        digits = (
+            int(math.trunc(_to_number(args[1])))
+            if len(args) > 1 and args[1] is not None
+            else 0
+        )
+        return _calc_round_directed(val, digits, "up")
+
+    if canon == "ROUNDDOWN":
+        if not (1 <= len(args) <= 2):
+            raise CalcError(ERR_VALUE, t("engine.formulas.err_invalid_args", name=orig_name))
+        val = _to_number(args[0])
+        digits = (
+            int(math.trunc(_to_number(args[1])))
+            if len(args) > 1 and args[1] is not None
+            else 0
+        )
+        return _calc_round_directed(val, digits, "down")
+
+    if canon == "INT":
+        if len(args) != 1:
+            raise CalcError(ERR_VALUE, t("engine.formulas.err_invalid_args", name=orig_name))
+        return int(math.floor(_to_number(args[0])))
+
+    if canon == "MOD":
+        if len(args) != 2:
+            raise CalcError(ERR_VALUE, t("engine.formulas.err_invalid_args", name=orig_name))
+        num = _to_number(args[0])
+        div = _to_number(args[1])
+        if div == 0.0:
+            raise CalcError(ERR_DIV0, t("engine.formulas.err_div_zero"))
+        res = num - div * math.floor(num / div)
+        if not math.isfinite(res):
+            raise CalcError(ERR_NUM, t("engine.formulas.err_invalid_num"))
+        return 0.0 if res == 0.0 else res
+
+    if canon in _COND_AGG_FUNCS:
+        if canon == "COUNTIF":
+            if len(args) != 2:
+                raise CalcError(ERR_VALUE, t("engine.formulas.err_invalid_args", name=orig_name))
+        else:
+            if not (2 <= len(args) <= 3):
+                raise CalcError(ERR_VALUE, t("engine.formulas.err_invalid_args", name=orig_name))
+        if not isinstance(args[0], RangeRef):
+            raise CalcError(ERR_VALUE, t("engine.formulas.err_invalid_value"))
+        crit_cols, c_start, c_end = _validate_range_ref(args[0], snapshot)
+        sum_cols: tuple[ColumnRef, ...] | None = None
+        s_start = c_start
+        if len(args) == 3 and args[2] is not None:
+            if not isinstance(args[2], RangeRef):
+                raise CalcError(ERR_VALUE, t("engine.formulas.err_invalid_value"))
+            sum_cols, s_start, _s_end = _validate_range_ref(args[2], snapshot)
+        cond_kind: CondAggKind = (
+            "COUNTIF" if canon == "COUNTIF" else ("SUMIF" if canon == "SUMIF" else "AVERAGEIF")
+        )
+        return eval_conditional_agg_streaming(
+            func_name=cond_kind,
+            crit_cols=crit_cols,
+            crit_start=c_start,
+            crit_end=c_end,
+            crit_val=args[1],
+            sum_cols=sum_cols,
+            sum_start=s_start,
+            snapshot=snapshot,
+            overlay=overlay,
+            temp_store=temp_store,
+        )
 
     raise CalcError(ERR_NAME, t("engine.formulas.err_unknown_func", name=orig_name))
 
@@ -1799,6 +2097,522 @@ class FormulaCompiler:
                         return None
                     be, berr = _bool_expr(a0)
                     return _CompiledNode(val=~be, err=berr, kind="bool")
+
+                # ISBLANK / ISTLEER
+                if canon == "ISBLANK":
+                    if len(node.args) != 1:
+                        return _err_node(ERR_VALUE, "bool")
+                    a0 = _compile(node.args[0])
+                    if a0 is None:
+                        return None
+                    blank = _is_empty_expr(a0)
+                    val_b = (
+                        pl.when(a0.err.is_not_null()).then(False).otherwise(blank)
+                        if a0.err is not None
+                        else blank
+                    )
+                    return _CompiledNode(val=val_b, err=None, kind="bool")
+
+                # ISNUMBER / ISTZAHL
+                if canon == "ISNUMBER":
+                    if len(node.args) != 1:
+                        return _err_node(ERR_VALUE, "bool")
+                    a0 = _compile(node.args[0])
+                    if a0 is None:
+                        return None
+                    if a0.kind == "bool":
+                        return _CompiledNode(val=pl.lit(False), err=None, kind="bool")
+                    num_ok = _try_num_expr(a0).is_not_null()
+                    val_b = (
+                        pl.when(a0.err.is_not_null()).then(False).otherwise(num_ok)
+                        if a0.err is not None
+                        else num_ok
+                    )
+                    return _CompiledNode(val=val_b, err=None, kind="bool")
+
+                # ISERROR / ISTFEHLER
+                if canon == "ISERROR":
+                    if len(node.args) != 1:
+                        return _err_node(ERR_VALUE, "bool")
+                    a0 = _compile(node.args[0])
+                    if a0 is None:
+                        return None
+                    val_b = a0.err.is_not_null() if a0.err is not None else pl.lit(False)
+                    return _CompiledNode(val=val_b, err=None, kind="bool")
+
+                # IFS / WENNS(cond1; val1; cond2; val2; ...)
+                if canon == "IFS":
+                    if len(node.args) < 2 or (len(node.args) % 2) != 0:
+                        return _err_node(ERR_VALUE, "num")
+                    pairs_compiled: list[tuple[pl.Expr, pl.Expr | None, _CompiledNode]] = []
+                    for idx_p in range(0, len(node.args), 2):
+                        cn_c = _compile(node.args[idx_p])
+                        cn_v = _compile(node.args[idx_p + 1])
+                        if cn_c is None or cn_v is None:
+                            return None
+                        cb, cerr = _bool_expr(cn_c)
+                        pairs_compiled.append((cb, cerr, cn_v))
+                    kinds = {p[2].kind for p in pairs_compiled}
+                    if len(kinds) > 1:
+                        return None
+                    res_k: _NodeKind = next(iter(kinds))
+                    val_out: pl.Expr = pl.lit(
+                        None,
+                        dtype=(
+                            pl.String
+                            if res_k == "str"
+                            else (pl.Boolean if res_k == "bool" else pl.Float64)
+                        ),
+                    )
+                    err_out: pl.Expr = pl.lit(ERR_NA, dtype=pl.String)
+                    for cb, cerr, cn_v in reversed(pairs_compiled):
+                        v_e = (
+                            _arith_num(cn_v)[0]
+                            if res_k == "num"
+                            else (_str_expr(cn_v) if res_k == "str" else cn_v.val)
+                        )
+                        v_err = (
+                            cn_v.err if cn_v.err is not None else pl.lit(None, dtype=pl.String)
+                        )
+                        val_out = pl.when(cb).then(v_e).otherwise(val_out)
+                        next_err = pl.when(cb).then(v_err).otherwise(err_out)
+                        if cerr is not None:
+                            err_out = pl.when(cerr.is_not_null()).then(cerr).otherwise(next_err)
+                        else:
+                            err_out = next_err
+                    return _CompiledNode(val=val_out, err=err_out, kind=res_k)
+
+                # ROUNDUP / AUFRUNDEN & ROUNDDOWN / ABRUNDEN
+                if canon in ("ROUNDUP", "ROUNDDOWN"):
+                    if not (1 <= len(node.args) <= 2):
+                        return _err_node(ERR_VALUE, "num")
+                    digits = 0
+                    if len(node.args) == 2 and not isinstance(node.args[1], OmittedArgNode):
+                        c_dig = _const_int_arg(node.args[1])
+                        if c_dig is None or not (-15 <= c_dig <= 15):
+                            return None
+                        digits = c_dig
+                    a0 = _compile(node.args[0])
+                    if a0 is None:
+                        return None
+                    num, err = _arith_num(a0)
+                    if digits == 0:
+                        mag = (
+                            (num.abs() * (1.0 - 1e-12)).ceil()
+                            if canon == "ROUNDUP"
+                            else (num.abs() * (1.0 + 1e-12)).floor()
+                        )
+                    elif digits > 0:
+                        scale = 10.0**digits
+                        abs_scaled = num.abs() * scale
+                        raw_mag = (
+                            (abs_scaled * (1.0 - 1e-12)).ceil()
+                            if canon == "ROUNDUP"
+                            else (abs_scaled * (1.0 + 1e-12)).floor()
+                        )
+                        mag = (raw_mag / scale).round(digits)
+                    else:
+                        inv = 10.0 ** (-digits)
+                        abs_scaled = num.abs() / inv
+                        raw_mag = (
+                            (abs_scaled * (1.0 - 1e-12)).ceil()
+                            if canon == "ROUNDUP"
+                            else (abs_scaled * (1.0 + 1e-12)).floor()
+                        )
+                        mag = raw_mag * inv
+                    signed = (
+                        pl.when(num == 0.0)
+                        .then(0.0)
+                        .when(num < 0.0)
+                        .then(-mag)
+                        .otherwise(mag)
+                    )
+                    return _CompiledNode(
+                        val=signed,
+                        err=_coalesce_errs(err, _overflow_err(signed)),
+                        kind="num",
+                    )
+
+                # INT / GANZZAHL
+                if canon == "INT":
+                    if len(node.args) != 1:
+                        return _err_node(ERR_VALUE, "num")
+                    a0 = _compile(node.args[0])
+                    if a0 is None:
+                        return None
+                    num, err = _arith_num(a0)
+                    return _CompiledNode(val=num.floor(), err=err, kind="num")
+
+                # MOD / REST
+                if canon == "MOD":
+                    if len(node.args) != 2:
+                        return _err_node(ERR_VALUE, "num")
+                    a0 = _compile(node.args[0])
+                    a1 = _compile(node.args[1])
+                    if a0 is None or a1 is None:
+                        return None
+                    ln, lerr = _arith_num(a0)
+                    rn, rerr = _arith_num(a1)
+                    div0 = pl.when(rn == 0.0).then(pl.lit(ERR_DIV0)).otherwise(None)
+                    raw_mod = ln - rn * (ln / rn).floor()
+                    mod_val = pl.when(rn != 0.0).then(
+                        pl.when(raw_mod == 0.0).then(0.0).otherwise(raw_mod)
+                    ).otherwise(None)
+                    return _CompiledNode(
+                        val=mod_val,
+                        err=_coalesce_errs(lerr, rerr, div0, _overflow_err(mod_val)),
+                        kind="num",
+                    )
+
+                # FIND / FINDEN & SEARCH / SUCHEN
+                if canon in ("FIND", "SEARCH"):
+                    if not (2 <= len(node.args) <= 3):
+                        return _err_node(ERR_VALUE, "num")
+                    if not isinstance(node.args[0], StringNode):
+                        return None
+                    start_1 = 1
+                    if len(node.args) == 3 and not isinstance(node.args[2], OmittedArgNode):
+                        c_s = _const_int_arg(node.args[2])
+                        if c_s is None:
+                            return None
+                        if c_s < 1:
+                            return _err_node(ERR_VALUE, "num")
+                        start_1 = c_s
+                    a1 = _compile(node.args[1])
+                    if a1 is None:
+                        return None
+                    s_e = _str_expr(a1)
+                    needle = node.args[0].value
+                    valid_start = (s_e.str.len_chars().cast(pl.Int64) + 1) >= start_1
+                    sub = s_e if start_1 == 1 else s_e.str.slice(start_1 - 1)
+                    if canon == "FIND":
+                        if needle == "":
+                            pos_e = pl.when(valid_start).then(float(start_1)).otherwise(None)
+                            nf_err = (
+                                pl.when(~valid_start).then(pl.lit(ERR_VALUE)).otherwise(None)
+                            )
+                            return _CompiledNode(
+                                val=pos_e, err=_coalesce_errs(a1.err, nf_err), kind="num"
+                            )
+                        found_0 = sub.str.find(needle, literal=True)
+                    else:
+                        if has_unescaped_wildcards(needle):
+                            pat = wildcard_to_regex(needle, anchor=False)
+                            found_0 = sub.str.find(pat, literal=False)
+                        else:
+                            lit_low = unescape_calc_wildcards(needle).lower()
+                            if lit_low == "":
+                                pos_e = (
+                                    pl.when(valid_start).then(float(start_1)).otherwise(None)
+                                )
+                                nf_err = (
+                                    pl.when(~valid_start).then(pl.lit(ERR_VALUE)).otherwise(None)
+                                )
+                                return _CompiledNode(
+                                    val=pos_e, err=_coalesce_errs(a1.err, nf_err), kind="num"
+                                )
+                            found_0 = sub.str.to_lowercase().str.find(lit_low, literal=True)
+                    ok = valid_start & found_0.is_not_null()
+                    pos_e = pl.when(ok).then(found_0.cast(pl.Float64) + float(start_1)).otherwise(
+                        None
+                    )
+                    nf_err = pl.when(~ok).then(pl.lit(ERR_VALUE)).otherwise(None)
+                    return _CompiledNode(
+                        val=pos_e, err=_coalesce_errs(a1.err, nf_err), kind="num"
+                    )
+
+                # TEXTJOIN / TEXTVERKETTEN(delimiter; ignore_empty; text1; ...)
+                if canon == "TEXTJOIN":
+                    if len(node.args) < 3:
+                        return _err_node(ERR_VALUE, "str")
+                    if not isinstance(node.args[0], StringNode):
+                        return None
+                    delim_str = node.args[0].value
+                    if isinstance(node.args[1], BoolNode):
+                        ignore_empty = node.args[1].value
+                    elif isinstance(node.args[1], NumberNode):
+                        ignore_empty = float(node.args[1].value) != 0.0
+                    else:
+                        return None
+                    tj_parts: list[pl.Expr] = []
+                    tj_errs: list[pl.Expr | None] = []
+                    for arg in node.args[2:]:
+                        if isinstance(arg, RangeRefNode):
+                            expanded = _expand_same_row_range(arg)
+                            if expanded is None:
+                                return None
+                            for cn in expanded:
+                                se = _str_expr(cn)
+                                tj_parts.append(
+                                    pl.when(se == "").then(None).otherwise(se)
+                                    if ignore_empty
+                                    else se
+                                )
+                                tj_errs.append(cn.err)
+                        else:
+                            comp_p = _compile(arg)
+                            if comp_p is None:
+                                return None
+                            se = _str_expr(comp_p)
+                            tj_parts.append(
+                                pl.when(se == "").then(None).otherwise(se) if ignore_empty else se
+                            )
+                            tj_errs.append(comp_p.err)
+                    return _CompiledNode(
+                        val=pl.concat_str(
+                            tj_parts, separator=delim_str, ignore_nulls=ignore_empty
+                        ).fill_null(""),
+                        err=_coalesce_errs(*tj_errs),
+                        kind="str",
+                    )
+
+                # Date functions (Phase 34e)
+                if canon == "TODAY":
+                    if len(node.args) != 0:
+                        return _err_node(ERR_VALUE, "str")
+                    return _CompiledNode(
+                        val=pl.lit(datetime.date.today().isoformat()), err=None, kind="str"
+                    )
+
+                if canon == "NOW":
+                    if len(node.args) != 0:
+                        return _err_node(ERR_VALUE, "str")
+                    return _CompiledNode(
+                        val=pl.lit(datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+                        err=None,
+                        kind="str",
+                    )
+
+                if canon in ("YEAR", "MONTH", "DAY", "ISOWEEKNUM"):
+                    if canon == "ISOWEEKNUM":
+                        if not (1 <= len(node.args) <= 2):
+                            return _err_node(ERR_VALUE, "num")
+                        if len(node.args) == 2 and node.name.upper() == "ISOWEEKNUM":
+                            return _err_node(ERR_VALUE, "num")
+                    elif len(node.args) != 1:
+                        return _err_node(ERR_VALUE, "num")
+                    a0 = _compile(node.args[0])
+                    if a0 is None:
+                        return None
+                    d_e = build_parse_calc_date_expr(a0.val, a0.kind)
+                    bad_d = pl.when(d_e.is_null()).then(pl.lit(ERR_VALUE)).otherwise(None)
+                    if canon == "YEAR":
+                        out_e = d_e.dt.year().cast(pl.Float64)
+                    elif canon == "MONTH":
+                        out_e = d_e.dt.month().cast(pl.Float64)
+                    elif canon == "DAY":
+                        out_e = d_e.dt.day().cast(pl.Float64)
+                    else:
+                        out_e = d_e.dt.week().cast(pl.Float64)
+                    return _CompiledNode(
+                        val=out_e, err=_coalesce_errs(a0.err, bad_d), kind="num"
+                    )
+
+                if canon == "WEEKDAY":
+                    if not (1 <= len(node.args) <= 2):
+                        return _err_node(ERR_VALUE, "num")
+                    rt = 1
+                    if len(node.args) == 2 and not isinstance(node.args[1], OmittedArgNode):
+                        c_rt = _const_int_arg(node.args[1])
+                        if c_rt is None:
+                            return None
+                        if c_rt not in VALID_WEEKDAY_TYPES:
+                            return _err_node(ERR_NUM, "num")
+                        rt = c_rt
+                    a0 = _compile(node.args[0])
+                    if a0 is None:
+                        return None
+                    d_e = build_parse_calc_date_expr(a0.val, a0.kind)
+                    bad_d = pl.when(d_e.is_null()).then(pl.lit(ERR_VALUE)).otherwise(None)
+                    return _CompiledNode(
+                        val=compute_weekday_expr(d_e, rt).cast(pl.Float64),
+                        err=_coalesce_errs(a0.err, bad_d),
+                        kind="num",
+                    )
+
+                if canon == "DATE":
+                    if len(node.args) != 3:
+                        return _err_node(ERR_VALUE, "str")
+                    ay = _compile(node.args[0])
+                    am = _compile(node.args[1])
+                    ad = _compile(node.args[2])
+                    if ay is None or am is None or ad is None:
+                        return None
+                    yn, yerr = _arith_num(ay)
+                    mn, merr = _arith_num(am)
+                    dn, derr = _arith_num(ad)
+                    iso_e, num_err = build_date_from_ymd_expr(
+                        yn.cast(pl.Int64), mn.cast(pl.Int64), dn.cast(pl.Int64)
+                    )
+                    return _CompiledNode(
+                        val=iso_e,
+                        err=_coalesce_errs(yerr, merr, derr, num_err),
+                        kind="str",
+                    )
+
+                if canon == "DAYS":
+                    if len(node.args) != 2:
+                        return _err_node(ERR_VALUE, "num")
+                    a0 = _compile(node.args[0])
+                    a1 = _compile(node.args[1])
+                    if a0 is None or a1 is None:
+                        return None
+                    d_end = build_parse_calc_date_expr(a0.val, a0.kind)
+                    d_start = build_parse_calc_date_expr(a1.val, a1.kind)
+                    bad_d = (
+                        pl.when(d_end.is_null() | d_start.is_null())
+                        .then(pl.lit(ERR_VALUE))
+                        .otherwise(None)
+                    )
+                    diff_e = (
+                        d_end.cast(pl.Int32).cast(pl.Int64)
+                        - d_start.cast(pl.Int32).cast(pl.Int64)
+                    ).cast(pl.Float64)
+                    return _CompiledNode(
+                        val=diff_e, err=_coalesce_errs(a0.err, a1.err, bad_d), kind="num"
+                    )
+
+                # Conditional Aggregates: COUNTIF / ZÄHLENWENN, SUMIF / SUMMEWENN,
+                # AVERAGEIF / MITTELWERTWENN — O(N) streaming / hash-aggregation!
+                if canon in _COND_AGG_FUNCS:
+                    if canon == "COUNTIF":
+                        if len(node.args) != 2:
+                            return _err_node(ERR_VALUE, "num")
+                    else:
+                        if not (2 <= len(node.args) <= 3):
+                            return _err_node(ERR_VALUE, "num")
+                    if not isinstance(node.args[0], RangeRefNode):
+                        return _err_node(ERR_VALUE, "num")
+                    crit_rnode = node.args[0]
+                    if not _is_fully_absolute_range(crit_rnode):
+                        return None
+                    sr1, sr2 = crit_rnode.start_row, crit_rnode.end_row
+                    if sr1 is not None and sr2 is not None:
+                        sr1, sr2 = min(sr1, sr2), max(sr1, sr2)
+                    crit_ref = RangeRef(
+                        start_col=min(crit_rnode.start_col, crit_rnode.end_col),
+                        end_col=max(crit_rnode.start_col, crit_rnode.end_col),
+                        start_row=sr1,
+                        end_row=sr2,
+                    )
+                    try:
+                        crit_cols, c_start, c_end = _validate_range_ref(
+                            crit_ref, self._snapshot
+                        )
+                    except CalcError as exc:
+                        return _err_node(exc.code, "num")
+
+                    sum_cols: tuple[ColumnRef, ...] | None = None
+                    s_start = c_start
+                    if len(node.args) == 3 and not isinstance(node.args[2], OmittedArgNode):
+                        if not isinstance(node.args[2], RangeRefNode):
+                            return _err_node(ERR_VALUE, "num")
+                        sum_rnode = node.args[2]
+                        if not _is_fully_absolute_range(sum_rnode):
+                            return None
+                        ssr1, ssr2 = sum_rnode.start_row, sum_rnode.end_row
+                        if ssr1 is not None and ssr2 is not None:
+                            ssr1, ssr2 = min(ssr1, ssr2), max(ssr1, ssr2)
+                        sum_ref = RangeRef(
+                            start_col=min(sum_rnode.start_col, sum_rnode.end_col),
+                            end_col=max(sum_rnode.start_col, sum_rnode.end_col),
+                            start_row=ssr1,
+                            end_row=ssr2,
+                        )
+                        try:
+                            sum_cols, s_start, _s_end = _validate_range_ref(
+                                sum_ref, self._snapshot
+                            )
+                        except CalcError as exc:
+                            return _err_node(exc.code, "num")
+
+                    cond_kind: CondAggKind = (
+                        "COUNTIF"
+                        if canon == "COUNTIF"
+                        else ("SUMIF" if canon == "SUMIF" else "AVERAGEIF")
+                    )
+
+                    # Case 1: Constant criteria (literal or absolute cell ref) -> single O(N) pass
+                    crit_arg = node.args[1]
+                    const_crit_found = False
+                    const_crit_val: Any = None
+                    if isinstance(crit_arg, (StringNode, NumberNode, BoolNode)):
+                        const_crit_found = True
+                        const_crit_val = crit_arg.value
+                    elif isinstance(crit_arg, OmittedArgNode):
+                        const_crit_found = True
+                        const_crit_val = None
+                    elif isinstance(crit_arg, CellRefNode) and crit_arg.abs_row:
+                        try:
+                            const_crit_val = _read_single_cell(
+                                crit_arg.col_idx,
+                                crit_arg.row_idx,
+                                self._snapshot,
+                                self._overlay,
+                                self._temp_store,
+                            )
+                            const_crit_found = True
+                        except CalcError as exc:
+                            return _err_node(exc.code, "num")
+
+                    if const_crit_found:
+                        try:
+                            agg_val = eval_conditional_agg_streaming(
+                                func_name=cond_kind,
+                                crit_cols=crit_cols,
+                                crit_start=c_start,
+                                crit_end=c_end,
+                                crit_val=const_crit_val,
+                                sum_cols=sum_cols,
+                                sum_start=s_start,
+                                snapshot=self._snapshot,
+                                overlay=self._overlay,
+                                temp_store=self._temp_store,
+                            )
+                        except CalcError as exc:
+                            return _err_node(exc.code, "num")
+                        return _CompiledNode(val=pl.lit(float(agg_val)), err=None, kind="num")
+
+                    # Case 2: Row-wise relative criteria (e.g. `=COUNTIF($A:$A; A2)`)
+                    # -> O(N) 65k-batch Polars hash aggregation + O(1) per-row lookup!
+                    if len(crit_cols) != 1 or (sum_cols is not None and len(sum_cols) != 1):
+                        return None
+                    # If criteria comes from a DIFFERENT string column that itself contains
+                    # dynamic operator/wildcard patterns (`">10"`, `"*abc*"`), fall back cleanly
+                    if isinstance(crit_arg, CellRefNode) and 0 <= crit_arg.col_idx < len(
+                        self._snapshot.columns
+                    ):
+                        lookup_col_ref = self._snapshot.columns[crit_arg.col_idx]
+                        if (
+                            lookup_col_ref.col_id != crit_cols[0].col_id
+                            and column_has_dynamic_criteria_syntax(
+                                lookup_col_ref, self._snapshot, self._overlay, self._temp_store
+                            )
+                        ):
+                            return None
+                    crit_compiled = _compile(crit_arg)
+                    if crit_compiled is None:
+                        return None
+                    lookup_key = build_canonical_match_key_expr(
+                        crit_compiled.val, crit_compiled.kind
+                    )
+                    val_e, agg_err = build_hash_lookup_conditional_agg(
+                        func_name=cond_kind,
+                        crit_col=crit_cols[0],
+                        crit_start=c_start,
+                        crit_end=c_end,
+                        sum_col=sum_cols[0] if sum_cols is not None else None,
+                        sum_start=s_start,
+                        lookup_key_expr=lookup_key,
+                        snapshot=self._snapshot,
+                        overlay=self._overlay,
+                        temp_store=self._temp_store,
+                    )
+                    return _CompiledNode(
+                        val=val_e,
+                        err=_coalesce_errs(crit_compiled.err, agg_err),
+                        kind="num",
+                    )
 
                 return None
 

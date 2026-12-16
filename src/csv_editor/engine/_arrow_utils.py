@@ -544,6 +544,51 @@ def fetch_page_formulas_from_snapshot(
     return out
 
 
+def fetch_page_with_formulas_from_snapshot(
+    snapshot: TableSnapshot,
+    overlay: Mapping[str, Mapping[int, Any]],
+    formulas: Mapping[str, Mapping[int, str]],
+    temp_store: TempStore,
+    start_visual_row: int,
+    count: int,
+    col_ids: list[str] | None = None,
+) -> tuple[dict[str, list[Any]], dict[tuple[int, str], str]]:
+    """Fetch visual-row values and session-cached Calc formulas with a single row-ID lookup."""
+    if col_ids is None:
+        target_cols = snapshot.columns
+    else:
+        col_map = {c.col_id: c for c in snapshot.columns}
+        target_cols = tuple(col_map[cid] for cid in col_ids if cid in col_map)
+    if count <= 0 or snapshot.visible_rows <= 0:
+        return {c.col_id: [] for c in target_cols}, {}
+    start = max(0, start_visual_row)
+    if start >= snapshot.visible_rows:
+        return {c.col_id: [] for c in target_cols}, {}
+    actual_count = min(count, snapshot.visible_rows - start)
+    row_ids_path = active_row_ids_path(snapshot)
+    phys_ids: Sequence[int] = (
+        read_row_ids_slice(row_ids_path, start, actual_count, temp_store)
+        if row_ids_path is not None
+        else range(start, start + actual_count)
+    )
+    data = read_columns_for_physical_ids(target_cols, phys_ids, temp_store, overlay=overlay)
+    out_formulas: dict[tuple[int, str], str] = {}
+    if formulas:
+        allowed_cols = (
+            [c.col_id for c in snapshot.columns if c.col_id in formulas]
+            if col_ids is None
+            else [cid for cid in col_ids if cid in formulas]
+        )
+        for cid in allowed_cols:
+            col_fmap = formulas.get(cid)
+            if col_fmap:
+                for off, pid in enumerate(phys_ids):
+                    f_str = col_fmap.get(pid)
+                    if f_str is not None:
+                        out_formulas[(start + off, cid)] = f_str
+    return data, out_formulas
+
+
 def get_cell_formula_from_snapshot(
     snapshot: TableSnapshot,
     formulas: Mapping[str, Mapping[int, str]],

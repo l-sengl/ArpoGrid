@@ -13,8 +13,10 @@ import io
 import math
 import re
 import sys
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
@@ -38,11 +40,12 @@ from csv_editor.engine.numbers import (
     parse_int_scalar,
     parse_number_scalar,
 )
-from csv_editor.engine.sniffer import iter_csv_rows_explicit_eol
+from csv_editor.engine.sniffer import advance_quote_state, iter_csv_rows_explicit_eol
 from csv_editor.engine.temp_store import ManagedIpcWriter, TempStore
 from csv_editor.engine.types import (
     BATCH_SIZE,
     OVERLAY_PROMOTION_THRESHOLD,
+    SUSPICIOUS_MULTILINE_NEWLINE_THRESHOLD,
     CancelToken,
     ColumnRef,
     CsvImportConfig,
@@ -89,6 +92,40 @@ def _can_parse_series_as_float64(non_empty: pl.Series) -> bool:
 _BOM_ENCODINGS = frozenset(
     {"utf-8-sig", "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"}
 )
+
+_DECODE_ERROR_HANDLER_NAME = "csv_editor_count_replace"
+_decode_counter_tls = threading.local()
+_MAX_RAW_ROW_BUFFER_CHARS = 262_144
+
+
+@dataclass(slots=True)
+class RawCsvStreamStats:
+    """Mutable stream diagnostics populated during Gang-2 CSV reading."""
+
+    decoding_error_count: int = 0
+    nul_byte_count: int = 0
+    unclosed_quote_at_eof: bool = False
+    suspicious_multiline_cell_count: int = 0
+
+
+def _count_replace_error_handler(exc: UnicodeError) -> tuple[str | bytes, int]:
+    """`codecs` error handler identical to `'replace'` that counts actual decode replacements."""
+    replacement, next_pos = codecs.replace_errors(exc)
+    if isinstance(exc, UnicodeDecodeError):
+        counter: RawCsvStreamStats | None = getattr(_decode_counter_tls, "active_counter", None)
+        if counter is not None:
+            counter.decoding_error_count += 1
+    return replacement, next_pos
+
+
+codecs.register_error(_DECODE_ERROR_HANDLER_NAME, _count_replace_error_handler)
+
+
+def _count_cell_newlines(cell: str) -> int:
+    """Count logical line breaks (`\\r\\n`, `\\n`, `\\r`) inside a single cell string."""
+    if "\n" not in cell and "\r" not in cell:
+        return 0
+    return cell.count("\n") + cell.count("\r") - cell.count("\r\n")
 
 
 class _ByteCountingStream(io.RawIOBase):
@@ -143,6 +180,7 @@ def _iter_sanitized_chunks(
     strip_leading_bom: bool,
     cancel: CancelToken | None,
     chunk_chars: int = 65_536,
+    stream_stats: RawCsvStreamStats | None = None,
 ) -> Iterator[str]:
     """Yield decoded text chunks with NUL characters replaced by U+FFFD (no EOL translation)."""
     first_chunk = True
@@ -157,6 +195,8 @@ def _iter_sanitized_chunks(
             if strip_leading_bom and chunk.startswith("\ufeff"):
                 chunk = chunk[1:]
         if "\x00" in chunk:
+            if stream_stats is not None:
+                stream_stats.nul_byte_count += chunk.count("\x00")
             chunk = chunk.replace("\x00", "\ufffd")
         yield chunk
 
@@ -165,6 +205,7 @@ def _iter_sanitized_lines(
     text_stream: io.TextIOWrapper,
     strip_leading_bom: bool,
     cancel: CancelToken | None,
+    stream_stats: RawCsvStreamStats | None = None,
 ) -> Iterator[str]:
     """Yield decoded text lines with NUL characters replaced by U+FFFD."""
     first_line = True
@@ -180,6 +221,8 @@ def _iter_sanitized_lines(
                 line = line[1:]
 
         if "\x00" in line:
+            if stream_stats is not None:
+                stream_stats.nul_byte_count += line.count("\x00")
             line = line.replace("\x00", "\ufffd")
         yield line
 
@@ -707,6 +750,10 @@ def _choose_fast_import_backend(
         is_truncated=is_truncated,
     ):
         return None, False
+    if not is_truncated and cfg.quote_char is not None:
+        in_quotes_eof, _ = advance_quote_state(text, cfg.delimiter, cfg.quote_char)
+        if in_quotes_eof:
+            return None, False
 
     can_use_polars = (
         memory_mode != "eco"
@@ -793,6 +840,7 @@ def _try_polars_fast_import(
     unparsable_overlay_limit: int = OVERLAY_PROMOTION_THRESHOLD,
     backend: FastImportBackend = "polars",
     has_quoted_newline: bool = False,
+    suspicious_multiline_out: list[int] | None = None,
 ) -> TableSnapshot | None:
     """Gang-1 fast batched import (Polars Multi-Core or PyArrow C++ streaming); None -> Gang-2."""
     if cancel is not None:
@@ -857,6 +905,15 @@ def _try_polars_fast_import(
                 parse_options=parse_opts,
                 convert_options=convert_opts,
             )
+            # Reject binary columns inferred by PyArrow when invalid UTF-8 appeared in block 0;
+            # route to Gang-2 so invalid bytes are losslessly replaced and counted.
+            if any(
+                pa.types.is_binary(field.type) or pa.types.is_large_binary(field.type)
+                for field in pa_reader.schema
+            ):
+                pa_reader = None
+                pa.default_memory_pool().release_unused()
+                return None
             pl_schema = {
                 field.name: _pa_field_to_polars_for_fast_import(field.type)
                 for field in pa_reader.schema
@@ -989,11 +1046,12 @@ def _try_polars_fast_import(
     ipc_path = temp_store.next_path("base")
     writer = temp_store.create_writer(ipc_path, schema)
     total_rows = 0
+    suspicious_multiline_count = 0
     pending_df: pl.DataFrame | None = None
     est_rows = max(batch_size, total_bytes // 48)
 
     def _write_df_chunk(chunk_df: pl.DataFrame) -> None:
-        nonlocal total_rows, ipc_path, writer, schema
+        nonlocal total_rows, suspicious_multiline_count, ipc_path, writer, schema
         chunk_start = total_rows
         widen_needed = False
         widen_text_overrides: dict[int, dict[int, str]] = {}
@@ -1138,6 +1196,17 @@ def _try_polars_fast_import(
             else:
                 arr = s_c.to_arrow().cast(pa_type)
             arrays.append(arr)
+            if pa.types.is_string(pa_type) and s_c.dtype == pl.String and s_c.len() > 0:
+                max_len = s_c.str.len_bytes().max()
+                if isinstance(max_len, int) and max_len > SUSPICIOUS_MULTILINE_NEWLINE_THRESHOLD:
+                    susp_cnt = int(
+                        (
+                            s_c.str.count_matches(r"\r\n|\n|\r")
+                            > SUSPICIOUS_MULTILINE_NEWLINE_THRESHOLD
+                        ).sum()
+                    )
+                    if susp_cnt > 0:
+                        suspicious_multiline_count += susp_cnt
         writer.write_batch(pa.RecordBatch.from_arrays(arrays, schema=schema))
         total_rows += chunk_df.height
 
@@ -1209,6 +1278,8 @@ def _try_polars_fast_import(
         for c_idx, row_map in col_unparsable.items():
             if row_map and c_idx < len(physical_names):
                 unparsable_overrides_out[physical_names[c_idx]] = row_map
+    if suspicious_multiline_out is not None:
+        suspicious_multiline_out.append(suspicious_multiline_count)
 
     progress(100, t("engine.importer.turbo_done", rows=total_rows))
     column_refs = tuple(
@@ -1237,6 +1308,92 @@ def _try_polars_fast_import(
     )
 
 
+def _iter_csv_reader_with_diagnostics(
+    line_iter: Iterator[str],
+    *,
+    delimiter: str,
+    quote_char: str,
+    stream_stats: RawCsvStreamStats,
+) -> Iterator[list[str]]:
+    """Wrap C `csv.reader` to track suspicious multiline cells and unclosed quotes at EOF."""
+    cur_row_lines: list[str] = []
+    cur_row_chars = 0
+    folded_state: tuple[bool, bool] | None = None
+
+    def _tracking_lines() -> Iterator[str]:
+        nonlocal cur_row_chars, folded_state
+        for line in line_iter:
+            cur_row_chars += len(line)
+            if folded_state is not None:
+                folded_state = advance_quote_state(
+                    line, delimiter, quote_char, folded_state[0], folded_state[1]
+                )
+            elif cur_row_chars > _MAX_RAW_ROW_BUFFER_CHARS:
+                in_q, at_start = False, True
+                for prev in cur_row_lines:
+                    in_q, at_start = advance_quote_state(
+                        prev, delimiter, quote_char, in_q, at_start
+                    )
+                folded_state = advance_quote_state(line, delimiter, quote_char, in_q, at_start)
+                cur_row_lines.clear()
+            else:
+                cur_row_lines.append(line)
+            yield line
+
+    raw_reader = csv.reader(
+        _tracking_lines(),
+        delimiter=delimiter,
+        quotechar=quote_char,
+        quoting=csv.QUOTE_MINIMAL,
+        strict=False,
+    )
+    last_row_lines: list[str] = []
+    last_folded_state: tuple[bool, bool] | None = None
+    prev_line_num = 0
+
+    for row in raw_reader:
+        line_span = raw_reader.line_num - prev_line_num
+        prev_line_num = raw_reader.line_num
+        if line_span > SUSPICIOUS_MULTILINE_NEWLINE_THRESHOLD:
+            for cell in row:
+                if (
+                    len(cell) > SUSPICIOUS_MULTILINE_NEWLINE_THRESHOLD
+                    and _count_cell_newlines(cell) > SUSPICIOUS_MULTILINE_NEWLINE_THRESHOLD
+                ):
+                    stream_stats.suspicious_multiline_cell_count += 1
+        last_row_lines = cur_row_lines
+        last_folded_state = folded_state
+        cur_row_lines = []
+        cur_row_chars = 0
+        folded_state = None
+        yield row
+
+    if last_folded_state is not None:
+        if last_folded_state[0]:
+            stream_stats.unclosed_quote_at_eof = True
+    elif last_row_lines:
+        in_q, at_start = False, True
+        for seg in last_row_lines:
+            in_q, at_start = advance_quote_state(seg, delimiter, quote_char, in_q, at_start)
+        if in_q:
+            stream_stats.unclosed_quote_at_eof = True
+
+
+def _iter_explicit_eol_with_multiline_stats(
+    rows: Iterator[list[str]],
+    stream_stats: RawCsvStreamStats,
+) -> Iterator[list[str]]:
+    """Forward explicit-EOL rows while counting cells exceeding the multiline threshold."""
+    for row in rows:
+        for cell in row:
+            if (
+                len(cell) > SUSPICIOUS_MULTILINE_NEWLINE_THRESHOLD
+                and _count_cell_newlines(cell) > SUSPICIOUS_MULTILINE_NEWLINE_THRESHOLD
+            ):
+                stream_stats.suspicious_multiline_cell_count += 1
+        yield row
+
+
 @contextmanager
 def open_raw_csv_rows(
     cfg: CsvImportConfig,
@@ -1244,6 +1401,7 @@ def open_raw_csv_rows(
     cancel: CancelToken | None = None,
     progress: ProgressCallback = noop_progress,
     report_progress: bool = True,
+    stream_stats: RawCsvStreamStats | None = None,
 ) -> Iterator[Iterator[list[str]]]:
     """Open a fault-tolerant streaming row iterator over a raw CSV file.
 
@@ -1261,29 +1419,53 @@ def open_raw_csv_rows(
     text_stream = io.TextIOWrapper(
         buffered,
         encoding=cfg.encoding,
-        errors="replace",
+        errors=_DECODE_ERROR_HANDLER_NAME if stream_stats is not None else "replace",
         newline="",
     )
 
+    prev_counter: RawCsvStreamStats | None = getattr(_decode_counter_tls, "active_counter", None)
+    _decode_counter_tls.active_counter = stream_stats
     try:
         reader: Iterator[list[str]]
         if _gang2_needs_explicit_eol(cfg, file_path):
-            chunk_iter = _iter_sanitized_chunks(text_stream, strip_leading_bom, cancel)
-            reader = iter_csv_rows_explicit_eol(
+            chunk_iter = _iter_sanitized_chunks(
+                text_stream, strip_leading_bom, cancel, stream_stats=stream_stats
+            )
+
+            def _mark_unclosed() -> None:
+                if stream_stats is not None:
+                    stream_stats.unclosed_quote_at_eof = True
+
+            raw_explicit = iter_csv_rows_explicit_eol(
                 chunk_iter,
                 delimiter=cfg.delimiter,
                 quote_char=cfg.quote_char,
                 line_terminator=cfg.line_terminator,
                 cancel=cancel,
+                on_unclosed_quote=_mark_unclosed if stream_stats is not None else None,
+            )
+            reader = (
+                _iter_explicit_eol_with_multiline_stats(raw_explicit, stream_stats)
+                if stream_stats is not None
+                else raw_explicit
             )
         else:
-            line_iter = _iter_sanitized_lines(text_stream, strip_leading_bom, cancel)
+            line_iter = _iter_sanitized_lines(
+                text_stream, strip_leading_bom, cancel, stream_stats=stream_stats
+            )
             if cfg.quote_char is None:
                 reader = csv.reader(
                     line_iter,
                     delimiter=cfg.delimiter,
                     quoting=csv.QUOTE_NONE,
                     strict=False,
+                )
+            elif stream_stats is not None:
+                reader = _iter_csv_reader_with_diagnostics(
+                    line_iter,
+                    delimiter=cfg.delimiter,
+                    quote_char=cfg.quote_char,
+                    stream_stats=stream_stats,
                 )
             else:
                 reader = csv.reader(
@@ -1295,6 +1477,7 @@ def open_raw_csv_rows(
                 )
         yield reader
     finally:
+        _decode_counter_tls.active_counter = prev_counter
         text_stream.close()
 
 
@@ -1313,6 +1496,7 @@ def import_row_iterator_to_ipc(
     unparsable_overlay_limit: int = OVERLAY_PROMOTION_THRESHOLD,
     diagnostics_out: list[ImportDiagnostics] | None = None,
     snapshot_description: str | None = None,
+    stream_stats: RawCsvStreamStats | None = None,
 ) -> TableSnapshot:
     """Stream arbitrary CSV rows into 65k-row Arrow IPC batches with dynamic Batch-1+ overhangs.
 
@@ -1738,6 +1922,18 @@ def import_row_iterator_to_ipc(
                 max_col_count=len(headers),
                 too_long_row_count=too_long_row_count,
                 too_short_row_count=too_short_row_count,
+                decoding_error_count=(
+                    stream_stats.decoding_error_count if stream_stats is not None else 0
+                ),
+                nul_byte_count=stream_stats.nul_byte_count if stream_stats is not None else 0,
+                unclosed_quote_at_eof=(
+                    stream_stats.unclosed_quote_at_eof if stream_stats is not None else False
+                ),
+                suspicious_multiline_cell_count=(
+                    stream_stats.suspicious_multiline_cell_count
+                    if stream_stats is not None
+                    else 0
+                ),
             )
         )
 
@@ -1796,6 +1992,7 @@ def import_csv_to_ipc(
         cfg, file_path, total_bytes, memory_mode
     )
     if fast_backend is not None:
+        suspicious_multiline_out: list[int] = []
         fast_snap = _try_polars_fast_import(
             cfg=cfg,
             file_path=file_path,
@@ -1808,6 +2005,7 @@ def import_csv_to_ipc(
             unparsable_overlay_limit=unparsable_overlay_limit,
             backend=fast_backend,
             has_quoted_newline=has_quoted_newline,
+            suspicious_multiline_out=suspicious_multiline_out,
         )
         if fast_snap is not None:
             if diagnostics_out is not None:
@@ -1818,12 +2016,18 @@ def import_csv_to_ipc(
                         max_col_count=n_cols,
                         too_long_row_count=0,
                         too_short_row_count=0,
+                        suspicious_multiline_cell_count=(
+                            suspicious_multiline_out[0] if suspicious_multiline_out else 0
+                        ),
                     )
                 )
             return fast_snap
 
     progress(0, t("engine.importer.opening", name=file_path.name))
-    with open_raw_csv_rows(cfg, cancel=cancel, progress=progress) as reader:
+    stream_stats = RawCsvStreamStats()
+    with open_raw_csv_rows(
+        cfg, cancel=cancel, progress=progress, stream_stats=stream_stats
+    ) as reader:
         return import_row_iterator_to_ipc(
             reader,
             cfg,
@@ -1834,4 +2038,5 @@ def import_csv_to_ipc(
             unparsable_overrides_out=unparsable_overrides_out,
             unparsable_overlay_limit=unparsable_overlay_limit,
             diagnostics_out=diagnostics_out,
+            stream_stats=stream_stats,
         )
