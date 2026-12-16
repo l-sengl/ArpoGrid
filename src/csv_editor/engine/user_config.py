@@ -105,6 +105,9 @@ class UserConfig:
     date_dialog_target_format: str = "TT.MM.JJJJ"
     date_dialog_locale: Literal["de", "en"] = "de"
 
+    # Last folder used by File -> Open (empty = unset; falls back to the home directory).
+    last_open_dir: str = ""
+
     def to_dict(self) -> dict[str, Any]:
         """Serialize configuration to a plain JSON-compatible dictionary."""
         return {
@@ -125,6 +128,7 @@ class UserConfig:
             "text_to_cols_trim_whitespace": bool(self.text_to_cols_trim_whitespace),
             "date_dialog_target_format": str(self.date_dialog_target_format),
             "date_dialog_locale": str(self.date_dialog_locale),
+            "last_open_dir": str(self.last_open_dir),
         }
 
     @classmethod
@@ -229,6 +233,11 @@ class UserConfig:
                 data, "date_dialog_target_format", defaults.date_dialog_target_format
             ),
             date_dialog_locale=date_dialog_locale,
+            last_open_dir=(
+                data["last_open_dir"].strip()
+                if isinstance(data.get("last_open_dir"), str)
+                else defaults.last_open_dir
+            ),
         )
 
     def to_export_config(self, path: Path) -> CsvExportConfig:

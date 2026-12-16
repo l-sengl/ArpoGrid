@@ -26,7 +26,7 @@
     "unknown": "unknown",
     "save_as_default": "Save as Default",
     "file_filters": {
-      "csv_open": "CSV Files (*.csv *.tsv *.txt);;All Files (*)",
+      "open_supported": "All Supported Files (*.csv *.tsv *.txt *.xlsx *.xlsm *.xls *.xlsb *.ods);;CSV Files (*.csv *.tsv *.txt);;Spreadsheets (*.xlsx *.xlsm *.xls *.xlsb *.ods);;All Files (*)",
       "csv_open_star": "CSV Files (*.csv *.tsv *.txt);;All Files (*.*)",
       "csv_save": "CSV Files (*.csv);;Text Files (*.txt);;All Files (*)",
       "csv_save_simple": "CSV Files (*.csv);;All Files (*.*)",
@@ -188,6 +188,7 @@
     "operation_failed": "Operation failed:\n{error}",
     "new_csv_created": "New empty CSV created.",
     "readonly_dir_notice": "Folder is read-only — opening '{name}' in read-only mode.",
+    "save_csv_redirect": "'{name}' is not a CSV file and is never overwritten. Please save it as CSV.",
     "loaded": "Loaded: {name}{mode_hint} ({rows:,} rows)",
     "repaired_loaded": "Loaded with repair: {name}{mode_hint} ({rows:,} rows — {repaired:,} repaired, {ambiguous:,} ambiguous, {unresolved:,} unresolved)",
     "collapse_done": "Collapsed {rows:,} row(s) ({dropped} empty overhang column(s) removed).",
@@ -407,6 +408,9 @@
     "import_wizard": {
       "title": "CSV Import Wizard — {name}",
       "file_label": "<b>File:</b> {path}",
+      "title_spreadsheet": "Spreadsheet Import Wizard — {name}",
+      "group_sheet": "Worksheet",
+      "sheet_label": "Table / Sheet:",
       "group_format": "Format && Encoding",
       "encoding": "Character Set (Encoding):",
       "delimiter": "Delimiter:",
@@ -819,7 +823,12 @@
       "turbo_opened": "File opened (Turbo): {name}",
       "opening": "Opening {name}...",
       "done": "Import finished ({rows:,} rows).",
-      "opened": "File opened: {name}"
+      "opened": "File opened: {name}",
+      "spreadsheet_unreadable": "'{name}' could not be read. The file is corrupt or not a valid spreadsheet.",
+      "spreadsheet_protected": "'{name}' is password-protected or encrypted and cannot be imported.",
+      "spreadsheet_missing_dep": "Spreadsheet import requires the 'python-calamine' package.",
+      "sheet_not_found": "Worksheet '{sheet}' was not found in the file.",
+      "reading_rows": "Reading spreadsheet ({rows:,} rows)..."
     },
     "exporter": {
       "overwrite_locked": "Target file '{name}' could not be overwritten (it may be open in another program such as Excel or read-only): {error}",

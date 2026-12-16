@@ -17,6 +17,7 @@ from pathlib import Path
 
 from charset_normalizer import from_bytes as cn_from_bytes
 
+from csv_editor.engine.importers import SOURCE_FORMAT_SPREADSHEET, detect_source_format
 from csv_editor.engine.types import (
     CancelToken,
     CsvImportConfig,
@@ -523,6 +524,15 @@ def _build_preview(
     except csv.Error:
         pass
 
+    return build_preview_from_rows(raw_rows, cfg, preview_limit=preview_limit)
+
+
+def build_preview_from_rows(
+    raw_rows: list[list[str]],
+    cfg: CsvImportConfig,
+    preview_limit: int = SNIFF_PREVIEW_ROWS,
+) -> tuple[list[str], list[list[str]]]:
+    """Build (headers, preview_rows) from already-skipped raw rows (shared by all formats)."""
     if not raw_rows:
         return [], []
 
@@ -624,6 +634,13 @@ def sniff_csv(
     Any parameter supplied via `override` takes precedence over auto-detection.
     """
     file_path = Path(path)
+    if detect_source_format(
+        file_path, override.source_format if override is not None else "auto"
+    ) == SOURCE_FORMAT_SPREADSHEET:
+        from csv_editor.engine.importers import spreadsheet
+
+        return spreadsheet.sniff_spreadsheet(file_path, override, preview_limit=preview_limit)
+
     with open(file_path, "rb") as f:
         raw = f.read(sample_bytes)
 

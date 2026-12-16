@@ -390,14 +390,27 @@ def test_open_file_dialog_remembers_last_opened_directory_in_instance(
         win.open_file_dialog()
         assert seen_dirs[-1] == str(dir_c.resolve())
 
-        # 6. Fresh window instance does not inherit the previous instance's folder
+        # 6. Phase 35: Fresh window instance inherits the persisted folder across restarts,
+        #    and falls back to Path.home() when that folder no longer exists.
         win2 = MainWindow()
         qtbot.addWidget(win2)
         try:
             win2.open_file_dialog()
-            assert seen_dirs[-1] == str(Path.home())
+            assert seen_dirs[-1] == str(dir_c.resolve())
         finally:
             win2.close()
+
+        win.close()
+        file_c.unlink()
+        dir_c.rmdir()
+
+        win3 = MainWindow()
+        qtbot.addWidget(win3)
+        try:
+            win3.open_file_dialog()
+            assert seen_dirs[-1] == str(Path.home())
+        finally:
+            win3.close()
     finally:
         win.close()
         QThreadPool.globalInstance().waitForDone(3000)

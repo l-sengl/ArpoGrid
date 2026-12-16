@@ -26,7 +26,7 @@ from csv_editor.engine import (
     dates,
     exporter,
     formulas,
-    importer,
+    importers,
     jagged_repair,
     mojibake,
     numbers,
@@ -307,7 +307,7 @@ class CsvEngine:
         """Stream-import a CSV file into 65,536-row uncompressed Arrow IPC batches."""
         unparsable_overrides: dict[str, dict[int, str]] = {}
         diagnostics: list[ImportDiagnostics] = []
-        snapshot = importer.import_csv_to_ipc(
+        snapshot = importers.import_to_ipc(
             cfg, self._temp_store, cancel=cancel, progress=progress,
             memory_mode=self._temp_store.memory_mode,
             unparsable_overrides_out=unparsable_overrides,

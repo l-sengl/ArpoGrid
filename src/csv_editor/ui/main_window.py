@@ -64,6 +64,7 @@ from csv_editor.engine.file_lock import (
     capture_file_fingerprint,
     has_external_modification,
 )
+from csv_editor.engine.importers import SPREADSHEET_EXTENSIONS, is_non_csv_source
 from csv_editor.engine.jagged_repair import JaggedRepairConfig, JaggedRepairSummary
 from csv_editor.engine.recipe import Recipe, RecipeRunner
 from csv_editor.engine.types import (
@@ -365,6 +366,7 @@ class MainWindow(QMainWindow):
         self._user_config: UserConfig = UserConfig()
         self._current_file: Path | None = None
         self._last_open_dir: Path | None = None
+        self._source_is_non_csv: bool = False
         self._clean_snapshot: TableSnapshot | None = None
         self._active_export_template: CsvExportConfig | None = None
         self._lock_manager = DocumentLockManager()
@@ -982,6 +984,7 @@ class MainWindow(QMainWindow):
             if self._migrate_legacy_qsettings(cfg):
                 save_user_config(cfg, path=self._config_path)
         self._user_config = cfg
+        self._last_open_dir = self._saved_open_dir(cfg.last_open_dir)
         self.apply_memory_mode(
             cfg.memory_mode,
             custom_budget_mb=cfg.memory_custom_budget_mb,
@@ -1007,7 +1010,10 @@ class MainWindow(QMainWindow):
         )
         if dlg.exec() != SettingsDialog.DialogCode.Accepted:
             return
-        self.apply_user_config(dlg.get_config(), persist=True)
+        new_cfg = dlg.get_config()
+        if not new_cfg.last_open_dir and self._user_config.last_open_dir:
+            new_cfg.last_open_dir = self._user_config.last_open_dir
+        self.apply_user_config(new_cfg, persist=True)
 
     def apply_user_config(self, cfg: UserConfig, persist: bool = True) -> None:
         """Apply a `UserConfig` live to the window/engine and optionally persist it."""
@@ -1329,6 +1335,7 @@ class MainWindow(QMainWindow):
         self._lock_manager.release()
         snapshot = self._engine.new_document(columns=columns, initial_rows=initial_rows)
         self._current_file = None
+        self._source_is_non_csv = False
         self._doc_open_mode = "normal"
         self._working_copy_source_name = None
         self._file_fingerprint = None
@@ -1357,6 +1364,29 @@ class MainWindow(QMainWindow):
         self._create_new_document_without_prompt(columns=columns, initial_rows=initial_rows)
         return True
 
+    @staticmethod
+    def _saved_open_dir(raw: str) -> Path | None:
+        """Return the persisted open folder if it still exists, else None (-> home fallback)."""
+        if not raw:
+            return None
+        try:
+            candidate = Path(raw)
+            return candidate if candidate.is_dir() else None
+        except (OSError, ValueError):
+            return None
+
+    def _remember_open_dir(self, file_path: Path) -> None:
+        """Remember the folder of the last opened file in memory and persistently."""
+        folder = file_path.resolve().parent
+        self._last_open_dir = folder
+        if self._user_config.last_open_dir == str(folder):
+            return
+        self._user_config.last_open_dir = str(folder)
+        try:
+            save_user_config(self._user_config, path=self._config_path)
+        except OSError:
+            pass
+
     def _get_open_start_dir(self) -> str:
         """Return the initial directory for the Open dialog within this app instance."""
         if self._last_open_dir is not None and self._last_open_dir.is_dir():
@@ -1370,7 +1400,7 @@ class MainWindow(QMainWindow):
             self,
             t("dialogs.open_file.title"),
             self._get_open_start_dir(),
-            t("common.file_filters.csv_open"),
+            t("common.file_filters.open_supported"),
         )
         if filename:
             self.open_csv_with_wizard(Path(filename))
@@ -1496,13 +1526,18 @@ class MainWindow(QMainWindow):
         if resolved_mode is None:
             self._restore_previous_lock_state(*prev_lock)
             return
-        wizard = ImportWizardDialog(
-            self._engine,
-            path,
-            parent=self,
-            user_config=self._user_config,
-            config_path=self._config_path,
-        )
+        try:
+            wizard = ImportWizardDialog(
+                self._engine,
+                path,
+                parent=self,
+                user_config=self._user_config,
+                config_path=self._config_path,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._restore_previous_lock_state(*prev_lock)
+            QMessageBox.critical(self, t("common.error"), str(exc))
+            return
         wizard.defaults_saved.connect(self._on_dialog_defaults_saved)
         if wizard.exec() != ImportWizardDialog.DialogCode.Accepted:
             self._restore_previous_lock_state(*prev_lock)
@@ -1542,19 +1577,26 @@ class MainWindow(QMainWindow):
             if resolved_mode != "normal":
                 self._lock_manager.release()
 
-        concrete_eol = _detect_concrete_eol(file_path, cfg.line_terminator)
-        next_export_template = CsvExportConfig(
-            path=file_path,
-            encoding=cfg.encoding,
-            delimiter=cfg.delimiter,
-            quote_char=cfg.quote_char or "",
-            line_terminator=concrete_eol,
-            include_header=cfg.has_header,
-        )
+        non_csv_source = is_non_csv_source(file_path, cfg.source_format)
+        next_export_template: CsvExportConfig | None
+        if non_csv_source:
+            # Spreadsheets: never derive CSV dialect from the binary file; use user defaults.
+            next_export_template = None
+        else:
+            concrete_eol = _detect_concrete_eol(file_path, cfg.line_terminator)
+            next_export_template = CsvExportConfig(
+                path=file_path,
+                encoding=cfg.encoding,
+                delimiter=cfg.delimiter,
+                quote_char=cfg.quote_char or "",
+                line_terminator=concrete_eol,
+                include_header=cfg.has_header,
+            )
 
         def _on_loaded(snapshot: TableSnapshot) -> None:
             self._doc_open_mode = resolved_mode
-            self._last_open_dir = file_path.resolve().parent
+            self._source_is_non_csv = non_csv_source
+            self._remember_open_dir(file_path)
             if resolved_mode == "working_copy":
                 self._current_file = None
                 self._working_copy_source_name = file_path.name
@@ -1691,7 +1733,8 @@ class MainWindow(QMainWindow):
         def _on_repaired_loaded(result: tuple[TableSnapshot, JaggedRepairSummary]) -> None:
             snapshot, summary = result
             self._doc_open_mode = resolved_mode
-            self._last_open_dir = file_path.resolve().parent
+            self._source_is_non_csv = False
+            self._remember_open_dir(file_path)
             if resolved_mode == "working_copy":
                 self._current_file = None
                 self._working_copy_source_name = file_path.name
@@ -1955,6 +1998,15 @@ class MainWindow(QMainWindow):
         snap = self._model.snapshot
         if snap is None:
             return False
+        if self._source_is_non_csv and self._current_file is not None:
+            # Spreadsheet sources are never overwritten: redirect to "Save as CSV...".
+            self.statusBar().showMessage(
+                t("status.save_csv_redirect", name=self._current_file.name), 6000
+            )
+            return self.export_file_dialog(
+                close_after_save=close_after_save,
+                on_saved_callback=on_saved_callback,
+            )
         if self._current_file is None or self._doc_open_mode in ("read_only", "working_copy"):
             return self.export_file_dialog(
                 close_after_save=close_after_save,
@@ -2043,7 +2095,9 @@ class MainWindow(QMainWindow):
             return False
 
         default_path = (
-            self._current_file.with_name(f"{self._current_file.stem}_export.csv")
+            self._current_file.with_name(f"{self._current_file.stem}.csv")
+            if self._current_file is not None and self._source_is_non_csv
+            else self._current_file.with_name(f"{self._current_file.stem}_export.csv")
             if self._current_file is not None
             else Path.home() / t("common.untitled_csv")
         )
@@ -2105,6 +2159,7 @@ class MainWindow(QMainWindow):
         def _on_exported(_: Any) -> None:
             new_target = Path(cfg.path)
             self._current_file = new_target
+            self._source_is_non_csv = False
             self._working_copy_source_name = None
             self._active_export_template = cfg
             self._file_fingerprint = capture_file_fingerprint(new_target)
@@ -3177,7 +3232,7 @@ class MainWindow(QMainWindow):
             for url in mime.urls():
                 if url.isLocalFile():
                     suffix = Path(url.toLocalFile()).suffix.lower()
-                    if suffix in (".csv", ".tsv", ".txt", ".json"):
+                    if suffix in (".csv", ".tsv", ".txt", ".json", *SPREADSHEET_EXTENSIONS):
                         event.acceptProposedAction()
                         return
         event.ignore()
@@ -3206,7 +3261,9 @@ class MainWindow(QMainWindow):
                             0, lambda p=path: self._load_and_open_recipe_file(p)
                         )
                         return
-                    if path.is_file() and path.suffix.lower() in (".csv", ".tsv", ".txt"):
+                    if path.is_file() and path.suffix.lower() in (
+                        ".csv", ".tsv", ".txt", *SPREADSHEET_EXTENSIONS
+                    ):
                         event.acceptProposedAction()
                         QTimer.singleShot(0, lambda p=path: self.open_csv_with_wizard(p))
                         return

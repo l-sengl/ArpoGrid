@@ -746,7 +746,7 @@ def build_new_document_snapshot(
 
 def serialize_import_config(cfg: CsvImportConfig) -> dict[str, Any]:
     """Serialize `CsvImportConfig` into the recipe-recorder metadata dict."""
-    return {
+    data: dict[str, Any] = {
         "encoding": cfg.encoding,
         "delimiter": cfg.delimiter,
         "quote_char": cfg.quote_char,
@@ -758,6 +758,11 @@ def serialize_import_config(cfg: CsvImportConfig) -> dict[str, Any]:
         "import_date_target_format": cfg.import_date_target_format,
         "trim_whitespace": cfg.trim_whitespace,
     }
+    if cfg.source_format != "auto":
+        data["source_format"] = cfg.source_format
+    if cfg.sheet_name is not None:
+        data["sheet_name"] = cfg.sheet_name
+    return data
 
 
 def serialize_export_config(cfg: CsvExportConfig, only_visible: bool) -> dict[str, Any]:

@@ -15,12 +15,15 @@ dependencies = [
     "numpy>=1.26.0",
     "charset-normalizer>=3.3.0",
     "psutil>=6.0.0",
+    "python-calamine>=0.3.0",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.2.0",
     "pytest-qt>=4.4.0",
+    "openpyxl>=3.1.0",
+    "xlsxwriter>=3.1.0",
     "ruff>=0.6.0",
     "mypy>=1.11.0",
     "pyinstaller>=6.10.0",
@@ -66,5 +69,6 @@ module = [
     "pyarrow.*",
     "psutil.*",
     "charset_normalizer.*",
+    "python_calamine.*",
 ]
 ignore_missing_imports = true

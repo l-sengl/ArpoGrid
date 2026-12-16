@@ -273,6 +273,10 @@ class RecipeRunner:
                     imp.get("import_date_target_format", "YYYY-MM-DD")
                 ),
                 trim_whitespace=bool(imp.get("trim_whitespace", False)),
+                source_format=str(imp.get("source_format", "auto")),
+                sheet_name=(
+                    str(imp["sheet_name"]) if imp.get("sheet_name") is not None else None
+                ),
             )
             progress(0, t("engine.recipe.importing", name=in_path.name))
             engine.load_csv(

@@ -26,7 +26,7 @@
     "unknown": "unbekannt",
     "save_as_default": "Als Standard speichern",
     "file_filters": {
-      "csv_open": "CSV-Dateien (*.csv *.tsv *.txt);;Alle Dateien (*)",
+      "open_supported": "Alle unterstützten Dateien (*.csv *.tsv *.txt *.xlsx *.xlsm *.xls *.xlsb *.ods);;CSV-Dateien (*.csv *.tsv *.txt);;Tabellenkalkulationen (*.xlsx *.xlsm *.xls *.xlsb *.ods);;Alle Dateien (*)",
       "csv_open_star": "CSV-Dateien (*.csv *.tsv *.txt);;Alle Dateien (*.*)",
       "csv_save": "CSV-Dateien (*.csv);;Textdateien (*.txt);;Alle Dateien (*)",
       "csv_save_simple": "CSV-Dateien (*.csv);;Alle Dateien (*.*)",
@@ -188,6 +188,7 @@
     "operation_failed": "Operation fehlgeschlagen:\n{error}",
     "new_csv_created": "Neue leere CSV erstellt.",
     "readonly_dir_notice": "Ordner ist schreibgeschützt — '{name}' wird schreibgeschützt geöffnet.",
+    "save_csv_redirect": "'{name}' ist keine CSV-Datei und wird nie überschrieben. Bitte als CSV speichern.",
     "loaded": "Geladen: {name}{mode_hint} ({rows:,} Zeilen)",
     "repaired_loaded": "Repariert geladen: {name}{mode_hint} ({rows:,} Zeilen — {repaired:,} gelöst, {ambiguous:,} mehrdeutig, {unresolved:,} ungelöst)",
     "collapse_done": "{rows:,} Zeile(n) eingekürzt ({dropped} leere Überhang-Spalte(n) entfernt).",
@@ -407,6 +408,9 @@
     "import_wizard": {
       "title": "CSV-Import-Assistent — {name}",
       "file_label": "<b>Datei:</b> {path}",
+      "title_spreadsheet": "Tabellenkalkulations-Import-Assistent — {name}",
+      "group_sheet": "Arbeitsblatt",
+      "sheet_label": "Tabelle / Sheet:",
       "group_format": "Format && Kodierung",
       "encoding": "Zeichensatz (Encoding):",
       "delimiter": "Trennzeichen:",
@@ -819,7 +823,12 @@
       "turbo_opened": "Datei geöffnet (Turbo): {name}",
       "opening": "Öffne {name}...",
       "done": "Import abgeschlossen ({rows:,} Zeilen).",
-      "opened": "Datei geöffnet: {name}"
+      "opened": "Datei geöffnet: {name}",
+      "spreadsheet_unreadable": "'{name}' konnte nicht gelesen werden. Die Datei ist beschädigt oder keine gültige Tabellenkalkulation.",
+      "spreadsheet_protected": "'{name}' ist passwortgeschützt oder verschlüsselt und kann nicht importiert werden.",
+      "spreadsheet_missing_dep": "Der Tabellenkalkulations-Import benötigt das Paket 'python-calamine'.",
+      "sheet_not_found": "Das Arbeitsblatt '{sheet}' wurde in der Datei nicht gefunden.",
+      "reading_rows": "Lese Tabellenkalkulation ({rows:,} Zeilen)..."
     },
     "exporter": {
       "overwrite_locked": "Zieldatei '{name}' konnte nicht überschrieben werden (möglicherweise in einem anderen Programm wie Excel geöffnet oder schreibgeschützt): {error}",

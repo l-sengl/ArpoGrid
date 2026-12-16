@@ -138,6 +138,9 @@ class CsvImportConfig:
     column_types: dict[int, ImportColumnType] = field(default_factory=dict)
     import_date_target_format: str = "YYYY-MM-DD"
     trim_whitespace: bool = False
+    # Phase 35: multi-format import ("auto" | "csv" | "spreadsheet") + worksheet selection.
+    source_format: str = "auto"
+    sheet_name: str | None = None
 
 
 @dataclass(slots=True)
@@ -187,6 +190,9 @@ class SniffResult:
     preview_headers: list[str]
     preview_rows: list[list[str]]
     had_encoding_replacements: bool = False
+    # Phase 35: spreadsheet worksheets ("csv" sources leave this empty).
+    available_sheets: list[str] = field(default_factory=list)
+    source_format: str = "csv"
 
 
 @dataclass(frozen=True, slots=True)

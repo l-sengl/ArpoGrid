@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 
 from csv_editor.engine.csv_engine import CsvEngine
 from csv_editor.engine.dates import get_import_column_type_options
+from csv_editor.engine.importers import is_non_csv_source
 from csv_editor.engine.jagged_repair import JaggedRepairConfig
 from csv_editor.engine.types import (
     CsvImportConfig,
@@ -120,8 +121,13 @@ class ImportWizardDialog(QDialog):
         self._last_headers: list[str] = []
         self._repair_config: JaggedRepairConfig | None = None
         self.column_type_combos: list[QComboBox] = []
+        self._is_spreadsheet = is_non_csv_source(self._file_path)
 
-        self.setWindowTitle(t("dialogs.import_wizard.title", name=self._file_path.name))
+        self.setWindowTitle(
+            t("dialogs.import_wizard.title_spreadsheet", name=self._file_path.name)
+            if self._is_spreadsheet
+            else t("dialogs.import_wizard.title", name=self._file_path.name)
+        )
         self.resize(900, 620)
 
         self._build_ui()
@@ -178,6 +184,16 @@ class ImportWizardDialog(QDialog):
         left_form.addRow(t("dialogs.import_wizard.eol"), eol_row)
 
         options_row.addWidget(left_group, 1)
+
+        # Spreadsheet sources (.xlsx/.xls/.xlsb/.ods): worksheet picker replaces CSV dialect.
+        self.sheet_group = QGroupBox(t("dialogs.import_wizard.group_sheet"), self)
+        sheet_form = QFormLayout(self.sheet_group)
+        self.sheet_combo = QComboBox(self)
+        self.sheet_combo.setMinimumContentsLength(18)
+        sheet_form.addRow(t("dialogs.import_wizard.sheet_label"), self.sheet_combo)
+        options_row.addWidget(self.sheet_group, 1)
+        left_group.setVisible(not self._is_spreadsheet)
+        self.sheet_group.setVisible(self._is_spreadsheet)
 
         right_group = QGroupBox(t("dialogs.import_wizard.group_rows_types"), self)
         right_form = QFormLayout(right_group)
@@ -288,6 +304,7 @@ class ImportWizardDialog(QDialog):
         bottom_row.addWidget(self.save_default_button)
         bottom_row.addWidget(self.save_default_status_label)
         bottom_row.addWidget(self.advanced_repair_button)
+        self.advanced_repair_button.setVisible(not self._is_spreadsheet)
         bottom_row.addStretch(1)
 
         buttons = QDialogButtonBox(
@@ -316,6 +333,13 @@ class ImportWizardDialog(QDialog):
         self.all_as_text_check.toggled.connect(self._on_all_as_text_toggled)
         self.trim_whitespace_check.toggled.connect(self._on_option_changed)
         self.date_target_format_combo.currentIndexChanged.connect(self._on_option_changed)
+        self.sheet_combo.currentIndexChanged.connect(self._on_sheet_changed)
+
+    def _on_sheet_changed(self) -> None:
+        if self._updating_controls:
+            return
+        self._column_types.clear()
+        self.refresh_preview()
 
     def _apply_user_import_preferences(self, detected_cfg: CsvImportConfig) -> None:
         """Apply file-independent user import defaults without touching sniffed dialect."""
@@ -602,6 +626,12 @@ class ImportWizardDialog(QDialog):
             column_types=effective_col_types,
             import_date_target_format=target_fmt,
             trim_whitespace=self.trim_whitespace_check.isChecked(),
+            source_format="spreadsheet" if self._is_spreadsheet else "auto",
+            sheet_name=(
+                str(self.sheet_combo.currentData())
+                if self._is_spreadsheet and self.sheet_combo.currentData() is not None
+                else None
+            ),
         )
 
     def refresh_preview(self) -> None:
@@ -611,7 +641,20 @@ class ImportWizardDialog(QDialog):
         self._apply_sniff_result(result, populate_controls=False)
 
     def _apply_sniff_result(self, result: SniffResult, populate_controls: bool) -> None:
-        if populate_controls:
+        if self._is_spreadsheet:
+            self._updating_controls = True
+            try:
+                if self.sheet_combo.count() != len(result.available_sheets) or populate_controls:
+                    self.sheet_combo.clear()
+                    for name in result.available_sheets:
+                        self.sheet_combo.addItem(name, name)
+                target = result.detected_config.sheet_name
+                idx = self.sheet_combo.findData(target) if target is not None else -1
+                if idx >= 0:
+                    self.sheet_combo.setCurrentIndex(idx)
+            finally:
+                self._updating_controls = False
+        if populate_controls and not self._is_spreadsheet:
             self._updating_controls = True
             try:
                 cfg = result.detected_config
