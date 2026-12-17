@@ -79,21 +79,33 @@ TORTURE_ROWS=5000000 uv run pytest tests/test_memory_and_scale.py -v
 uv run ruff check .
 ```
 
-## Standalone Build (PyInstaller)
+## Standalone Builds & Multi-OS Releases
+
+Build portable standalone bundles locally (each script runs PyInstaller, verifies bundled locales, runs CLI + offscreen GUI smoke tests, and emits a SHA-256 checksum):
 
 ```powershell
-# Windows
-uv run pyinstaller --noconfirm --windowed --name csv-editor --collect-all polars --collect-all pyarrow --add-data "src/csv_editor/locales;csv_editor/locales" src/csv_editor/main.py
+# Windows (.zip portable bundle)
+powershell -ExecutionPolicy Bypass -File packaging/windows/build_windows.ps1
 ```
 
 ```bash
-# Linux
-uv run pyinstaller --noconfirm --windowed --name csv-editor --collect-all polars --collect-all pyarrow --add-data "src/csv_editor/locales:csv_editor/locales" src/csv_editor/main.py
+# Linux (.tar.gz portable bundle + .desktop launcher)
+bash packaging/linux/build_linux.sh
 ```
 
 ```bash
-# macOS (.app bundle + compressed .dmg + smoke tests)
+# macOS (.app bundle + compressed .dmg)
 bash packaging/macos/build_dmg.sh
 ```
 
-Automated macOS `.app`/`.dmg` releases are configured in `.github/workflows/release-macos.yml` (triggered on `v*` tags and manual `workflow_dispatch`). When `APPLE_DEVELOPER_ID`, `APPLE_CERT_P12`, `APPLE_CERT_PASSWORD`, `APPLE_ID`, `APPLE_APP_PASSWORD`, and `APPLE_TEAM_ID` are set as GitHub Actions secrets, the workflow automatically code-signs and notarizes the `.dmg`; otherwise it builds an unsigned community `.dmg`.
+### Automated GitHub Releases (macOS, Windows & Linux)
+
+Pushing a version tag matching `v*` triggers `.github/workflows/release.yml`, which builds and smoke-tests **macOS (`arm64` `.dmg`)**, **Windows (`x64` `.zip`)**, and **Linux (`x86_64` `.tar.gz`)** in parallel via the reusable platform workflows (`release-macos.yml`, `release-windows.yml`, `release-linux.yml`) and publishes all archives + `.sha256` checksums to a single GitHub Release:
+
+```bash
+# Example: publish a cross-platform beta (tags containing '-' are automatically marked Pre-release)
+git tag -a v0.1.0-beta.1 -m "PolarsGrid v0.1.0-beta.1"
+git push origin v0.1.0-beta.1
+```
+
+You can also run dry-run builds without creating a GitHub Release via **Actions → Release (macOS, Windows, Linux) → Run workflow** (or run any single OS workflow individually). When `APPLE_DEVELOPER_ID`, `APPLE_CERT_P12`, `APPLE_CERT_PASSWORD`, `APPLE_ID`, `APPLE_APP_PASSWORD`, and `APPLE_TEAM_ID` are set as GitHub Actions secrets, the macOS job automatically code-signs and notarizes the `.dmg`; otherwise it produces an unsigned community `.dmg`.

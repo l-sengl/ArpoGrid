@@ -1,0 +1,76 @@
+name: Release Linux
+
+on:
+  workflow_call:
+    inputs:
+      release_version:
+        description: "Optional version override for output filenames"
+        required: false
+        default: ""
+        type: string
+  workflow_dispatch:
+    inputs:
+      release_version:
+        description: "Optional version override for output filenames"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux:
+    name: Build Linux (.tar.gz)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Qt6 headless/offscreen runtime libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libdbus-1-3 \
+            libegl1 \
+            libfontconfig1 \
+            libgl1 \
+            libxcb-cursor0 \
+            libxkbcommon0
+
+      - name: Set up uv and Python 3.11
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: uv sync --extra dev
+
+      - name: Run ruff linter
+        run: uv run ruff check .
+
+      - name: Run mypy type check (engine)
+        run: uv run mypy
+
+      - name: Run pytest suite
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: uv run pytest -q
+
+      - name: Build Linux portable bundle (.tar.gz)
+        env:
+          POLARSGRID_RELEASE_VERSION: ${{ inputs.release_version }}
+          POLARSGRID_LINUX_ARCH: x86_64
+        run: bash packaging/linux/build_linux.sh
+
+      - name: Upload Linux archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PolarsGrid-linux-x86_64
+          path: |
+            dist/PolarsGrid-*.tar.gz
+            dist/PolarsGrid-*.tar.gz.sha256
+          if-no-files-found: error

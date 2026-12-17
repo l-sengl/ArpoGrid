@@ -1,0 +1,89 @@
+name: Release (macOS, Windows, Linux)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_version:
+        description: "Optional version label for dry-run artifacts (e.g. 0.1.0-beta.1)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  resolve-meta:
+    name: Resolve release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      release_version: ${{ steps.meta.outputs.release_version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - name: Determine release version and pre-release flag
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#v}"
+            if [[ "${TAG}" == *-* ]]; then
+              IS_PRE="true"
+            else
+              IS_PRE="false"
+            fi
+          else
+            VERSION="${{ inputs.release_version }}"
+            IS_PRE="true"
+          fi
+          echo "release_version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "is_prerelease=${IS_PRE}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved release_version='${VERSION}', is_prerelease='${IS_PRE}'"
+
+  macos:
+    name: macOS
+    needs: resolve-meta
+    uses: ./.github/workflows/release-macos.yml
+    with:
+      arch: arm64
+      release_version: ${{ needs.resolve-meta.outputs.release_version }}
+    secrets: inherit
+
+  windows:
+    name: Windows
+    needs: resolve-meta
+    uses: ./.github/workflows/release-windows.yml
+    with:
+      release_version: ${{ needs.resolve-meta.outputs.release_version }}
+
+  linux:
+    name: Linux
+    needs: resolve-meta
+    uses: ./.github/workflows/release-linux.yml
+    with:
+      release_version: ${{ needs.resolve-meta.outputs.release_version }}
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [resolve-meta, macos, windows, linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -lh release-assets
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ needs.resolve-meta.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          files: release-assets/*

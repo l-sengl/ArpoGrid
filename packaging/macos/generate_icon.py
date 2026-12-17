@@ -164,8 +164,45 @@ def build_icns(output_path: Path) -> Path:
     return output_path
 
 
+_ICO_SIZES: tuple[int, ...] = (16, 32, 48, 64, 128, 256)
+
+
+def build_ico(output_path: Path) -> Path:
+    """Generate a valid Windows multi-size `.ico` file (PNG-backed frames, Vista+)."""
+    frames = [(sz, _encode_png_rgba(render_icon_rgba(sz))) for sz in _ICO_SIZES]
+    header = struct.pack("<HHH", 0, 1, len(frames))
+    offset = 6 + 16 * len(frames)
+    entries: list[bytes] = []
+    payloads: list[bytes] = []
+    for sz, png_bytes in frames:
+        dim = 0 if sz >= 256 else sz
+        entries.append(struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(png_bytes), offset))
+        payloads.append(png_bytes)
+        offset += len(png_bytes)
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_bytes(header + b"".join(entries) + b"".join(payloads))
+    return output_path
+
+
+def build_png(output_path: Path, size: int = 256) -> Path:
+    """Generate a crisp RGBA `.png` application icon (used for Linux desktop packaging)."""
+    png_bytes = _encode_png_rgba(render_icon_rgba(size))
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_bytes(png_bytes)
+    return output_path
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
+    if len(args) >= 2 and args[0] == "--ico":
+        out = build_ico(Path(args[1]))
+        print(f"Generated Windows icon: {out} ({out.stat().st_size:,} bytes)")
+        return 0
+    if len(args) >= 2 and args[0] == "--png":
+        out = build_png(Path(args[1]))
+        print(f"Generated Linux PNG icon: {out} ({out.stat().st_size:,} bytes)")
+        return 0
     target = Path(args[0]) if args else Path(__file__).resolve().parent / "PolarsGrid.icns"
     out = build_icns(target)
     print(f"Generated macOS icon: {out} ({out.stat().st_size:,} bytes)")

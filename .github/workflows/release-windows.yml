@@ -1,0 +1,66 @@
+name: Release Windows
+
+on:
+  workflow_call:
+    inputs:
+      release_version:
+        description: "Optional version override for output filenames"
+        required: false
+        default: ""
+        type: string
+  workflow_dispatch:
+    inputs:
+      release_version:
+        description: "Optional version override for output filenames"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build Windows (.zip)
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.11
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: uv sync --extra dev
+
+      - name: Run ruff linter
+        run: uv run ruff check .
+
+      - name: Run mypy type check (engine)
+        run: uv run mypy
+
+      - name: Run pytest suite
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: uv run pytest -q
+
+      - name: Build Windows portable bundle (.zip)
+        shell: pwsh
+        env:
+          POLARSGRID_RELEASE_VERSION: ${{ inputs.release_version }}
+          POLARSGRID_WINDOWS_ARCH: x64
+        run: ./packaging/windows/build_windows.ps1
+
+      - name: Upload Windows ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PolarsGrid-windows-x64
+          path: |
+            dist/PolarsGrid-*.zip
+            dist/PolarsGrid-*.zip.sha256
+          if-no-files-found: error

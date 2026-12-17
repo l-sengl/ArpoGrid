@@ -26,7 +26,8 @@ else
     PYINSTALLER_RUN=(pyinstaller)
 fi
 
-APP_VERSION="$("${PYTHON_RUN[@]}" -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version'])")"
+PYPROJECT_VERSION="$("${PYTHON_RUN[@]}" -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version'])")"
+APP_VERSION="${POLARSGRID_RELEASE_VERSION:-${PYPROJECT_VERSION}}"
 ARCH="${POLARSGRID_MACOS_ARCH:-$(uname -m)}"
 DIST_DIR="${REPO_ROOT}/dist"
 APP_BUNDLE="${DIST_DIR}/PolarsGrid.app"
