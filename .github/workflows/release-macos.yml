@@ -1,0 +1,110 @@
+name: Release macOS
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: "Target macOS architecture"
+        required: false
+        default: "arm64"
+        type: choice
+        options:
+          - arm64
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: Build macOS (.app / .dmg)
+    runs-on: macos-14
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.11
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: uv sync --extra dev
+
+      - name: Run ruff linter
+        run: uv run ruff check .
+
+      - name: Run mypy type check (engine)
+        run: uv run mypy
+
+      - name: Run pytest suite
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: uv run pytest -q
+
+      - name: Import Apple Developer signing certificate (optional)
+        id: import-cert
+        env:
+          APPLE_CERT_P12: ${{ secrets.APPLE_CERT_P12 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_DEVELOPER_ID: ${{ secrets.APPLE_DEVELOPER_ID }}
+        run: |
+          if [[ -n "${APPLE_CERT_P12}" && -n "${APPLE_CERT_PASSWORD}" && -n "${APPLE_DEVELOPER_ID}" ]]; then
+            KEYCHAIN_PATH="${RUNNER_TEMP}/polarsgrid-signing.keychain-db"
+            KEYCHAIN_PASS="$(uuidgen)"
+            CERT_PATH="${RUNNER_TEMP}/developer_cert.p12"
+
+            echo "${APPLE_CERT_P12}" | base64 --decode > "${CERT_PATH}"
+            security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+            security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security import "${CERT_PATH}" \
+              -P "${APPLE_CERT_PASSWORD}" \
+              -A -t cert -f pkcs12 \
+              -k "${KEYCHAIN_PATH}"
+            security set-key-partition-list -S apple-tool:,apple: -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security list-keychains -d user -s "${KEYCHAIN_PATH}" login.keychain-db
+            rm -f "${CERT_PATH}"
+
+            echo "keychain_path=${KEYCHAIN_PATH}" >> "${GITHUB_OUTPUT}"
+            echo "Signing certificate imported into temporary keychain."
+          else
+            echo "No Apple signing secrets configured; building unsigned community DMG."
+          fi
+
+      - name: Build PolarsGrid.app and .dmg
+        env:
+          POLARSGRID_MACOS_ARCH: ${{ inputs.arch || 'arm64' }}
+          APPLE_DEVELOPER_ID: ${{ secrets.APPLE_DEVELOPER_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: bash packaging/macos/build_dmg.sh
+
+      - name: Clean up temporary signing keychain
+        if: always() && steps.import-cert.outputs.keychain_path != ''
+        env:
+          KEYCHAIN_PATH: ${{ steps.import-cert.outputs.keychain_path }}
+        run: security delete-keychain "${KEYCHAIN_PATH}" || true
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PolarsGrid-macos-${{ inputs.arch || 'arm64' }}
+          path: |
+            dist/PolarsGrid-*.dmg
+            dist/PolarsGrid-*.dmg.sha256
+          if-no-files-found: error
+
+      - name: Attach DMG to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/PolarsGrid-*.dmg
+            dist/PolarsGrid-*.dmg.sha256

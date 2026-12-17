@@ -116,9 +116,24 @@ def _run_headless_cli(cli_args: list[str]) -> int:
         return 1
 
 
+def _extract_initial_file(args: list[str]) -> Path | None:
+    """Return the first positional file path argument, ignoring macOS `-psn_*` and CLI flags."""
+    for arg in args:
+        if not arg or arg.startswith("-psn_") or arg.startswith("-"):
+            continue
+        return Path(arg)
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     """Start headless CLI (`csv-editor run ...`) or the PySide6 desktop GUI."""
     args = sys.argv[1:] if argv is None else list(argv)
+
+    if args and args[0] in ("--version", "-V"):
+        from csv_editor import __version__
+
+        print(f"PolarsGrid {__version__}")
+        return 0
 
     if args and args[0] == "run":
         return _run_headless_cli(args[1:])
@@ -132,7 +147,7 @@ def main(argv: list[str] | None = None) -> int:
 
     from csv_editor.ui.main_window import run_app
 
-    initial_file = Path(args[0]) if args else None
+    initial_file = _extract_initial_file(args)
     return int(run_app(initial_file=initial_file))
 
 

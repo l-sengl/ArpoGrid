@@ -252,12 +252,20 @@ class UserConfig:
         )
 
 
+def _legacy_unix_config_path() -> Path:
+    """Return the XDG / `~/.config` path used on Linux (and legacy macOS installs)."""
+    xdg_home = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg_home) if xdg_home else (Path.home() / ".config")
+    return base / "PolarsGrid" / "config.json"
+
+
 def default_config_path() -> Path:
     """Return the platform-specific default path to PolarsGrid's `config.json`.
 
     - If environment variable `POLARSGRID_CONFIG_PATH` is set (e.g. in tests), uses that path.
     - On Windows: `%APPDATA%\\PolarsGrid\\config.json` (fallback: `~/AppData/Roaming/...`).
-    - On Linux/macOS: `$XDG_CONFIG_HOME/PolarsGrid/config.json` (fallback: `~/.config/...`).
+    - On macOS: `~/Library/Application Support/PolarsGrid/config.json`.
+    - On Linux: `$XDG_CONFIG_HOME/PolarsGrid/config.json` (fallback: `~/.config/...`).
     """
     override = os.environ.get(CONFIG_ENV_VAR, "").strip()
     if override:
@@ -268,16 +276,37 @@ def default_config_path() -> Path:
         base = Path(appdata) if appdata else (Path.home() / "AppData" / "Roaming")
         return base / "PolarsGrid" / "config.json"
 
-    xdg_home = os.environ.get("XDG_CONFIG_HOME", "").strip()
-    base = Path(xdg_home) if xdg_home else (Path.home() / ".config")
-    return base / "PolarsGrid" / "config.json"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "PolarsGrid" / "config.json"
+
+    return _legacy_unix_config_path()
 
 
 def load_user_config(path: Path | None = None) -> UserConfig:
-    """Load `UserConfig` from JSON fault-tolerantly (never raises on missing or corrupt files)."""
+    """Load `UserConfig` from JSON fault-tolerantly (never raises on missing or corrupt files).
+
+    On macOS (`darwin`), when no explicit `path` or `POLARSGRID_CONFIG_PATH` override is set
+    and the native `~/Library/Application Support/PolarsGrid/config.json` does not exist yet,
+    falls back to reading a legacy `~/.config/PolarsGrid/config.json` (or `$XDG_CONFIG_HOME`)
+    if present.
+    """
     target = Path(path) if path is not None else default_config_path()
     if not target.is_file():
-        return UserConfig()
+        if (
+            path is None
+            and sys.platform == "darwin"
+            and not os.environ.get(CONFIG_ENV_VAR, "").strip()
+        ):
+            legacy_candidates = [_legacy_unix_config_path()]
+            dot_config = Path.home() / ".config" / "PolarsGrid" / "config.json"
+            if dot_config not in legacy_candidates:
+                legacy_candidates.append(dot_config)
+            found_legacy = next((cand for cand in legacy_candidates if cand.is_file()), None)
+            if found_legacy is None:
+                return UserConfig()
+            target = found_legacy
+        else:
+            return UserConfig()
     try:
         with open(target, encoding="utf-8") as fh:
             raw_text = fh.read(1_048_576)

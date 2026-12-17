@@ -155,7 +155,8 @@
       "python_calc_tooltip": "Calculated Columns & Python/Polars Transformation (Ctrl+E)",
       "recipe_panel": "Recipe && Automation...",
       "settings": "Default Configuration...",
-      "settings_tooltip": "Manage persistent user defaults for import, export, view, and tools"
+      "settings_tooltip": "Manage persistent user defaults for import, export, view, and tools",
+      "about": "About PolarsGrid..."
     }
   },
   "toolbar": {
@@ -405,6 +406,10 @@
     "crash": {
       "title": "Unexpected Error",
       "msg": "{error}\n\nCrash log: {log_path}\n\n{traceback}"
+    },
+    "about": {
+      "title": "About PolarsGrid",
+      "msg": "PolarsGrid {version}\n\nHigh-performance CSV & tabular data editor for 1M–10M+ rows (Python, PySide6, Polars, PyArrow)."
     },
     "import_wizard": {
       "title": "CSV Import Wizard — {name}",

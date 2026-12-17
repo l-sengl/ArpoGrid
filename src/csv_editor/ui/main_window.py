@@ -14,9 +14,11 @@ from pathlib import Path
 from typing import Any, Literal, TextIO
 
 from PySide6.QtCore import (
+    QEvent,
     QItemSelectionModel,
     QLibraryInfo,
     QLocale,
+    QObject,
     QPointF,
     QProcess,
     QRectF,
@@ -25,6 +27,7 @@ from PySide6.QtCore import (
     QThreadPool,
     QTimer,
     QTranslator,
+    Signal,
 )
 from PySide6.QtGui import (
     QAction,
@@ -33,6 +36,7 @@ from PySide6.QtGui import (
     QColor,
     QDragEnterEvent,
     QDropEvent,
+    QFileOpenEvent,
     QIcon,
     QKeySequence,
     QPainter,
@@ -334,6 +338,26 @@ def _create_file_action_icon(
     return icon
 
 
+SUPPORTED_OPEN_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".csv",
+        ".tsv",
+        ".txt",
+        ".dat",
+        ".tab",
+        *JSON_EXTENSIONS,
+        *SPREADSHEET_EXTENSIONS,
+        *XML_EXTENSIONS,
+    }
+)
+
+
+def is_supported_open_file(path: Path) -> bool:
+    """Return True if `path` has a file extension supported for opening or recipe loading."""
+    name = path.name.lower()
+    return name.endswith(".csvrecipe.json") or path.suffix.lower() in SUPPORTED_OPEN_EXTENSIONS
+
+
 def _looks_like_recipe_file(path: Path) -> bool:
     """Return True if a dropped `.json` file is a CSV recipe template (not a data file)."""
     name = path.name.lower()
@@ -554,6 +578,7 @@ class MainWindow(QMainWindow):
 
         self.action_exit = QAction(t("menu.actions.exit"), self)
         self.action_exit.setShortcut(QKeySequence.StandardKey.Quit)
+        self.action_exit.setMenuRole(QAction.MenuRole.QuitRole)
         self.action_exit.triggered.connect(self.close)
 
         self.action_undo = QAction(t("menu.actions.undo"), self)
@@ -603,7 +628,9 @@ class MainWindow(QMainWindow):
         self.action_find.triggered.connect(self.open_find_dialog)
 
         self.action_replace = QAction(t("menu.actions.replace"), self)
-        self.action_replace.setShortcut(QKeySequence("Ctrl+H"))
+        self.action_replace.setShortcut(
+            QKeySequence("Alt+Ctrl+F") if sys.platform == "darwin" else QKeySequence("Ctrl+H")
+        )
         self.action_replace.triggered.connect(self.open_replace_dialog)
 
         self.action_sort = QAction(t("menu.actions.sort"), self)
@@ -804,8 +831,15 @@ class MainWindow(QMainWindow):
         view_menu.addSeparator()
         self.action_settings = QAction(t("menu.actions.settings"), self)
         self.action_settings.setToolTip(t("menu.actions.settings_tooltip"))
+        self.action_settings.setMenuRole(QAction.MenuRole.PreferencesRole)
+        self.action_settings.setShortcut(QKeySequence.StandardKey.Preferences)
         self.action_settings.triggered.connect(self.open_settings_dialog)
         view_menu.addAction(self.action_settings)
+
+        self.action_about = QAction(t("menu.actions.about"), self)
+        self.action_about.setMenuRole(QAction.MenuRole.AboutRole)
+        self.action_about.triggered.connect(self.open_about_dialog)
+        view_menu.addAction(self.action_about)
 
         # Toolbars (two permanently expanded rows so no buttons hide behind overflow '>>')
         self.main_toolbar = QToolBar(t("toolbar.main"), self)
@@ -3316,22 +3350,38 @@ class MainWindow(QMainWindow):
         self._model.apply_snapshot(snap)
         self._update_ui_state()
 
+    def open_about_dialog(self) -> None:
+        """Display localized application information (also wired to macOS `AboutRole`)."""
+        from csv_editor import __version__
+
+        QMessageBox.about(
+            self,
+            t("dialogs.about.title"),
+            t("dialogs.about.msg", version=__version__),
+        )
+
+    def handle_external_file_open(self, path: Path) -> bool:
+        """Open a file delivered via CLI, drag-and-drop, or macOS Finder/Dock `QFileOpenEvent`."""
+        resolved = Path(path)
+        if not resolved.is_file() or not is_supported_open_file(resolved):
+            return False
+        if self.isMinimized():
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        if _looks_like_recipe_file(resolved):
+            self._load_and_open_recipe_file(resolved)
+        else:
+            self.open_csv_with_wizard(resolved)
+        return True
+
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802
         mime = event.mimeData()
         if mime is not None and mime.hasUrls():
             for url in mime.urls():
-                if url.isLocalFile():
-                    suffix = Path(url.toLocalFile()).suffix.lower()
-                    if suffix in (
-                        ".csv",
-                        ".tsv",
-                        ".txt",
-                        *JSON_EXTENSIONS,
-                        *SPREADSHEET_EXTENSIONS,
-                        *XML_EXTENSIONS,
-                    ):
-                        event.acceptProposedAction()
-                        return
+                if url.isLocalFile() and is_supported_open_file(Path(url.toLocalFile())):
+                    event.acceptProposedAction()
+                    return
         event.ignore()
 
     def _load_and_open_recipe_file(self, path: Path) -> None:
@@ -3352,22 +3402,11 @@ class MainWindow(QMainWindow):
             for url in mime.urls():
                 if url.isLocalFile():
                     path = Path(url.toLocalFile())
-                    if path.is_file() and _looks_like_recipe_file(path):
+                    if path.is_file() and is_supported_open_file(path):
                         event.acceptProposedAction()
                         QTimer.singleShot(
-                            0, lambda p=path: self._load_and_open_recipe_file(p)
+                            0, lambda p=path: self.handle_external_file_open(p)
                         )
-                        return
-                    if path.is_file() and path.suffix.lower() in (
-                        ".csv",
-                        ".tsv",
-                        ".txt",
-                        *JSON_EXTENSIONS,
-                        *SPREADSHEET_EXTENSIONS,
-                        *XML_EXTENSIONS,
-                    ):
-                        event.acceptProposedAction()
-                        QTimer.singleShot(0, lambda p=path: self.open_csv_with_wizard(p))
                         return
         event.ignore()
 
@@ -3474,6 +3513,82 @@ def install_qt_translator(app: QApplication, lang_code: str) -> QTranslator | No
     return None
 
 
+class FileOpenEventController(QObject):
+    """Handles macOS Finder/Dock `QFileOpenEvent` deliveries (before and after window startup)."""
+
+    file_open_requested = Signal(Path)
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._main_window: MainWindow | None = None
+        self._pending_files: list[Path] = []
+
+    @property
+    def pending_files(self) -> tuple[Path, ...]:
+        return tuple(self._pending_files)
+
+    def attach_main_window(self, window: MainWindow) -> None:
+        """Bind `window` and flush any `QFileOpenEvent` paths queued during application startup."""
+        self._main_window = window
+        if self._pending_files:
+            queued = list(self._pending_files)
+            self._pending_files.clear()
+            for path in queued:
+                QTimer.singleShot(0, lambda p=path: self._dispatch(p))
+
+    def _dispatch(self, path: Path) -> None:
+        if self._main_window is not None:
+            self._main_window.handle_external_file_open(path)
+
+    def handle_event(self, event: QEvent) -> bool:
+        """Process a `QFileOpenEvent`; returns True when a supported local file was accepted."""
+        if event.type() != QEvent.Type.FileOpen or not isinstance(event, QFileOpenEvent):
+            return False
+        raw_path = event.file()
+        if not raw_path and event.url().isLocalFile():
+            raw_path = event.url().toLocalFile()
+        if not raw_path:
+            return False
+        path = Path(raw_path)
+        if not path.is_file() or not is_supported_open_file(path):
+            return False
+        self.file_open_requested.emit(path)
+        if self._main_window is not None:
+            QTimer.singleShot(0, lambda p=path: self._dispatch(p))
+        else:
+            self._pending_files.append(path)
+        event.accept()
+        return True
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
+        if self.handle_event(event):
+            return True
+        return super().eventFilter(watched, event)
+
+
+class PolarsGridApplication(QApplication):
+    """QApplication subclass routing macOS Finder/Dock `QFileOpenEvent` to `MainWindow`."""
+
+    file_open_requested = Signal(Path)
+
+    def __init__(self, argv: list[str]) -> None:
+        super().__init__(argv)
+        self._file_open_controller = FileOpenEventController(self)
+        self._file_open_controller.file_open_requested.connect(self.file_open_requested)
+
+    @property
+    def file_open_controller(self) -> FileOpenEventController:
+        return self._file_open_controller
+
+    def attach_main_window(self, window: MainWindow) -> None:
+        self._file_open_controller.attach_main_window(window)
+
+    def event(self, event: QEvent) -> bool:
+        if self._file_open_controller.handle_event(event):
+            return True
+        return super().event(event)
+
+
 def run_app(initial_file: Path | None = None) -> int:
     """Create the QApplication, load saved language & Qt translator, and launch `MainWindow`."""
     settings = QSettings(SETTINGS_ORG, SETTINGS_APP)
@@ -3483,8 +3598,13 @@ def run_app(initial_file: Path | None = None) -> int:
     app = QApplication.instance()
     created_app = False
     if app is None:
-        app = QApplication(sys.argv)
+        QApplication.setHighDpiScaleFactorRoundingPolicy(
+            Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+        )
+        app = PolarsGridApplication(sys.argv)
         app.setApplicationName(t("window.app_name"))
+        app.setApplicationDisplayName("PolarsGrid")
+        app.setOrganizationName(SETTINGS_ORG)
         app.setStyle("Fusion")
         created_app = True
 
@@ -3492,10 +3612,12 @@ def run_app(initial_file: Path | None = None) -> int:
     install_exception_hook()
 
     window = MainWindow()
+    if isinstance(app, PolarsGridApplication):
+        app.attach_main_window(window)
     window.show()
 
     if initial_file is not None and initial_file.exists():
-        QTimer.singleShot(0, lambda: window.open_csv_with_wizard(initial_file))
+        QTimer.singleShot(0, lambda: window.handle_external_file_open(initial_file))
 
     if created_app:
         return int(app.exec())

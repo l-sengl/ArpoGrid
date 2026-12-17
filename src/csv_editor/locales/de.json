@@ -155,7 +155,8 @@
       "python_calc_tooltip": "Berechnete Spalten & Python-/Polars-Transformation (Strg+E)",
       "recipe_panel": "Rezept && Automatisierung...",
       "settings": "Standard-Konfiguration...",
-      "settings_tooltip": "Persistente Nutzer-Standards für Import, Export, Ansicht und Werkzeuge verwalten"
+      "settings_tooltip": "Persistente Nutzer-Standards für Import, Export, Ansicht und Werkzeuge verwalten",
+      "about": "Über PolarsGrid..."
     }
   },
   "toolbar": {
@@ -405,6 +406,10 @@
     "crash": {
       "title": "Unerwarteter Fehler",
       "msg": "{error}\n\nCrash-Log: {log_path}\n\n{traceback}"
+    },
+    "about": {
+      "title": "Über PolarsGrid",
+      "msg": "PolarsGrid {version}\n\nHigh-Performance CSV- & Tabellen-Editor für 1M–10M+ Zeilen (Python, PySide6, Polars, PyArrow)."
     },
     "import_wizard": {
       "title": "CSV-Import-Assistent — {name}",

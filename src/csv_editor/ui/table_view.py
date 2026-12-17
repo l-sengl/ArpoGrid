@@ -117,6 +117,55 @@ def _merge_row_slices(ranges: Sequence[tuple[int, int]]) -> list[slice]:
     return [slice(s, e + 1) for s, e in merged]
 
 
+def _is_macos_platform(platform: str | None = None) -> bool:
+    return (sys.platform if platform is None else platform) == "darwin"
+
+
+def _is_copy_fill_modifier(
+    mods: Qt.KeyboardModifier,
+    *,
+    platform: str | None = None,
+) -> bool:
+    """Return True when the fill-handle modifier requests copy-only instead of series fill.
+
+    Windows/Linux use `Ctrl` (`ControlModifier`); macOS additionally accepts `Option`
+    (`AltModifier`) alongside `Command` (`ControlModifier`), matching macOS drag-copy habits.
+    """
+    if mods & Qt.KeyboardModifier.ControlModifier:
+        return True
+    if _is_macos_platform(platform) and (mods & Qt.KeyboardModifier.AltModifier):
+        return True
+    return False
+
+
+def _is_fill_selection_enter_modifier(
+    mods: Qt.KeyboardModifier,
+    *,
+    platform: str | None = None,
+) -> bool:
+    """Return True for `Ctrl+Enter` (or `Cmd+Enter` / `Control+Enter` on macOS)."""
+    if mods & Qt.KeyboardModifier.ControlModifier:
+        return True
+    if _is_macos_platform(platform) and (mods & Qt.KeyboardModifier.MetaModifier):
+        return True
+    return False
+
+
+def _is_column_select_space_modifier(
+    mods: Qt.KeyboardModifier,
+    *,
+    platform: str | None = None,
+) -> bool:
+    """Return True for `Ctrl+Space` (and `Control+Space` / `MetaModifier` on macOS,
+    since `Cmd+Space` is reserved by macOS Spotlight).
+    """
+    if mods & Qt.KeyboardModifier.ControlModifier:
+        return True
+    if _is_macos_platform(platform) and (mods & Qt.KeyboardModifier.MetaModifier):
+        return True
+    return False
+
+
 class _SpreadsheetItemDelegate(QStyledItemDelegate):
     """Delegate that intercepts Ctrl+Enter inside the cell editor to fill all selected cells."""
 
@@ -157,7 +206,7 @@ class _SpreadsheetItemDelegate(QStyledItemDelegate):
                     if isinstance(obj, QLineEdit):
                         obj.insert("\n")
                     return True
-                if mods & Qt.KeyboardModifier.ControlModifier:
+                if _is_fill_selection_enter_modifier(mods):
                     if isinstance(obj, QLineEdit):
                         text = obj.text()
                     else:
@@ -485,7 +534,7 @@ class _FrozenOverlayTableView(QTableView):
             handle = self._parent_table.frozen_fill_handle_rect().adjusted(-3, -3, 3, 3)
             if handle.isValid() and handle.contains(pos):
                 self._parent_table.auto_fill_down_from_selection(
-                    copy_only=bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+                    copy_only=_is_copy_fill_modifier(event.modifiers())
                 )
                 event.accept()
                 return
@@ -878,7 +927,7 @@ class SpreadsheetTableView(QTableView):
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if self._fill_dragging and event.button() == Qt.MouseButton.LeftButton:
-            is_ctrl = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+            is_ctrl = _is_copy_fill_modifier(event.modifiers())
             bounds = self._fill_source_bounds
             target_row = self._fill_target_row
             self._fill_dragging = False
@@ -913,7 +962,7 @@ class SpreadsheetTableView(QTableView):
             handle = self.fill_handle_rect().adjusted(-3, -3, 3, 3)
             if handle.isValid() and handle.contains(pos):
                 self.auto_fill_down_from_selection(
-                    copy_only=bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+                    copy_only=_is_copy_fill_modifier(event.modifiers())
                 )
                 event.accept()
                 return
@@ -1658,12 +1707,13 @@ class SpreadsheetTableView(QTableView):
                     return
 
                 if key == Qt.Key.Key_Space:
-                    if has_ctrl and has_shift:
+                    has_col_sel = _is_column_select_space_modifier(mods)
+                    if has_col_sel and has_shift:
                         self._nav_anchor = None
                         self.selectAll()
                         event.accept()
                         return
-                    if has_ctrl:
+                    if has_col_sel:
                         self._nav_anchor = None
                         self.selectColumn(cur_col)
                         event.accept()

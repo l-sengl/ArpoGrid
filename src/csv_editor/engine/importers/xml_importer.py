@@ -642,7 +642,9 @@ def _sample_flat_records(
                 )
             )
     finally:
-        gen.close()
+        close_fn = getattr(gen, "close", None)
+        if callable(close_fn):
+            close_fn()
     return rows
 
 
