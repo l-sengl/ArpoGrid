@@ -793,17 +793,35 @@ def _can_use_polars_fast_import(
 def _read_fast_import_first_row(
     cfg: CsvImportConfig,
     file_path: Path,
-) -> tuple[list[str] | None, bool]:
-    """Read header/first row via csv.reader and report embedded newlines in skip/header rows."""
+) -> tuple[list[str] | None, bool, int]:
+    """Read header/first row via csv.reader and report embedded newlines & skip/header NULs.
+
+    Returns ``(cleaned_first_row, had_multiline, skip_and_header_nul_count)``.
+    When ``cfg.has_header`` is False, NULs in the returned first data row are excluded from
+    ``skip_and_header_nul_count`` so Gang-1 data batches do not double-count them.
+    """
     try:
         with open(file_path, encoding=cfg.encoding, errors="replace", newline="") as h_fh:
+            cur_row_nuls = 0
+
+            def _sanitized_lines() -> Iterator[str]:
+                nonlocal cur_row_nuls
+                for line in h_fh:
+                    if "\x00" in line:
+                        cur_row_nuls += line.count("\x00")
+                        line = line.replace("\x00", "\ufffd")
+                    yield line
+
             if cfg.quote_char is None:
                 h_reader = csv.reader(
-                    h_fh, delimiter=cfg.delimiter, quoting=csv.QUOTE_NONE, strict=False
+                    _sanitized_lines(),
+                    delimiter=cfg.delimiter,
+                    quoting=csv.QUOTE_NONE,
+                    strict=False,
                 )
             else:
                 h_reader = csv.reader(
-                    h_fh,
+                    _sanitized_lines(),
                     delimiter=cfg.delimiter,
                     quotechar=cfg.quote_char,
                     quoting=csv.QUOTE_MINIMAL,
@@ -811,21 +829,27 @@ def _read_fast_import_first_row(
                 )
             skipped_h = 0
             had_multiline = False
+            skip_and_header_nuls = 0
             for h_row in h_reader:
+                row_nuls = cur_row_nuls
+                cur_row_nuls = 0
                 if skipped_h < cfg.skip_rows:
+                    skip_and_header_nuls += row_nuls
                     if any(("\n" in c or "\r" in c) for c in h_row):
                         had_multiline = True
                     skipped_h += 1
                     continue
-                if cfg.has_header and any(("\n" in c or "\r" in c) for c in h_row):
-                    had_multiline = True
+                if cfg.has_header:
+                    skip_and_header_nuls += row_nuls
+                    if any(("\n" in c or "\r" in c) for c in h_row):
+                        had_multiline = True
                 cleaned = [
                     (c.lstrip("\ufeff") if i == 0 else c).strip() for i, c in enumerate(h_row)
                 ]
-                return cleaned, had_multiline
-    except OSError:
-        return None, False
-    return None, False
+                return cleaned, had_multiline, skip_and_header_nuls
+    except (OSError, csv.Error):
+        return None, False, 0
+    return None, False, 0
 
 
 def _try_polars_fast_import(
@@ -854,10 +878,11 @@ def _try_polars_fast_import(
     lf: pl.LazyFrame | None = None
     pa_reader: pa_csv.CSVStreamingReader | None = None
     raw_headers: list[str] | None = None
+    header_nul_count = 0
     pl_schema: dict[str, pl.DataType] = {}
 
     if backend == "pyarrow":
-        first_row, had_multiline = _read_fast_import_first_row(cfg, file_path)
+        first_row, had_multiline, header_nul_count = _read_fast_import_first_row(cfg, file_path)
         if first_row is None or len(first_row) == 0 or had_multiline:
             return None
         if cfg.has_header:
@@ -967,9 +992,12 @@ def _try_polars_fast_import(
             return None
 
         # Read exact raw header cells directly so empty/duplicate headers match Gang-2
-        # (instead of exposing Polars' internal `_duplicated_0` suffixes).
-        if cfg.has_header:
-            raw_headers, _ = _read_fast_import_first_row(cfg, file_path)
+        # (instead of exposing Polars' internal `_duplicated_0` suffixes) and count/sanitize
+        # NUL bytes in skipped or header rows past the 64 KB fast-import prefix.
+        if cfg.has_header or cfg.skip_rows > 0:
+            first_row_polars, _, header_nul_count = _read_fast_import_first_row(cfg, file_path)
+            if cfg.has_header:
+                raw_headers = first_row_polars
 
     if len(pl_schema) == 0:
         return None
@@ -993,7 +1021,11 @@ def _try_polars_fast_import(
             if raw_headers is not None and idx < len(raw_headers):
                 clean = raw_headers[idx]
             else:
-                clean = orig_name.lstrip("\ufeff").strip()
+                clean_orig = orig_name
+                if "\x00" in clean_orig:
+                    header_nul_count += clean_orig.count("\x00")
+                    clean_orig = clean_orig.replace("\x00", "\ufffd")
+                clean = clean_orig.lstrip("\ufeff").strip()
             headers.append(clean if clean else f"{col_prefix}_{idx + 1}")
         else:
             headers.append(f"{col_prefix}_{idx + 1}")
@@ -1048,7 +1080,7 @@ def _try_polars_fast_import(
     writer = temp_store.create_writer(ipc_path, schema)
     total_rows = 0
     suspicious_multiline_count = 0
-    nul_byte_count = 0
+    nul_byte_count = header_nul_count
     pending_df: pl.DataFrame | None = None
     est_rows = max(batch_size, total_bytes // 48)
 
@@ -1063,6 +1095,11 @@ def _try_polars_fast_import(
             if c_idx in widened_to_text_cols:
                 continue
             raw_s = chunk_df[f"__raw_{c_idx}"]
+            if raw_s.dtype == pl.String and raw_s.len() > 0:
+                if bool(raw_s.str.contains("\x00", literal=True).any()):
+                    nul_byte_count += int(raw_s.str.count_matches("\x00", literal=True).sum())
+                    raw_s = raw_s.str.replace_all("\x00", "\ufffd", literal=True)
+                    chunk_df = chunk_df.with_columns(raw_s.alias(f"__raw_{c_idx}"))
             parsed_s = chunk_df[physical_names[c_idx]]
             bad_mask = (
                 raw_s.is_not_null()

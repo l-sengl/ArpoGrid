@@ -14,9 +14,12 @@ from csv_editor.engine.formulas import (
     eval_batch_polars_expr,
     evaluate_calc_formula,
 )
+from csv_editor.engine.importer import import_csv_to_ipc
+from csv_editor.engine.temp_store import TempStore
 from csv_editor.engine.types import (
     SUSPICIOUS_MULTILINE_NEWLINE_THRESHOLD,
     CsvImportConfig,
+    ImportDiagnostics,
 )
 from csv_editor.i18n import get_language, set_language
 from csv_editor.ui.main_window import MainWindow
@@ -292,3 +295,134 @@ def test_page_fetch_failure_signals_active_generation_and_ignores_stale(
         qtbot.addWidget(win)
         win._model.page_fetch_failed.emit(2, "storage corrupted")
         assert "storage corrupted" in win.statusBar().currentMessage()
+
+
+@pytest.mark.parametrize("col_type", ["number", "integer", "float"])
+def test_fast_import_numeric_override_sanitizes_and_counts_nul_bytes(
+    tmp_path: Path, col_type: str
+) -> None:
+    """Gang-1 numeric override columns must sanitize and count NUL bytes in unparsable overlays."""
+    csv_path = tmp_path / f"num_override_nul_{col_type}.csv"
+    with open(csv_path, "wb") as fh:
+        fh.write(b"label;amount\n")
+        # > 70 KB of clean ASCII so Gang-1 fast import is selected
+        for i in range(2500):
+            fh.write(f"row_padding_01234567890123456789_{i};{i}\n".encode("ascii"))
+        fh.write(b"bad_row_1;12\x003\n")
+        fh.write(b"bad_row_2;\x00\n")
+
+    with CsvEngine(memory_mode="auto") as engine:
+        snap = engine.load_csv(
+            CsvImportConfig(
+                path=csv_path,
+                encoding="utf-8",
+                delimiter=";",
+                column_types={1: col_type},  # type: ignore[dict-item]
+            )
+        )
+        diag = engine.last_import_diagnostics
+        assert diag.nul_byte_count == 2
+        assert diag.has_nul_bytes is True
+        assert diag.has_integrity_warnings is True
+        c1 = snap.columns[1].col_id
+        vals = engine.fetch_page(2500, 2)[c1]
+        assert vals == ["12\ufffd3", "\ufffd"]
+        assert all("\x00" not in str(v) for v in vals)
+
+
+def test_fast_import_numeric_override_widening_does_not_double_count_nuls(
+    tmp_path: Path,
+) -> None:
+    """Widening a numeric-override column to text must count each NUL byte exactly once."""
+    csv_path = tmp_path / "num_override_widen_nul.csv"
+    with open(csv_path, "wb") as fh:
+        fh.write(b"label;amount\n")
+        for i in range(2500):
+            fh.write(f"row_padding_01234567890123456789_{i};{i}\n".encode("ascii"))
+        # Batch 1 triggers widening (limit=1) with 2 NULs; subsequent batch adds 1 more NUL
+        fh.write(b"bad_1;a\x00b\n")
+        fh.write(b"bad_2;c\x00d\n")
+        for i in range(600):
+            fh.write(f"more_rows_{i};{i}\n".encode("ascii"))
+        fh.write(b"bad_3;e\x00f\n")
+
+    cfg = CsvImportConfig(
+        path=csv_path,
+        encoding="utf-8",
+        delimiter=";",
+        column_types={1: "number"},
+    )
+    diags: list[ImportDiagnostics] = []
+    with TempStore(memory_mode="auto") as ts:
+        snap = import_csv_to_ipc(
+            cfg,
+            ts,
+            batch_size=2502,
+            unparsable_overlay_limit=1,
+            diagnostics_out=diags,
+        )
+        assert len(diags) == 1
+        assert diags[0].nul_byte_count == 3
+        assert snap.total_rows == 3103
+
+
+def test_fast_import_sanitizes_and_counts_header_and_skipped_row_nuls_past_64kb(
+    tmp_path: Path,
+) -> None:
+    """NUL bytes in skipped rows or headers past 64 KB are sanitized and counted cleanly."""
+    csv_path = tmp_path / "header_nul_past_64kb.csv"
+    with open(csv_path, "wb") as fh:
+        # 2000 skipped metadata lines (> 70 KB clean ASCII), last skipped line has 1 NUL
+        for i in range(1999):
+            fh.write(f"# metadata_comment_padding_0123456789012345_{i}\n".encode("ascii"))
+        fh.write(b"# skipped_with_\x00_nul\n")
+        # Header line has 1 NUL
+        fh.write(b"id;val_\x00_col\n")
+        # Clean data rows
+        fh.write(b"1;alpha\n")
+        fh.write(b"2;beta\n")
+
+    with CsvEngine(memory_mode="auto") as engine:
+        snap = engine.load_csv(
+            CsvImportConfig(
+                path=csv_path,
+                encoding="utf-8",
+                delimiter=";",
+                has_header=True,
+                skip_rows=2000,
+            )
+        )
+        diag = engine.last_import_diagnostics
+        assert snap.columns[1].name == "val_\ufffd_col"
+        assert "\x00" not in snap.columns[1].name
+        assert diag.nul_byte_count == 2
+        assert diag.has_nul_bytes is True
+        assert diag.has_integrity_warnings is True
+        assert snap.total_rows == 2
+
+
+def test_fast_import_no_header_with_skip_rows_does_not_double_count_first_data_row_nuls(
+    tmp_path: Path,
+) -> None:
+    """When has_header=False and skip_rows>0, NULs in data row 0 are counted exactly once."""
+    csv_path = tmp_path / "no_header_skip_nul.csv"
+    with open(csv_path, "wb") as fh:
+        for i in range(2000):
+            fh.write(f"# metadata_comment_padding_0123456789012345_{i}\n".encode("ascii"))
+        fh.write(b"1;first_\x00_data_row\n")
+        fh.write(b"2;second_row\n")
+
+    with CsvEngine(memory_mode="auto") as engine:
+        snap = engine.load_csv(
+            CsvImportConfig(
+                path=csv_path,
+                encoding="utf-8",
+                delimiter=";",
+                has_header=False,
+                skip_rows=2000,
+            )
+        )
+        diag = engine.last_import_diagnostics
+        assert diag.nul_byte_count == 1
+        c1 = snap.columns[1].col_id
+        assert engine.fetch_page(0, 2)[c1] == ["first_\ufffd_data_row", "second_row"]
