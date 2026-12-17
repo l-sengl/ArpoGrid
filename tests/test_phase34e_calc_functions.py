@@ -83,7 +83,8 @@ def test_date_functions_de_en_and_vector_parity(tmp_path: Path) -> None:
                 "=WEEKDAY(A1; 3)",
                 "=WEEKDAY(A1; 17)",
                 "=ISOWEEKNUM(A1)",
-                "=KALENDERWOCHE(A1)",
+                "=ISOKALENDERWOCHE(A1)",
+                "=KALENDERWOCHE(A1; 21)",
                 "=DATE(C1; D1; E1)",
                 "=DATUM(C1; D1; E1)",
                 "=DAYS(A1; B1)",
@@ -107,7 +108,8 @@ def test_date_functions_de_en_and_vector_parity(tmp_path: Path) -> None:
         assert res["=WEEKDAY(A1; 17)"] == [5, 1, 1, "#VALUE!"]
 
         assert res["=ISOWEEKNUM(A1)"] == [9, 52, 52, "#VALUE!"]
-        assert res["=KALENDERWOCHE(A1)"] == res["=ISOWEEKNUM(A1)"]
+        assert res["=ISOKALENDERWOCHE(A1)"] == res["=ISOWEEKNUM(A1)"]
+        assert res["=KALENDERWOCHE(A1; 21)"] == res["=ISOWEEKNUM(A1)"]
 
         assert res["=DATE(C1; D1; E1)"] == ["2025-01-01", "2024-02-29", "2025-06-15", "#NUM!"]
         assert res["=DATUM(C1; D1; E1)"] == res["=DATE(C1; D1; E1)"]

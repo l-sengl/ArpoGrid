@@ -156,6 +156,7 @@ class _PageFetchSignals(QObject):
     """Internal signal bridge for a single background page fetch."""
 
     loaded = Signal(int, int, object)
+    failed = Signal(int, int, str)
     done = Signal(int, int, object)
 
 
@@ -184,10 +185,9 @@ class _PageFetchRunnable(QRunnable):
             payload: object = self._engine.fetch_page_with_formulas(
                 start_row, self._page_size
             )
-        except Exception:  # noqa: BLE001
-            # Engine may have been reset or closed while fetch was queued
-            payload = None
-        if payload is not None:
+        except Exception as exc:  # noqa: BLE001
+            self._signals.failed.emit(self._generation, self._page_idx, str(exc))
+        else:
             self._signals.loaded.emit(self._generation, self._page_idx, payload)
         self._signals.done.emit(self._generation, self._page_idx, self._signals)
 
@@ -196,6 +196,7 @@ class DebouncedPageFetcher(QObject):
     """Debounced LIFO background page fetcher that loads the target page + adjacent page."""
 
     page_loaded = Signal(int, int, object)
+    page_failed = Signal(int, int, str)
 
     def __init__(
         self,
@@ -282,6 +283,7 @@ class DebouncedPageFetcher(QObject):
             sig = _PageFetchSignals(self)
             self._active_signals.add(sig)
             sig.loaded.connect(self._on_loaded, Qt.ConnectionType.QueuedConnection)
+            sig.failed.connect(self._on_failed, Qt.ConnectionType.QueuedConnection)
             sig.done.connect(self._on_done, Qt.ConnectionType.QueuedConnection)
             runnable = _PageFetchRunnable(
                 engine=self._engine,
@@ -295,6 +297,10 @@ class DebouncedPageFetcher(QObject):
     def _on_loaded(self, generation: int, page_idx: int, data: object) -> None:
         if generation == self._generation:
             self.page_loaded.emit(generation, page_idx, data)
+
+    def _on_failed(self, generation: int, page_idx: int, error: str) -> None:
+        if generation == self._generation:
+            self.page_failed.emit(generation, page_idx, error)
 
     def _on_done(self, generation: int, page_idx: int, sig: object) -> None:
         self._in_flight.discard((generation, page_idx))

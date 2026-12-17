@@ -841,6 +841,7 @@ def _try_polars_fast_import(
     backend: FastImportBackend = "polars",
     has_quoted_newline: bool = False,
     suspicious_multiline_out: list[int] | None = None,
+    nul_byte_count_out: list[int] | None = None,
 ) -> TableSnapshot | None:
     """Gang-1 fast batched import (Polars Multi-Core or PyArrow C++ streaming); None -> Gang-2."""
     if cancel is not None:
@@ -1047,11 +1048,12 @@ def _try_polars_fast_import(
     writer = temp_store.create_writer(ipc_path, schema)
     total_rows = 0
     suspicious_multiline_count = 0
+    nul_byte_count = 0
     pending_df: pl.DataFrame | None = None
     est_rows = max(batch_size, total_bytes // 48)
 
     def _write_df_chunk(chunk_df: pl.DataFrame) -> None:
-        nonlocal total_rows, suspicious_multiline_count, ipc_path, writer, schema
+        nonlocal total_rows, suspicious_multiline_count, nul_byte_count, ipc_path, writer, schema
         chunk_start = total_rows
         widen_needed = False
         widen_text_overrides: dict[int, dict[int, str]] = {}
@@ -1194,9 +1196,32 @@ def _try_polars_fast_import(
             elif idx_c in auto_number_indices and pa.types.is_int64(pa_type):
                 arr = s_c.cast(pl.Int64, strict=False).to_arrow().cast(pa.int64())
             else:
+                if pa.types.is_string(pa_type) and s_c.dtype == pl.String and s_c.len() > 0:
+                    if bool(s_c.str.contains("\x00", literal=True).any()):
+                        nul_byte_count += int(s_c.str.count_matches("\x00", literal=True).sum())
+                        s_c = s_c.str.replace_all("\x00", "\ufffd", literal=True)
                 arr = s_c.to_arrow().cast(pa_type)
-            arrays.append(arr)
-            if pa.types.is_string(pa_type) and s_c.dtype == pl.String and s_c.len() > 0:
+            if idx_c in widened_to_text_cols and pa.types.is_string(pa_type) and len(arr) > 0:
+                s_w = pl.Series("_w", arr)
+                if s_w.dtype == pl.String:
+                    if bool(s_w.str.contains("\x00", literal=True).any()):
+                        nul_byte_count += int(s_w.str.count_matches("\x00", literal=True).sum())
+                        s_w = s_w.str.replace_all("\x00", "\ufffd", literal=True)
+                        arr = s_w.to_arrow().cast(pa.string())
+                    max_w_len = s_w.str.len_bytes().max()
+                    if (
+                        isinstance(max_w_len, int)
+                        and max_w_len > SUSPICIOUS_MULTILINE_NEWLINE_THRESHOLD
+                    ):
+                        susp_w = int(
+                            (
+                                s_w.str.count_matches(r"\r\n|\n|\r")
+                                > SUSPICIOUS_MULTILINE_NEWLINE_THRESHOLD
+                            ).sum()
+                        )
+                        if susp_w > 0:
+                            suspicious_multiline_count += susp_w
+            elif pa.types.is_string(pa_type) and s_c.dtype == pl.String and s_c.len() > 0:
                 max_len = s_c.str.len_bytes().max()
                 if isinstance(max_len, int) and max_len > SUSPICIOUS_MULTILINE_NEWLINE_THRESHOLD:
                     susp_cnt = int(
@@ -1207,6 +1232,7 @@ def _try_polars_fast_import(
                     )
                     if susp_cnt > 0:
                         suspicious_multiline_count += susp_cnt
+            arrays.append(arr)
         writer.write_batch(pa.RecordBatch.from_arrays(arrays, schema=schema))
         total_rows += chunk_df.height
 
@@ -1280,6 +1306,8 @@ def _try_polars_fast_import(
                 unparsable_overrides_out[physical_names[c_idx]] = row_map
     if suspicious_multiline_out is not None:
         suspicious_multiline_out.append(suspicious_multiline_count)
+    if nul_byte_count_out is not None:
+        nul_byte_count_out.append(nul_byte_count)
 
     progress(100, t("engine.importer.turbo_done", rows=total_rows))
     column_refs = tuple(
@@ -1993,6 +2021,7 @@ def import_csv_to_ipc(
     )
     if fast_backend is not None:
         suspicious_multiline_out: list[int] = []
+        nul_byte_count_out: list[int] = []
         fast_snap = _try_polars_fast_import(
             cfg=cfg,
             file_path=file_path,
@@ -2006,6 +2035,7 @@ def import_csv_to_ipc(
             backend=fast_backend,
             has_quoted_newline=has_quoted_newline,
             suspicious_multiline_out=suspicious_multiline_out,
+            nul_byte_count_out=nul_byte_count_out,
         )
         if fast_snap is not None:
             if diagnostics_out is not None:
@@ -2016,6 +2046,7 @@ def import_csv_to_ipc(
                         max_col_count=n_cols,
                         too_long_row_count=0,
                         too_short_row_count=0,
+                        nul_byte_count=nul_byte_count_out[0] if nul_byte_count_out else 0,
                         suspicious_multiline_cell_count=(
                             suspicious_multiline_out[0] if suspicious_multiline_out else 0
                         ),

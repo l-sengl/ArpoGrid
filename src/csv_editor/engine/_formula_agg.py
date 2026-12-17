@@ -455,27 +455,41 @@ def column_has_dynamic_criteria_syntax(
     snapshot: TableSnapshot,
     overlay: EditOverlay,
     temp_store: TempStore,
-    sample_limit: int = 512,
 ) -> bool:
-    """Check a small sample of a non-range string column for operator/wildcard criteria syntax."""
-    if col.dtype.is_numeric() or col.dtype == pl.Boolean or snapshot.visible_rows <= 0:
+    """Stream-scan all 65k batches of `col` for Calc operator/wildcard criteria syntax."""
+    if snapshot.visible_rows <= 0:
         return False
-    n = min(sample_limit, snapshot.visible_rows)
+    col_ov = overlay.get(col.col_id)
+    if col.dtype.is_numeric() or col.dtype == pl.Boolean:
+        if not col_ov:
+            return False
+        for v in col_ov.values():
+            if isinstance(v, str) and re.search(r"^(?:<>|<=|>=|<|>|=)|[*?]", v):
+                return True
+        return False
+
     row_ids_path = (
         snapshot.view_row_ids_path
         if snapshot.view_row_ids_path is not None
         else snapshot.base_row_ids_path
     )
-    pids: Sequence[int] = (
-        read_row_ids_slice(row_ids_path, 0, n, temp_store)
-        if row_ids_path is not None
-        else range(0, n)
-    )
-    df = read_columns_as_polars_frame((col,), pids, temp_store, overlay=overlay, use_cache=False)
-    s = df[col.col_id].cast(pl.String, strict=False).drop_nulls()
-    if len(s) == 0:
-        return False
-    return bool(s.str.contains(r"^(?:<>|<=|>=|<|>|=)|[*?]").any())
+    total = snapshot.visible_rows
+    pos = 0
+    while pos < total:
+        take = min(BATCH_SIZE, total - pos)
+        pids: Sequence[int] = (
+            read_row_ids_slice(row_ids_path, pos, take, temp_store)
+            if row_ids_path is not None
+            else range(pos, pos + take)
+        )
+        df = read_columns_as_polars_frame(
+            (col,), pids, temp_store, overlay=overlay, use_cache=False
+        )
+        s = df[col.col_id].cast(pl.String, strict=False).drop_nulls()
+        if len(s) > 0 and bool(s.str.contains(r"^(?:<>|<=|>=|<|>|=)|[*?]").any()):
+            return True
+        pos += take
+    return False
 
 
 def build_hash_lookup_conditional_agg(
@@ -489,7 +503,9 @@ def build_hash_lookup_conditional_agg(
     snapshot: TableSnapshot,
     overlay: EditOverlay,
     temp_store: TempStore,
-) -> tuple[pl.Expr, pl.Expr | None]:
+    *,
+    abort_on_dynamic_key: bool = False,
+) -> tuple[pl.Expr, pl.Expr | None] | None:
     """Run a single O(N) 65k-batch hash aggregation and return `(val_expr, err_expr)`.
 
     Uses Polars `group_by` per 65k batch (bounded memory, strict TempStore streaming)
@@ -608,6 +624,10 @@ def build_hash_lookup_conditional_agg(
     if func_name == "COUNTIF":
         agg = combined.group_by("__k").agg(pl.col("__cnt").sum().cast(pl.Float64).alias("__val"))
         keys_s = agg["__k"]
+        if abort_on_dynamic_key and bool(
+            keys_s.str.contains(r"^\x01S:(?:<>|<=|>=|<|>|=)|[*?]").any()
+        ):
+            return None
         vals_s = agg["__val"]
         return (
             lookup_key_expr.replace_strict(
@@ -619,6 +639,10 @@ def build_hash_lookup_conditional_agg(
     agg = combined.group_by("__k").agg(
         [pl.col("__sum").sum().alias("__sum"), pl.col("__cnt").sum().alias("__cnt")]
     )
+    if abort_on_dynamic_key and bool(
+        agg["__k"].str.contains(r"^\x01S:(?:<>|<=|>=|<|>|=)|[*?]").any()
+    ):
+        return None
     if func_name == "SUMIF":
         keys_s = agg["__k"]
         vals_s = agg["__sum"].cast(pl.Float64)

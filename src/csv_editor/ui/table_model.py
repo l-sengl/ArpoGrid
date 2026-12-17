@@ -10,6 +10,7 @@ Designed for 1M-10M+ rows at 60 FPS:
 from __future__ import annotations
 
 import functools
+import logging
 import math
 import re
 from collections import OrderedDict
@@ -36,6 +37,8 @@ from csv_editor.engine.types import (
 )
 from csv_editor.i18n import t
 from csv_editor.ui.workers import DebouncedPageFetcher
+
+logger = logging.getLogger(__name__)
 
 MAX_CACHED_PAGES: int = 8
 PHANTOM_EXTRA_COLS: int = 10
@@ -123,6 +126,7 @@ class VirtualCsvTableModel(QAbstractTableModel):
     """High-performance virtual QAbstractTableModel with 8-page LRU cache."""
 
     snapshot_changed = Signal(object)
+    page_fetch_failed = Signal(int, str)
 
     def __init__(
         self,
@@ -175,6 +179,7 @@ class VirtualCsvTableModel(QAbstractTableModel):
             parent=self,
         )
         self._fetcher.page_loaded.connect(self._on_page_loaded)
+        self._fetcher.page_failed.connect(self._on_page_failed)
 
     @property
     def engine(self) -> CsvEngine:
@@ -902,6 +907,12 @@ class VirtualCsvTableModel(QAbstractTableModel):
         while len(self._page_cache) > self._max_cached_pages:
             evicted_idx, _ = self._page_cache.popitem(last=False)
             self._page_formulas.pop(evicted_idx, None)
+
+    def _on_page_failed(self, generation: int, page_idx: int, error: str) -> None:
+        if generation != self._generation:
+            return
+        logger.warning("Failed to fetch viewport page %d: %s", page_idx, error)
+        self.page_fetch_failed.emit(page_idx, error)
 
     def _on_page_loaded(self, generation: int, page_idx: int, payload: object) -> None:
         if generation != self._generation:

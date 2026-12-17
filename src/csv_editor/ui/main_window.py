@@ -395,6 +395,7 @@ class MainWindow(QMainWindow):
         self._model.set_task_runner(self._run_table_task)
         self._model.snapshot_changed.connect(self._on_snapshot_changed)
         self._model.dataChanged.connect(self._on_model_data_changed)
+        self._model.page_fetch_failed.connect(self._on_page_fetch_failed)
         self._table_view = SpreadsheetTableView(
             self._engine,
             parent=self,
@@ -1627,7 +1628,7 @@ class MainWindow(QMainWindow):
                 5000,
             )
             diag = self._engine.last_import_diagnostics
-            if diag.has_decoding_errors or diag.has_quote_anomalies:
+            if diag.has_integrity_warnings:
                 self._show_import_integrity_warning(cfg, diag)
             if diag.has_jagged_rows and self._user_config.warn_jagged_rows_on_import:
                 self._show_jagged_rows_warning(cfg, diag, open_mode=resolved_mode)
@@ -1644,6 +1645,11 @@ class MainWindow(QMainWindow):
         )
         return True
 
+    def _on_page_fetch_failed(self, page_idx: int, error: str) -> None:
+        self.statusBar().showMessage(
+            t("status.page_fetch_failed", page=page_idx + 1, error=error), 8000
+        )
+
     def _show_import_integrity_warning(
         self,
         cfg: CsvImportConfig,
@@ -1659,9 +1665,7 @@ class MainWindow(QMainWindow):
                     encoding=cfg.encoding,
                 )
             )
-        if diag.nul_byte_count > 0 and (
-            diag.decoding_error_count > 0 or diag.has_quote_anomalies
-        ):
+        if diag.nul_byte_count > 0:
             lines.append(
                 t("dialogs.import_integrity_warning.nul_bytes", count=diag.nul_byte_count)
             )
@@ -1818,7 +1822,7 @@ class MainWindow(QMainWindow):
                 8000,
             )
             diag = self._engine.last_import_diagnostics
-            if diag.has_decoding_errors or diag.has_quote_anomalies:
+            if diag.has_integrity_warnings:
                 self._show_import_integrity_warning(cfg, diag)
 
         self._run_background_task(

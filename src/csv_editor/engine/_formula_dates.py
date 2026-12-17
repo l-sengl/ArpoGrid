@@ -83,6 +83,20 @@ _SCALAR_DATE_FORMATS: tuple[str, ...] = (
 )
 
 VALID_WEEKDAY_TYPES: frozenset[int] = frozenset({1, 2, 3, 11, 12, 13, 14, 15, 16, 17})
+VALID_WEEKNUM_TYPES: frozenset[int] = frozenset({1, 2, 11, 12, 13, 14, 15, 16, 17, 21})
+
+# Map WEEKNUM return_type (System 1) to ISO weekday of week start (Mon=1 .. Sun=7)
+_WEEKNUM_START_ISO_WD: dict[int, int] = {
+    1: 7,
+    2: 1,
+    11: 1,
+    12: 2,
+    13: 3,
+    14: 4,
+    15: 5,
+    16: 6,
+    17: 7,
+}
 
 
 def _to_finite_float(val: Any) -> float:
@@ -229,6 +243,31 @@ def compute_weekday_expr(date_expr: pl.Expr, return_type: int) -> pl.Expr:
     return ((iso_wd - (return_type - 10)) % 7) + 1
 
 
+def compute_weeknum_scalar(d: datetime.date, return_type: int) -> int:
+    """Compute LibreOffice Calc / Excel `WEEKNUM(date; [return_type=1])`."""
+    if return_type not in VALID_WEEKNUM_TYPES:
+        raise CalcError(ERR_NUM, t("engine.formulas.err_invalid_num"))
+    if return_type == 21:
+        return int(d.isocalendar().week)
+    start_iso = _WEEKNUM_START_ISO_WD[return_type]
+    jan1_iso = datetime.date(d.year, 1, 1).isoweekday()
+    doy = d.timetuple().tm_yday
+    offset = (jan1_iso - start_iso) % 7
+    return ((doy - 1 + offset) // 7) + 1
+
+
+def compute_weeknum_expr(date_expr: pl.Expr, return_type: int) -> pl.Expr:
+    """Vectorized Polars expression for `WEEKNUM(date; [return_type=1])`."""
+    if return_type == 21:
+        return date_expr.dt.week().cast(pl.Int64)
+    start_iso = _WEEKNUM_START_ISO_WD[return_type]
+    jan1 = pl.date(date_expr.dt.year(), 1, 1)
+    jan1_iso = jan1.dt.weekday().cast(pl.Int64)
+    doy = date_expr.dt.ordinal_day().cast(pl.Int64)
+    offset = (jan1_iso - start_iso) % 7
+    return ((doy - 1 + offset) // 7) + 1
+
+
 def compute_date_from_ymd_scalar(year: int, month: int, day: int) -> str:
     """Compute LibreOffice Calc `DATE(year; month; day)` with overflow/underflow support."""
     if year < 0 or year > 9999:
@@ -313,10 +352,19 @@ def eval_date_func_scalar(canon: str, orig_name: str, args: list[Any]) -> Any:
         )
         return compute_weekday_scalar(d, rt)
 
-    if canon == "ISOWEEKNUM":
+    if canon == "WEEKNUM":
         if not (1 <= len(args) <= 2):
             raise CalcError(ERR_VALUE, t("engine.formulas.err_invalid_args", name=orig_name))
-        if len(args) == 2 and orig_name.upper() == "ISOWEEKNUM":
+        d = _require_calc_date(args[0])
+        rt = (
+            int(math.trunc(_to_finite_float(args[1])))
+            if len(args) == 2 and args[1] is not None
+            else 1
+        )
+        return compute_weeknum_scalar(d, rt)
+
+    if canon == "ISOWEEKNUM":
+        if len(args) != 1:
             raise CalcError(ERR_VALUE, t("engine.formulas.err_invalid_args", name=orig_name))
         d = _require_calc_date(args[0])
         return int(d.isocalendar().week)

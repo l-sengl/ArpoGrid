@@ -89,7 +89,7 @@ _UNARY_FUNC_NAMES: frozenset[str] = frozenset(
         "DAY",
         "TAG",
         "ISOWEEKNUM",
-        "KALENDERWOCHE",
+        "ISOKALENDERWOCHE",
         "ISBLANK",
         "ISTLEER",
         "ISNUMBER",

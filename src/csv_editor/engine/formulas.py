@@ -49,9 +49,11 @@ from csv_editor.engine._formula_agg import (
 )
 from csv_editor.engine._formula_dates import (
     VALID_WEEKDAY_TYPES,
+    VALID_WEEKNUM_TYPES,
     build_date_from_ymd_expr,
     build_parse_calc_date_expr,
     compute_weekday_expr,
+    compute_weeknum_expr,
     eval_date_func_scalar,
 )
 from csv_editor.engine.calc_parser import (
@@ -172,8 +174,10 @@ _FUNC_ALIASES: dict[str, str] = {
     "TAG": "DAY",
     "WEEKDAY": "WEEKDAY",
     "WOCHENTAG": "WEEKDAY",
+    "WEEKNUM": "WEEKNUM",
+    "KALENDERWOCHE": "WEEKNUM",
     "ISOWEEKNUM": "ISOWEEKNUM",
-    "KALENDERWOCHE": "ISOWEEKNUM",
+    "ISOKALENDERWOCHE": "ISOWEEKNUM",
     "DATE": "DATE",
     "DATUM": "DATE",
     "DAYS": "DAYS",
@@ -212,7 +216,18 @@ _FUNC_ALIASES: dict[str, str] = {
 }
 
 _DATE_FUNCS: frozenset[str] = frozenset(
-    {"TODAY", "NOW", "YEAR", "MONTH", "DAY", "WEEKDAY", "ISOWEEKNUM", "DATE", "DAYS"}
+    {
+        "TODAY",
+        "NOW",
+        "YEAR",
+        "MONTH",
+        "DAY",
+        "WEEKDAY",
+        "WEEKNUM",
+        "ISOWEEKNUM",
+        "DATE",
+        "DAYS",
+    }
 )
 _COND_AGG_FUNCS: frozenset[str] = frozenset({"COUNTIF", "SUMIF", "AVERAGEIF"})
 
@@ -2196,30 +2211,23 @@ class FormulaCompiler:
                     if a0 is None:
                         return None
                     num, err = _arith_num(a0)
+                    ax = num.abs()
                     if digits == 0:
-                        mag = (
-                            (num.abs() * (1.0 - 1e-12)).ceil()
-                            if canon == "ROUNDUP"
-                            else (num.abs() * (1.0 + 1e-12)).floor()
-                        )
+                        mag = ax.ceil() if canon == "ROUNDUP" else ax.floor()
                     elif digits > 0:
-                        scale = 10.0**digits
-                        abs_scaled = num.abs() * scale
-                        raw_mag = (
-                            (abs_scaled * (1.0 - 1e-12)).ceil()
-                            if canon == "ROUNDUP"
-                            else (abs_scaled * (1.0 + 1e-12)).floor()
-                        )
-                        mag = (raw_mag / scale).round(digits)
+                        step = 10.0 ** (-digits)
+                        r = ax.round(digits)
+                        if canon == "ROUNDUP":
+                            mag = pl.when(r >= ax).then(r).otherwise((r + step).round(digits))
+                        else:
+                            mag = pl.when(r <= ax).then(r).otherwise((r - step).round(digits))
                     else:
                         inv = 10.0 ** (-digits)
-                        abs_scaled = num.abs() / inv
-                        raw_mag = (
-                            (abs_scaled * (1.0 - 1e-12)).ceil()
-                            if canon == "ROUNDUP"
-                            else (abs_scaled * (1.0 + 1e-12)).floor()
-                        )
-                        mag = raw_mag * inv
+                        q = (ax / inv).round(0) * inv
+                        if canon == "ROUNDUP":
+                            mag = pl.when(q >= ax).then(q).otherwise(q + inv)
+                        else:
+                            mag = pl.when(q <= ax).then(q).otherwise(q - inv)
                     signed = (
                         pl.when(num == 0.0)
                         .then(0.0)
@@ -2384,12 +2392,7 @@ class FormulaCompiler:
                     )
 
                 if canon in ("YEAR", "MONTH", "DAY", "ISOWEEKNUM"):
-                    if canon == "ISOWEEKNUM":
-                        if not (1 <= len(node.args) <= 2):
-                            return _err_node(ERR_VALUE, "num")
-                        if len(node.args) == 2 and node.name.upper() == "ISOWEEKNUM":
-                            return _err_node(ERR_VALUE, "num")
-                    elif len(node.args) != 1:
+                    if len(node.args) != 1:
                         return _err_node(ERR_VALUE, "num")
                     a0 = _compile(node.args[0])
                     if a0 is None:
@@ -2406,6 +2409,28 @@ class FormulaCompiler:
                         out_e = d_e.dt.week().cast(pl.Float64)
                     return _CompiledNode(
                         val=out_e, err=_coalesce_errs(a0.err, bad_d), kind="num"
+                    )
+
+                if canon == "WEEKNUM":
+                    if not (1 <= len(node.args) <= 2):
+                        return _err_node(ERR_VALUE, "num")
+                    rt = 1
+                    if len(node.args) == 2 and not isinstance(node.args[1], OmittedArgNode):
+                        c_rt = _const_int_arg(node.args[1])
+                        if c_rt is None:
+                            return None
+                        if c_rt not in VALID_WEEKNUM_TYPES:
+                            return _err_node(ERR_NUM, "num")
+                        rt = c_rt
+                    a0 = _compile(node.args[0])
+                    if a0 is None:
+                        return None
+                    d_e = build_parse_calc_date_expr(a0.val, a0.kind)
+                    bad_d = pl.when(d_e.is_null()).then(pl.lit(ERR_VALUE)).otherwise(None)
+                    return _CompiledNode(
+                        val=compute_weeknum_expr(d_e, rt).cast(pl.Float64),
+                        err=_coalesce_errs(a0.err, bad_d),
+                        kind="num",
                     )
 
                 if canon == "WEEKDAY":
@@ -2577,17 +2602,18 @@ class FormulaCompiler:
                     # -> O(N) 65k-batch Polars hash aggregation + O(1) per-row lookup!
                     if len(crit_cols) != 1 or (sum_cols is not None and len(sum_cols) != 1):
                         return None
-                    # If criteria comes from a DIFFERENT string column that itself contains
-                    # dynamic operator/wildcard patterns (`">10"`, `"*abc*"`), fall back cleanly
+                    # Check full criteria column across all batches for dynamic operator/wildcard
+                    # syntax (`">10"`, `"*abc*"`); when lookup col == range col, reuse the
+                    # deduplicated hash-agg keys in O(unique_keys) instead of scanning twice.
+                    same_lookup_col = False
                     if isinstance(crit_arg, CellRefNode) and 0 <= crit_arg.col_idx < len(
                         self._snapshot.columns
                     ):
                         lookup_col_ref = self._snapshot.columns[crit_arg.col_idx]
-                        if (
-                            lookup_col_ref.col_id != crit_cols[0].col_id
-                            and column_has_dynamic_criteria_syntax(
-                                lookup_col_ref, self._snapshot, self._overlay, self._temp_store
-                            )
+                        if lookup_col_ref.col_id == crit_cols[0].col_id:
+                            same_lookup_col = True
+                        elif column_has_dynamic_criteria_syntax(
+                            lookup_col_ref, self._snapshot, self._overlay, self._temp_store
                         ):
                             return None
                     crit_compiled = _compile(crit_arg)
@@ -2596,7 +2622,7 @@ class FormulaCompiler:
                     lookup_key = build_canonical_match_key_expr(
                         crit_compiled.val, crit_compiled.kind
                     )
-                    val_e, agg_err = build_hash_lookup_conditional_agg(
+                    hash_res = build_hash_lookup_conditional_agg(
                         func_name=cond_kind,
                         crit_col=crit_cols[0],
                         crit_start=c_start,
@@ -2607,7 +2633,11 @@ class FormulaCompiler:
                         snapshot=self._snapshot,
                         overlay=self._overlay,
                         temp_store=self._temp_store,
+                        abort_on_dynamic_key=same_lookup_col,
                     )
+                    if hash_res is None:
+                        return None
+                    val_e, agg_err = hash_res
                     return _CompiledNode(
                         val=val_e,
                         err=_coalesce_errs(crit_compiled.err, agg_err),

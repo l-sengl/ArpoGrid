@@ -2417,6 +2417,65 @@ Aufgabe – Implementiere Phase 34e (Erweiterung der Calc-Formel-Engine für CSV
 
 ---
 
+### Phase 34f (Bugfix- & Härtungsrunde für 34c–34e, ~2–3 h): Formel-Semantikfixes, NUL-Warnung, Fast-Import-Batch-Diagnose & Page-Fetch-Fehlermeldung
+
+* **Motivation & Ausgangslage:**
+  * Ein tiefgehendes Code-Review der Phasen 34c–34e hat vier echte, klar abgrenzbare Bugs sowie zwei sinnvolle Härtungen aufgedeckt, die vor weiteren Formel-Erweiterungen sauber behoben werden sollten:
+    1. `_formula_agg.py` prüft für den Hash-Lookup bei `COUNTIF`/`SUMIF`/`AVERAGEIF` nur eine `512`-Zeilen-Stichprobe auf Operatoren/Wildcards — dynamische Kriterien ab Zeile 513 (z. B. `">100"`) können still als exakter Textvergleich ausgewertet werden.
+    2. Der vektorisierte Polars-Pfad von `ROUNDUP`/`ROUNDDOWN` in `formulas.py` nutzt `1.0 ± 1e-12`, was Grenzwerte (z. B. `ROUNDUP(1.0000000000001; 0)` -> `1` statt `2`, `ROUNDDOWN(0.9999999999999; 0)` -> `1` statt `0`) falsch rundet und vom exakten `Decimal`-Scalar-Pfad abweicht.
+    3. `KALENDERWOCHE` ist aktuell fälschlich 1:1 auf `ISOWEEKNUM` gemappt (`KALENDERWOCHE(DATUM(2022;1;1))` liefert `52` statt `1`); Excel/LibreOffice unterscheiden klar zwischen `WEEKNUM`/`KALENDERWOCHE` (mit Modus-Parameter) und `ISOWEEKNUM`/`ISOKALENDERWOCHE`.
+    4. In `main_window.py` wird eine NUL-Byte-Warnung nur angezeigt, wenn zusätzlich Dekodierfehler oder Quote-Anomalien auftreten — Dateien mit gültigem UTF-8 und reinen NUL-Bytes werden still verändert.
+    5. Der Fast-Import (Gang 1) erfasst NUL-Bytes (gültiges UTF-8!) und extrem vielzeilige Zellen (`> 100` Newlines) hinter dem 64-KB-Prefix noch nicht in `ImportDiagnostics`.
+    6. `_PageFetchRunnable.run()` schluckt echte I/O-/Storage-Fehler beim Nachladen stumm weg, sodass Zellen kommentarlos leer bleiben können.
+  * **Bewusste CSV-Editor-Abgrenzung (NICHT ändern):**
+    * `ISNUMBER(A1)` und `ISBLANK(A1)` behalten auf CSV-Zellbezügen ihre CSV-freundliche Semantik (`all_as_text=True`, `""` == leer).
+    * Keine Excel-Seriennummern (z. B. `46380`) in Tabellenzellen speichern! Optionale Datumsarithmetik (`DATUM(...) + 7`, `Datum1 - Datum2`) darf ausschließlich **formelintern** stattfinden und materialisiert am Ende wieder ein sauberes ISO-Datum (`YYYY-MM-DD`).
+
+* **Lösungsdesign & Teilpakete:**
+  1. **Formel-Semantikfixes (`src/csv_editor/engine/_formula_agg.py`, `formulas.py`, `_formula_dates.py`):**
+     * **COUNTIF/SUMIF/AVERAGEIF:** Die 512-Zeilen-Stichprobe (`column_has_dynamic_criteria_syntax`) durch eine vollständige, vektorisierte Spaltenprüfung über alle 65k-Batches (mit Projektions-Pushdown auf die Kriterien-Spalte) ersetzen oder dynamische Kriterien-Zeilen exakt über den Streaming-Matcher auswerten — niemals still falsches Matching ab Zeile 513!
+     * **ROUNDUP / ROUNDDOWN:** Pauschales `1.0 ± 1e-12` im vektorisierten `FormulaCompiler` entfernen und 100 % Parität zum exakten `Decimal`-Scalar-Pfad herstellen (inkl. Grenzwerten `1.0000000000001` und `0.9999999999999` sowie `digits == 0`, `> 0`, `< 0` und negativen Zahlen).
+     * **WEEKNUM / KALENDERWOCHE vs. ISOWEEKNUM / ISOKALENDERWOCHE:** Als getrennte kanonische Funktionen implementieren (`WEEKNUM`/`KALENDERWOCHE` mit optionalem Modus-Parameter `1, 2, 11..17, 21`, Default `1`; `ISOWEEKNUM`/`ISOKALENDERWOCHE` strikt 1-parametrisch nach ISO-8601), sowohl skalar als auch vektorisiert.
+     * *(Optionales Komfort-Plus, nur falls sauber & risikoarm):* Formelinterne Datumsarithmetik (`DATUM(...) + n`, `Datum1 - Datum2`), die am Ende stets als ISO-Datum (`YYYY-MM-DD`) bzw. Tageszahl ausgegeben wird (niemals als Excel-Seriennummer in der CSV).
+  2. **Import-Integrität & Fast-Import-Batch-Diagnose (`src/csv_editor/engine/types.py`, `importer.py`, `src/csv_editor/ui/main_window.py`):**
+     * `nul_byte_count > 0` in `ImportDiagnostics` / `MainWindow` eigenständig als Integritätswarnung auslösen (nicht mehr an `decoding_error_count > 0 or has_quote_anomalies` koppeln).
+     * Im Gang-1-Fast-Import (Polars & PyArrow) beim ohnehin laufenden 65k-Batch-Stream vektorisiert auf den String-Spalten prüfen und zählen: NUL-Bytes (`\x00`, inkl. Ersetzung durch `\ufffd` wie in Gang 2) sowie Zellen mit `> SUSPICIOUS_MULTILINE_NEWLINE_THRESHOLD` Zeilenumbrüchen — ohne den Fast-Import auszubremsen oder extra Datei-Vorabscans einzuführen.
+  3. **Page-Fetch-Fehlerdiagnose (`src/csv_editor/ui/workers.py`, `table_model.py`, `main_window.py`, `locales/*.json`):**
+     * In `_PageFetchRunnable` / `DebouncedPageFetcher` ein `page_failed`-Signal (mit `generation`, `page_idx`, Fehlermeldung) ergänzen.
+     * Fehler veralteter Generationen (Dokumentwechsel/Close) weiter still ignorieren; echte I/O-/Storage-Fehler der *aktuellen* Generation über Statusleiste/Log sichtbar machen statt Zellen kommentarlos leer zu lassen.
+
+* **Akzeptanzkriterien:**
+  1. `=COUNTIF($A:$A; B513)` mit `B513 = ">100"` liefert im Spalten- und Scalar-Pfad exakt die Anzahl der Werte `> 100` (kein Abbruch nach 512 Zeilen).
+  2. `=ROUNDUP(1.0000000000001; 0)` liefert `2` und `=ROUNDDOWN(0.9999999999999; 0)` liefert `0` — identisch im Scalar- UND im vektorisierten Spalten-Pfad.
+  3. `=KALENDERWOCHE(DATUM(2022;1;1))` liefert `1`, `=KALENDERWOCHE(DATUM(2022;1;1); 21)` liefert `52`, und `=ISOKALENDERWOCHE(DATUM(2022;1;1))` liefert `52` (skalar & vektorisiert).
+  4. Eine gültige UTF-8-CSV mit NUL-Bytes (auch erst hinter 64 KB im Fast-Import!) ersetzt `\x00` sauber, zählt `nul_byte_count > 0` und löst in der UI eigenständig die Integritätswarnung aus.
+  5. Ein simulierter Storage-/Lese-Fehler im `_PageFetchRunnable` auf der aktiven Generation wird über `page_failed` gemeldet und nicht stumm verschluckt.
+  6. Bestehende öffentliche Signaturen in `types.py` und `csv_engine.py` bleiben unverändert (`engine/` `PySide6`-frei, `ui/` `pyarrow`-frei, `locales/de.json` und `locales/en.json` 1:1 synchron); alle neuen Regressionstests sowie `pytest` und `ruff check .` laufen grün.
+
+#### Copy-Paste-Prompt für Phase 34f (Bugfix- & Härtungsrunde für 34c–34e)
+```text
+Kontext: Lies zuerst `AGENTS.md` und `IMPLEMENTATION_PLAN.md` (Abschnitt 5, Phase 34f) sowie `src/csv_editor/engine/_formula_agg.py`, `src/csv_editor/engine/formulas.py`, `src/csv_editor/engine/_formula_dates.py`, `src/csv_editor/engine/importer.py`, `src/csv_editor/engine/types.py`, `src/csv_editor/ui/main_window.py`, `src/csv_editor/ui/workers.py` und `src/csv_editor/ui/table_model.py`.
+WICHTIG: Benenne KEINE bestehenden öffentlichen Klassen, Felder oder Methodensignaturen in `types.py` oder `csv_engine.py` um! Behalte die CSV-freundliche Semantik von `ISNUMBER`/`ISBLANK` auf Zellbezügen bei und speichere niemals Excel-Seriennummern in Tabellenzellen. Halte `engine/` `PySide6`-frei, `ui/` `pyarrow`-frei und `locales/de.json` + `en.json` 1:1 synchron.
+
+Aufgabe – Implementiere Phase 34f (Bugfix- & Härtungsrunde für 34c–34e):
+
+1. Formel-Semantikfixes (`_formula_agg.py`, `formulas.py`, `_formula_dates.py`):
+   - Entferne die unsichere 512-Zeilen-Stichprobe in `column_has_dynamic_criteria_syntax()` zugunsten einer vollständigen vektorisierten Prüfung (oder sauberer dynamischer Zeilen-Auswertung), sodass z. B. `=COUNTIF($A:$A; B513)` mit `B513 = ">100"` garantiert korrekt zählt.
+   - Entferne die pauschale `1.0 ± 1e-12`-Korrektur bei vektorisiertem `ROUNDUP`/`ROUNDDOWN` in `FormulaCompiler` und stelle exakte Parität zum `Decimal`-Scalar-Pfad her (`ROUNDUP(1.0000000000001; 0) == 2`, `ROUNDDOWN(0.9999999999999; 0) == 0`).
+   - Trenne `WEEKNUM` / `KALENDERWOCHE` (mit Modus-Parameter `1, 2, 11..17, 21`, Default `1`) sauber von `ISOWEEKNUM` / `ISOKALENDERWOCHE` (skalar & vektorisiert) und aktualisiere ggf. die Formel-Hilfe.
+
+2. Import-Integrität (`types.py`, `importer.py`, `main_window.py`):
+   - Stelle sicher, dass `nul_byte_count > 0` eigenständig die Import-Integritätswarnung auslöst (auch ohne Dekodierfehler oder Quote-Anomalien).
+   - Erfasse NUL-Bytes (inkl. Ersetzung durch `\ufffd`) und Zellen mit `> SUSPICIOUS_MULTILINE_NEWLINE_THRESHOLD` Zeilenumbrüchen auch im Gang-1-Fast-Import direkt vektorisiert pro 65k-Batch (ohne langsamen Extra-Vorabscan).
+
+3. Page-Fetch-Fehlerdiagnose (`workers.py`, `table_model.py`, `main_window.py`, `locales/*.json`):
+   - Melde echte Exceptions der aktuellen Generation aus `_PageFetchRunnable.run()` über ein `page_failed`-Signal an Model/Statusleiste (veraltete Generationen nach Dokumentwechsel weiter still ignorieren).
+
+4. Schreibe gezielte Regressionstests für alle 6 Punkte (inkl. dynamisches Kriterium in Zeile > 512, ROUNDUP/ROUNDDOWN-Grenzwerte Scalar vs. Vektor, KALENDERWOCHE vs. ISOKALENDERWOCHE, NUL-only-CSV < 64 KB und > 64 KB, Page-Fetch-I/O-Fehler) und führe `pytest` sowie `ruff check .` aus, bis alles grün ist.
+```
+
+---
+
 ### Phase 35 (Multi-Format-Importer Basis & Tabellenkalkulation, ~1–2 Tage): `.xlsx`, `.xls`, `.xlsb` & `.ods` (Excel & LibreOffice Calc)
 
 * **Motivation & Ausgangslage:**
@@ -2465,6 +2524,69 @@ Aufgabe – Implementiere Phase 35 (Multi-Format-Importer-Grundlage & Tabellenka
    - Schütze importierte Nicht-CSV-Dateien vor direktem Überschreiben („Speichern“ -> „Speichern unter“ als `<name>.csv`).
 
 3. Schreibe umfassende Tests (generierte Testdateien für `.xlsx`, `.ods` sowie gemockte/echte `.xls`/`.xlsb`-Tests, Multi-Sheet, `all_as_text`, Save-As-Schutz, persistenter Öffnen-Ordner inkl. Fallback, UI-Wizard) und führe `pytest` sowie `ruff check .` aus, bis alles grün ist.
+```
+
+---
+
+### Phase 35b (Absturzsicherheit & Wiederherstellung, ~2 Tage): Crash-Safety, Delta-Auto-Save-Checkpoints & Recovery-Dialog (wie LibreOffice Calc)
+
+* **Motivation & Ausgangslage:**
+  * Bei längerer Arbeit an großen Tabellen (1M–10M Zeilen) darf ein unerwarteter Absturz (Python-Exception, nativer PyArrow/Polars/Qt-Crash, Stromausfall, OS-Neustart) nicht zum vollständigen Verlust ungespeicherter Änderungen führen.
+  * **Besonderheit der PolarsGrid-Architektur:** Im RAM-First-Modus (`"auto"`/`"turbo"`) auf langsamen Disks (z. B. Amazon WorkSpaces) darf Auto-Save **niemals** alle paar Minuten eine 5-GB-CSV komplett neu auf Platte kopieren. Zudem löscht `cleanup_stale_sessions()` in `src/csv_editor/engine/temp_store.py` verwaiste Session-Ordner nach einem Absturz bisher automatisch.
+  * **Lösung:** Schlankes, atomares **Delta-/Snapshot-Auto-Save** in einem eigenen, reboot-sicheren Recovery-Ordner (formatunabhängig für CSV, `.xlsx`/`.xls`/`.xlsb`/`.ods` sowie künftige Formate wie JSON/XML), kombiniert mit globalen Crash-Handlern (`sys.excepthook`, `threading.excepthook`, `faulthandler`) und einem klaren **Wiederherstellungs-Dialog beim Neustart**.
+
+* **Lösungsdesign & Teilpakete:**
+  1. **Persistenter Recovery-Store & Delta-Checkpoints (`src/csv_editor/engine/recovery.py`, `temp_store.py`, `csv_engine.py`, `user_config.py`):**
+     * **Eigener, reboot-sicherer Recovery-Ordner (NICHT `/tmp` / `tmpfs`):** Plattformspezifischer persistenter Ordner (Windows `%LOCALAPPDATA%\PolarsGrid\recovery`, Linux `~/.local/share/PolarsGrid/recovery` bzw. `~/.cache/PolarsGrid/recovery`, macOS `~/Library/Application Support/PolarsGrid/recovery`), strikt getrennt vom flüchtigen `TempStore`-Session-Ordner, sodass `cleanup_stale_sessions()` niemals aktive Recovery-Checkpoints weglöscht.
+     * **Formatunabhängiges, atomares Checkpoint-Format (`manifest.json` + Deltas):**
+       * Schreibt jeden Checkpoint **atomar** (`.part` + `os.replace()` bzw. neues Generation-Verzeichnis + atomarer Pointer-Tausch), sodass selbst ein Absturz *während* des Speicherns den vorherigen intakten Checkpoint nicht beschädigt.
+       * **Zero-5GB-Copy-Prinzip:** Statt die unveränderte Original-Quelldatei zu duplizieren, speichert der Checkpoint:
+         1. Quellmetadaten (`source_path`, `source_format`, serialisiertes `CsvImportConfig` inkl. `sheet_name`/Spaltentypen, `source_size`, `source_mtime_ns`, `is_untitled`),
+         2. den aktuellen `TableSnapshot`-Bauplan (Spalten-Metadaten, `active_filters`, `active_sorts`, `total_rows`, `visible_rows`, `description`),
+         3. das serialisierte `EditOverlay` + Session-Formeln (LZ4-komprimiert / JSON-Stream, kein unbegrenzter RAM-Spike),
+         4. **nur die tatsächlich neu erzeugten / geänderten Arrow-Sidecars & `base_row_ids` / `view_row_ids`** (per gekapselter `TempStore`-Export-Hilfsmethode als LZ4-komprimierte `.arrow`-Dateien; bei „Neue CSV“ ohne Quelldatei werden die erzeugten Spalten-Blöcke mitgesichert; respektiert konfigurierbares Größenlimit `autosave_max_mb` mit ehrlichem Hinweis statt Disk-Überlauf).
+       * **Wiederherstellungs-Pfad:** Lädt zuerst die unveränderte Originaldatei per gespeichertem `CsvImportConfig` neu in den `TempStore` (prüft `size`/`mtime` und warnt ehrlich, falls die Originaldatei inzwischen extern verändert oder verschoben wurde) und montiert anschließend die gesicherten Sidecars, Row-IDs, `EditOverlay`, Formeln sowie Filter/Sortierungen exakt wieder ein (inkl. Quellformat-Schutz bei Nicht-CSV-Dateien).
+     * **Sauberes Lifecycle- & Mehr-Instanzen-Handling:**
+       * Jede Session trägt PID + Startzeitstempel (`session_id`, `pid`, `started_at`).
+       * Beim normalen `Speichern` (`Strg+S`) wird der dirty-Checkpoint aufgeräumt; beim normalen Beenden (nach „Verwerfen“ oder „Speichern“) wird das Session-Recovery-Verzeichnis deterministisch gelöscht.
+       * Beim Start erkennt der Recovery-Scanner nur Sessions **nicht mehr lebender PIDs** (nutzt `_pid_is_alive`, sodass parallel geöffnete PolarsGrid-Instanzen niemals fälschlich als abgestürzt gemeldet werden).
+     * **Lock-Disziplin & Asynchronität:** Hintergrund-Auto-Save arbeitet über `QThreadPool` auf einem gepinnten Snapshot (`_pin_snapshot_with_formulas()`) und blockiert weder Main-Thread noch `CsvEngine._lock`.
+     * **Konfigurierbar in `UserConfig` & `SettingsDialog`:** `autosave_enabled: bool = True`, `autosave_interval_seconds: int = 120`, `autosave_max_mb: int = 256`.
+  2. **Absturzsicherheit zur Laufzeit & Crash-Diagnose (`src/csv_editor/main.py`, `src/csv_editor/engine/recovery.py`):**
+     * Aktiviert `faulthandler` beim App-Start in eine rotierende, größenbegrenzte `crash.log` im persistenten App-Ordner (erfasst auch native Segfaults in C/Rust/Qt).
+     * Installiert `sys.excepthook` und `threading.excepthook`: loggt Stacktrace + Kontext in `crash.log`, versucht bei ungespeicherten Änderungen einen schnellen **Best-Effort-Notfall-Checkpoint** (mit Zeit-/Exception-Schutz gegen Endlosschleifen) und zeigt bei GUI-Start einen verständlichen Crash-Dialog mit Pfad zur `crash.log`.
+  3. **Wiederherstellungs-Dialog & UI-Integration (`src/csv_editor/ui/dialogs/recovery_dialog.py`, `main_window.py`, `settings_dialog.py`, `locales/*.json`):**
+     * Zeigt beim Start automatisch den **Wiederherstellungs-Dialog** (analog zu LibreOffice Calc), sobald mindestens eine abgestürzte Session gefunden wird: Liste mit Dokumentname, Originalpfad, letztem Checkpoint-Zeitstempel und Status (*Original unverändert* / *Original verändert oder nicht gefunden*), mit Aktionen **„Wiederherstellen“**, **„Verwerfen“** und **„Später entscheiden“**.
+     * Wiederhergestellte Dokumente öffnen im Status `is_dirty = True`, damit der Nutzer die Rettung bewusst per `Strg+S` / `Speichern unter…` abschließt.
+     * Alle neuen Strings 1:1 synchron in `locales/de.json` und `locales/en.json`.
+
+* **Akzeptanzkriterien:**
+  1. Ungespeicherte Änderungen (Zell-Edits/Overlay, Formeln, Spalten-Operationen, gelöschte Zeilen, Sidecar-Spalten, Filter/Sortierungen sowie „Neue CSV“-Dokumente) erzeugen bei aktivem Auto-Save im Hintergrund einen atomaren Recovery-Checkpoint **ohne** die Original-CSV komplett zu kopieren und **ohne** `pa.OSFile`/`pa.ipc` außerhalb von `temp_store.py` zu nutzen.
+  2. Ein simulierter Absturz (Session nicht sauber geschlossen + tote PID) wird beim nächsten Start zuverlässig erkannt; aktive parallele Instanzen (lebende PID) werden **nicht** fälschlich als abgestürzt angezeigt.
+  3. „Wiederherstellen“ rekonstruiert Daten, Edits, Formeln, Struktur und Filter/Sortierungen korrekt (inkl. Save-As-CSV-Schutz bei Nicht-CSV-Quellen) und setzt `is_dirty = True`; „Verwerfen“ löscht die Recovery-Daten sauber; normales Speichern/Beenden hinterlässt keine verwaisten Recovery-Checkpoints.
+  4. `cleanup_stale_sessions()` in `temp_store.py` löscht niemals geschützte Recovery-Verzeichnisse; eine extern geänderte/gelöschte Quelldatei wird ehrlich gemeldet statt still korrupt gemischt zu werden.
+  5. `sys.excepthook`, `threading.excepthook` und `faulthandler` schreiben Absturzinformationen zuverlässig in `crash.log`; `UserConfig` & `SettingsDialog` persistieren die Auto-Save-Optionen.
+  6. Bestehende öffentliche Signaturen in `types.py` und `csv_engine.py` bleiben unverändert (`engine/` `PySide6`-frei, `ui/` `pyarrow`-frei, `locales/de.json` und `locales/en.json` 1:1 synchron); umfassende Engine-, Crash-Simulations- und `pytest-qt`-Tests sowie `pytest` und `ruff check .` laufen grün.
+
+#### Copy-Paste-Prompt für Phase 35b (Absturzsicherheit & Dokument-Wiederherstellung)
+```text
+Kontext: Lies zuerst `AGENTS.md` und `IMPLEMENTATION_PLAN.md` (Abschnitt 5, Phase 35b: „Absturzsicherheit & Wiederherstellung“) sowie `src/csv_editor/engine/temp_store.py`, `src/csv_editor/engine/csv_engine.py`, `src/csv_editor/engine/user_config.py`, `src/csv_editor/main.py`, `src/csv_editor/ui/main_window.py` und `src/csv_editor/ui/dialogs/settings_dialog.py`.
+WICHTIG: Benenne KEINE bestehenden öffentlichen Klassen, Felder oder Methodensignaturen in `types.py` oder `csv_engine.py` um! Kein Modul außerhalb von `temp_store.py` darf direkt `pa.OSFile`, `pa.ipc.new_file` oder `pa.ipc.open_file` aufrufen (nutze gekapselte Hilfsmethoden auf `TempStore`). Kopiere niemals unveränderte Multi-GB-Basis-CSVs komplett in den Auto-Save-Ordner. Halte `engine/` `PySide6`-frei, `ui/` `pyarrow`-frei und `locales/de.json` + `en.json` 1:1 synchron.
+
+Aufgabe – Implementiere Phase 35b (Crash-Safety, Delta-Auto-Save & Recovery-Dialog):
+
+1. Engine Recovery-Store (`src/csv_editor/engine/recovery.py`, `temp_store.py`, `csv_engine.py`, `user_config.py`):
+   - Erstelle einen persistenten, reboot-sicheren Recovery-Ordner (getrennt vom `TempStore`-Session-Ordner, geschützt vor `cleanup_stale_sessions()`).
+   - Implementiere atomare Delta-/Snapshot-Checkpoints (`manifest.json` + serialisiertes `EditOverlay`/Formeln + nur geänderte/erzeugte Sidecar- & RowID-Dateien über `TempStore`, inkl. Größenlimit `autosave_max_mb` und „Neue CSV“-Support).
+   - Implementiere PID-sichere Erkennung abgestürzter Sessions (lebende parallele Instanzen ignorieren), Prüfung auf extern geänderte/fehlende Quelldateien, vollständige Wiederherstellung (inkl. Quellformat-Schutz) und sauberes Aufräumen bei normalem Speichern/Beenden.
+   - Ergänze `autosave_enabled`, `autosave_interval_seconds` und `autosave_max_mb` in `UserConfig` (inkl. `SettingsDialog`).
+
+2. Laufzeit-Absturzsicherheit (`main.py`, `recovery.py`):
+   - Aktiviere `faulthandler` in eine rotierende `crash.log` sowie `sys.excepthook` und `threading.excepthook` mit Best-Effort-Notfall-Checkpoint und verständlicher Fehleranzeige.
+
+3. UI & Tests (`src/csv_editor/ui/dialogs/recovery_dialog.py`, `main_window.py`, `settings_dialog.py`, `locales/*.json`):
+   - Integriere periodisches Hintergrund-Auto-Save (`QTimer` + `QThreadPool`, nur bei `is_dirty`) und den LibreOffice-ähnlichen Wiederherstellungs-Dialog beim Start (*Wiederherstellen* / *Verwerfen* / *Später*).
+   - Schreibe umfassende Tests (Checkpoint-Erzeugung & Atomarität, simulierte tote vs. lebende PID, Wiederherstellung von Edits/Formeln/Sidecars/RowIDs/Neuem Dokument, Warnung bei extern geänderter Quelldatei, Größenlimit, `cleanup_stale_sessions()`-Schutz, `crash.log`-Hook, `RecoveryDialog` via `pytest-qt`) und führe `pytest` sowie `ruff check .` aus, bis alles grün ist.
 ```
 
 ---

@@ -202,6 +202,7 @@
     "column_split_done": "Spalte erfolgreich aufgeteilt.",
     "column_calculated": "Spalte '{name}' berechnet.",
     "formula_error": "Formel-Fehler in {cell} ({code}): {detail}",
+    "page_fetch_failed": "Fehler beim Nachladen von Seite {page}: {error}",
     "template_done": "Vorlage abgeschlossen → {name}",
     "computing_stats": "Berechne Statistik ({pct} %)...",
     "stats_count": "Anzahl: {count:,}",
@@ -569,7 +570,7 @@
       "col_after": "Nachher",
       "apply_btn": "Auf Tabelle anwenden",
       "expr_error": "Fehler im Ausdruck: {error}",
-      "calc_help_label": "<b>Calc-Funktionen (DE / EN):</b> Datum: HEUTE/TODAY, JETZT/NOW, JAHR/YEAR, MONAT/MONTH, TAG/DAY, WOCHENTAG/WEEKDAY, KALENDERWOCHE/ISOWEEKNUM, DATUM/DATE, TAGE/DAYS · Text: LINKS/LEFT, RECHTS/RIGHT, TEIL/MID, LÄNGE/LEN, GLÄTTEN/TRIM, GROSS/UPPER, KLEIN/LOWER, VERKETTEN/CONCAT, TEXTVERKETTEN/TEXTJOIN, FINDEN/FIND, SUCHEN/SEARCH, ERSETZEN/REPLACE, WECHSELN/SUBSTITUTE · Logik & Prüfung: WENN/IF, WENNS/IFS, WENNFEHLER/IFERROR, UND/AND, ODER/OR, NICHT/NOT, ISTLEER/ISBLANK, ISTZAHL/ISNUMBER, ISTFEHLER/ISERROR · Mathe: RUNDEN/ROUND, AUFRUNDEN/ROUNDUP, ABRUNDEN/ROUNDDOWN, GANZZAHL/INT, REST/MOD, ABS · Aggregate: SUMME/SUM, MITTELWERT/AVG, MIN, MAX, ANZAHL/COUNT, ANZAHL2/COUNTA, ZÄHLENWENN/COUNTIF, SUMMEWENN/SUMIF, MITTELWERTWENN/AVERAGEIF"
+      "calc_help_label": "<b>Calc-Funktionen (DE / EN):</b> Datum: HEUTE/TODAY, JETZT/NOW, JAHR/YEAR, MONAT/MONTH, TAG/DAY, WOCHENTAG/WEEKDAY, KALENDERWOCHE/WEEKNUM, ISOKALENDERWOCHE/ISOWEEKNUM, DATUM/DATE, TAGE/DAYS · Text: LINKS/LEFT, RECHTS/RIGHT, TEIL/MID, LÄNGE/LEN, GLÄTTEN/TRIM, GROSS/UPPER, KLEIN/LOWER, VERKETTEN/CONCAT, TEXTVERKETTEN/TEXTJOIN, FINDEN/FIND, SUCHEN/SEARCH, ERSETZEN/REPLACE, WECHSELN/SUBSTITUTE · Logik & Prüfung: WENN/IF, WENNS/IFS, WENNFEHLER/IFERROR, UND/AND, ODER/OR, NICHT/NOT, ISTLEER/ISBLANK, ISTZAHL/ISNUMBER, ISTFEHLER/ISERROR · Mathe: RUNDEN/ROUND, AUFRUNDEN/ROUNDUP, ABRUNDEN/ROUNDDOWN, GANZZAHL/INT, REST/MOD, ABS · Aggregate: SUMME/SUM, MITTELWERT/AVG, MIN, MAX, ANZAHL/COUNT, ANZAHL2/COUNTA, ZÄHLENWENN/COUNTIF, SUMMEWENN/SUMIF, MITTELWERTWENN/AVERAGEIF"
     },
     "mojibake": {
       "title": "Encoding / Mojibake reparieren (Anti-Mojibaker)",

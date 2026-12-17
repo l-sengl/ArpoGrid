@@ -289,8 +289,16 @@ class ImportDiagnostics:
         return self.decoding_error_count > 0
 
     @property
+    def has_nul_bytes(self) -> bool:
+        return self.nul_byte_count > 0
+
+    @property
     def has_quote_anomalies(self) -> bool:
         return self.unclosed_quote_at_eof or self.suspicious_multiline_cell_count > 0
+
+    @property
+    def has_integrity_warnings(self) -> bool:
+        return self.has_decoding_errors or self.has_nul_bytes or self.has_quote_anomalies
 
 
 @dataclass(frozen=True, slots=True)
