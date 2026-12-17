@@ -762,6 +762,12 @@ def serialize_import_config(cfg: CsvImportConfig) -> dict[str, Any]:
         data["source_format"] = cfg.source_format
     if cfg.sheet_name is not None:
         data["sheet_name"] = cfg.sheet_name
+    if cfg.json_array_path is not None:
+        data["json_array_path"] = cfg.json_array_path
+    if not cfg.json_flatten:
+        data["json_flatten"] = False
+    if cfg.json_flatten_depth:
+        data["json_flatten_depth"] = cfg.json_flatten_depth
     return data
 
 

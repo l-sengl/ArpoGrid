@@ -30,6 +30,10 @@ if TYPE_CHECKING:
 SOURCE_FORMAT_AUTO = "auto"
 SOURCE_FORMAT_CSV = "csv"
 SOURCE_FORMAT_SPREADSHEET = "spreadsheet"
+SOURCE_FORMAT_JSON = "json"
+
+# JSON (`.json`) and JSON Lines / NDJSON (`.jsonl`, `.ndjson`).
+JSON_EXTENSIONS: frozenset[str] = frozenset({".json", ".jsonl", ".ndjson"})
 
 # Excel (.xlsx/.xlsm/.xls/.xlsb) and OpenDocument / LibreOffice Calc (.ods) workbooks.
 SPREADSHEET_EXTENSIONS: frozenset[str] = frozenset({".xlsx", ".xlsm", ".xls", ".xlsb", ".ods"})
@@ -40,6 +44,11 @@ _OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 def is_spreadsheet_extension(path: Path | str) -> bool:
     """Return True if `path` has a known spreadsheet-workbook extension."""
     return Path(path).suffix.lower() in SPREADSHEET_EXTENSIONS
+
+
+def is_json_extension(path: Path | str) -> bool:
+    """Return True if `path` has a JSON / JSON-Lines extension."""
+    return Path(path).suffix.lower() in JSON_EXTENSIONS
 
 
 def has_ole2_magic(path: Path | str) -> bool:
@@ -57,10 +66,12 @@ def detect_source_format(path: Path | str, requested: str = SOURCE_FORMAT_AUTO) 
     An explicit `requested` format wins; otherwise the extension decides, and files with an
     unknown extension are treated as spreadsheets only if they carry the OLE2 magic bytes.
     """
-    if requested in (SOURCE_FORMAT_CSV, SOURCE_FORMAT_SPREADSHEET):
+    if requested in (SOURCE_FORMAT_CSV, SOURCE_FORMAT_SPREADSHEET, SOURCE_FORMAT_JSON):
         return requested
     if is_spreadsheet_extension(path):
         return SOURCE_FORMAT_SPREADSHEET
+    if is_json_extension(path):
+        return SOURCE_FORMAT_JSON
     if Path(path).suffix.lower() in (".csv", ".tsv", ".txt", ".dat", ".tab"):
         return SOURCE_FORMAT_CSV
     if has_ole2_magic(path):
@@ -90,6 +101,18 @@ def import_to_ipc(
         from csv_editor.engine.importers import spreadsheet
 
         return spreadsheet.import_spreadsheet_to_ipc(
+            cfg,
+            temp_store,
+            cancel=cancel,
+            progress=progress,
+            batch_size=batch_size,
+            unparsable_overrides_out=unparsable_overrides_out,
+            diagnostics_out=diagnostics_out,
+        )
+    if detect_source_format(cfg.path, cfg.source_format) == SOURCE_FORMAT_JSON:
+        from csv_editor.engine.importers import json_importer
+
+        return json_importer.import_json_to_ipc(
             cfg,
             temp_store,
             cancel=cancel,

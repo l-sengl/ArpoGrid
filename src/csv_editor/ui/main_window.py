@@ -64,7 +64,11 @@ from csv_editor.engine.file_lock import (
     capture_file_fingerprint,
     has_external_modification,
 )
-from csv_editor.engine.importers import SPREADSHEET_EXTENSIONS, is_non_csv_source
+from csv_editor.engine.importers import (
+    JSON_EXTENSIONS,
+    SPREADSHEET_EXTENSIONS,
+    is_non_csv_source,
+)
 from csv_editor.engine.jagged_repair import JaggedRepairConfig, JaggedRepairSummary
 from csv_editor.engine.recipe import Recipe, RecipeRunner
 from csv_editor.engine.types import (
@@ -327,6 +331,23 @@ def _create_file_action_icon(
             QIcon.State.Off,
         )
     return icon
+
+
+def _looks_like_recipe_file(path: Path) -> bool:
+    """Return True if a dropped `.json` file is a CSV recipe template (not a data file)."""
+    name = path.name.lower()
+    if name.endswith(".csvrecipe.json"):
+        return True
+    if path.suffix.lower() != ".json":
+        return False
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(4096).decode("utf-8", errors="replace")
+    except OSError:
+        return False
+    return head.lstrip("\ufeff \t\r\n").startswith("{") and (
+        '"steps"' in head and '"version"' in head
+    )
 
 
 def _detect_concrete_eol(
@@ -1628,6 +1649,11 @@ class MainWindow(QMainWindow):
                 5000,
             )
             diag = self._engine.last_import_diagnostics
+            if diag.skipped_record_count:
+                self.statusBar().showMessage(
+                    t("engine.importer.json_skipped_records", count=diag.skipped_record_count),
+                    10000,
+                )
             if diag.has_integrity_warnings:
                 self._show_import_integrity_warning(cfg, diag)
             if diag.has_jagged_rows and self._user_config.warn_jagged_rows_on_import:
@@ -1822,6 +1848,11 @@ class MainWindow(QMainWindow):
                 8000,
             )
             diag = self._engine.last_import_diagnostics
+            if diag.skipped_record_count:
+                self.statusBar().showMessage(
+                    t("engine.importer.json_skipped_records", count=diag.skipped_record_count),
+                    10000,
+                )
             if diag.has_integrity_warnings:
                 self._show_import_integrity_warning(cfg, diag)
 
@@ -3290,7 +3321,9 @@ class MainWindow(QMainWindow):
             for url in mime.urls():
                 if url.isLocalFile():
                     suffix = Path(url.toLocalFile()).suffix.lower()
-                    if suffix in (".csv", ".tsv", ".txt", ".json", *SPREADSHEET_EXTENSIONS):
+                    if suffix in (
+                        ".csv", ".tsv", ".txt", *JSON_EXTENSIONS, *SPREADSHEET_EXTENSIONS
+                    ):
                         event.acceptProposedAction()
                         return
         event.ignore()
@@ -3313,14 +3346,14 @@ class MainWindow(QMainWindow):
             for url in mime.urls():
                 if url.isLocalFile():
                     path = Path(url.toLocalFile())
-                    if path.is_file() and path.suffix.lower() == ".json":
+                    if path.is_file() and _looks_like_recipe_file(path):
                         event.acceptProposedAction()
                         QTimer.singleShot(
                             0, lambda p=path: self._load_and_open_recipe_file(p)
                         )
                         return
                     if path.is_file() and path.suffix.lower() in (
-                        ".csv", ".tsv", ".txt", *SPREADSHEET_EXTENSIONS
+                        ".csv", ".tsv", ".txt", *JSON_EXTENSIONS, *SPREADSHEET_EXTENSIONS
                     ):
                         event.acceptProposedAction()
                         QTimer.singleShot(0, lambda p=path: self.open_csv_with_wizard(p))

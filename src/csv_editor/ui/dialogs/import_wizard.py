@@ -28,7 +28,11 @@ from PySide6.QtWidgets import (
 
 from csv_editor.engine.csv_engine import CsvEngine
 from csv_editor.engine.dates import get_import_column_type_options
-from csv_editor.engine.importers import is_non_csv_source
+from csv_editor.engine.importers import (
+    SOURCE_FORMAT_JSON,
+    SOURCE_FORMAT_SPREADSHEET,
+    detect_source_format,
+)
 from csv_editor.engine.jagged_repair import JaggedRepairConfig
 from csv_editor.engine.types import (
     CsvImportConfig,
@@ -121,13 +125,18 @@ class ImportWizardDialog(QDialog):
         self._last_headers: list[str] = []
         self._repair_config: JaggedRepairConfig | None = None
         self.column_type_combos: list[QComboBox] = []
-        self._is_spreadsheet = is_non_csv_source(self._file_path)
+        _kind = detect_source_format(self._file_path)
+        self._is_spreadsheet = _kind == SOURCE_FORMAT_SPREADSHEET
+        self._is_json = _kind == SOURCE_FORMAT_JSON
+        self._is_csv = not (self._is_spreadsheet or self._is_json)
 
-        self.setWindowTitle(
-            t("dialogs.import_wizard.title_spreadsheet", name=self._file_path.name)
-            if self._is_spreadsheet
-            else t("dialogs.import_wizard.title", name=self._file_path.name)
-        )
+        if self._is_spreadsheet:
+            window_title = t("dialogs.import_wizard.title_spreadsheet", name=self._file_path.name)
+        elif self._is_json:
+            window_title = t("dialogs.import_wizard.title_json", name=self._file_path.name)
+        else:
+            window_title = t("dialogs.import_wizard.title", name=self._file_path.name)
+        self.setWindowTitle(window_title)
         self.resize(900, 620)
 
         self._build_ui()
@@ -192,8 +201,28 @@ class ImportWizardDialog(QDialog):
         self.sheet_combo.setMinimumContentsLength(18)
         sheet_form.addRow(t("dialogs.import_wizard.sheet_label"), self.sheet_combo)
         options_row.addWidget(self.sheet_group, 1)
-        left_group.setVisible(not self._is_spreadsheet)
+        left_group.setVisible(self._is_csv)
         self.sheet_group.setVisible(self._is_spreadsheet)
+
+        # JSON / NDJSON sources: record-array path + flattening replace the CSV dialect.
+        self.json_group = QGroupBox(t("dialogs.import_wizard.group_json"), self)
+        json_form = QFormLayout(self.json_group)
+        self.json_layout_label = QLabel("", self)
+        json_form.addRow(self.json_layout_label)
+        self.json_path_combo = QComboBox(self)
+        self.json_path_combo.setEditable(True)
+        self.json_path_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.json_path_combo.setMinimumContentsLength(18)
+        self.json_path_combo.setToolTip(t("dialogs.import_wizard.json_path_tooltip"))
+        json_form.addRow(t("dialogs.import_wizard.json_path_label"), self.json_path_combo)
+        self.json_flatten_check = QCheckBox(t("dialogs.import_wizard.json_flatten"), self)
+        self.json_flatten_check.setChecked(True)
+        json_form.addRow("", self.json_flatten_check)
+        self.json_depth_spin = QSpinBox(self)
+        self.json_depth_spin.setRange(0, 64)
+        json_form.addRow(t("dialogs.import_wizard.json_depth_label"), self.json_depth_spin)
+        options_row.addWidget(self.json_group, 1)
+        self.json_group.setVisible(self._is_json)
 
         right_group = QGroupBox(t("dialogs.import_wizard.group_rows_types"), self)
         right_form = QFormLayout(right_group)
@@ -304,7 +333,11 @@ class ImportWizardDialog(QDialog):
         bottom_row.addWidget(self.save_default_button)
         bottom_row.addWidget(self.save_default_status_label)
         bottom_row.addWidget(self.advanced_repair_button)
-        self.advanced_repair_button.setVisible(not self._is_spreadsheet)
+        self.advanced_repair_button.setVisible(self._is_csv)
+        if self._is_json:
+            # Records always have named keys: header / skip-rows controls do not apply.
+            self.skip_rows_spin.setEnabled(False)
+            self.has_header_check.setEnabled(False)
         bottom_row.addStretch(1)
 
         buttons = QDialogButtonBox(
@@ -334,6 +367,26 @@ class ImportWizardDialog(QDialog):
         self.trim_whitespace_check.toggled.connect(self._on_option_changed)
         self.date_target_format_combo.currentIndexChanged.connect(self._on_option_changed)
         self.sheet_combo.currentIndexChanged.connect(self._on_sheet_changed)
+        self.json_path_combo.activated.connect(self._on_json_option_changed)
+        line_edit = self.json_path_combo.lineEdit()
+        if line_edit is not None:
+            line_edit.editingFinished.connect(self._on_json_option_changed)
+        self.json_flatten_check.toggled.connect(self._on_json_option_changed)
+        self.json_depth_spin.valueChanged.connect(self._on_json_option_changed)
+
+    def _on_json_option_changed(self, *_args: object) -> None:
+        if self._updating_controls:
+            return
+        self._column_types.clear()
+        self.json_depth_spin.setEnabled(self.json_flatten_check.isChecked())
+        self.refresh_preview()
+
+    def _current_json_path(self) -> str:
+        text = self.json_path_combo.currentText().strip()
+        idx = self.json_path_combo.findText(text)
+        if idx >= 0:
+            return str(self.json_path_combo.itemData(idx) or "")
+        return text
 
     def _on_sheet_changed(self) -> None:
         if self._updating_controls:
@@ -620,18 +673,27 @@ class ImportWizardDialog(QDialog):
             delimiter=delimiter,
             quote_char=quote_char,
             line_terminator=line_terminator,
-            has_header=self.has_header_check.isChecked(),
-            skip_rows=self.skip_rows_spin.value(),
+            has_header=True if self._is_json else self.has_header_check.isChecked(),
+            skip_rows=0 if self._is_json else self.skip_rows_spin.value(),
             all_as_text=all_as_text,
             column_types=effective_col_types,
             import_date_target_format=target_fmt,
             trim_whitespace=self.trim_whitespace_check.isChecked(),
-            source_format="spreadsheet" if self._is_spreadsheet else "auto",
+            source_format=(
+                "spreadsheet" if self._is_spreadsheet else "json" if self._is_json else "auto"
+            ),
             sheet_name=(
                 str(self.sheet_combo.currentData())
                 if self._is_spreadsheet and self.sheet_combo.currentData() is not None
                 else None
             ),
+            json_array_path=(
+                self._current_json_path()
+                if self._is_json and self.json_path_combo.count() > 0
+                else None
+            ),
+            json_flatten=self.json_flatten_check.isChecked(),
+            json_flatten_depth=self.json_depth_spin.value(),
         )
 
     def refresh_preview(self) -> None:
@@ -639,6 +701,37 @@ class ImportWizardDialog(QDialog):
         cfg = self.get_config()
         result = self._engine.sniff(self._file_path, override=cfg)
         self._apply_sniff_result(result, populate_controls=False)
+
+    def _populate_json_controls(self, result: SniffResult) -> None:
+        paths = list(result.available_json_paths)
+        chosen = result.detected_config.json_array_path or ""
+        self._updating_controls = True
+        try:
+            self.json_layout_label.setText(
+                t(f"dialogs.import_wizard.json_layout_{result.json_layout or 'json'}")
+            )
+            self.json_path_combo.setEnabled(result.json_layout != "ndjson")
+            self.json_flatten_check.setEnabled(True)
+            self.json_depth_spin.setEnabled(self.json_flatten_check.isChecked())
+            existing = [
+                str(self.json_path_combo.itemData(i) or "")
+                for i in range(self.json_path_combo.count())
+            ]
+            if existing != paths:
+                self.json_path_combo.clear()
+                for p in paths:
+                    if p == "":
+                        label = t("dialogs.import_wizard.json_path_root")
+                    elif p == "$":
+                        label = t("dialogs.import_wizard.json_path_object")
+                    else:
+                        label = p
+                    self.json_path_combo.addItem(label, p)
+            idx = self.json_path_combo.findData(chosen)
+            if idx >= 0:
+                self.json_path_combo.setCurrentIndex(idx)
+        finally:
+            self._updating_controls = False
 
     def _apply_sniff_result(self, result: SniffResult, populate_controls: bool) -> None:
         if self._is_spreadsheet:
@@ -654,7 +747,9 @@ class ImportWizardDialog(QDialog):
                     self.sheet_combo.setCurrentIndex(idx)
             finally:
                 self._updating_controls = False
-        if populate_controls and not self._is_spreadsheet:
+        if self._is_json:
+            self._populate_json_controls(result)
+        if populate_controls and self._is_csv:
             self._updating_controls = True
             try:
                 cfg = result.detected_config

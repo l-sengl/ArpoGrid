@@ -277,6 +277,13 @@ class RecipeRunner:
                 sheet_name=(
                     str(imp["sheet_name"]) if imp.get("sheet_name") is not None else None
                 ),
+                json_array_path=(
+                    str(imp["json_array_path"])
+                    if imp.get("json_array_path") is not None
+                    else None
+                ),
+                json_flatten=bool(imp.get("json_flatten", True)),
+                json_flatten_depth=int(imp.get("json_flatten_depth", 0)),
             )
             progress(0, t("engine.recipe.importing", name=in_path.name))
             engine.load_csv(

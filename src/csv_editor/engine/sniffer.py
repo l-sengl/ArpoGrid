@@ -17,7 +17,11 @@ from pathlib import Path
 
 from charset_normalizer import from_bytes as cn_from_bytes
 
-from csv_editor.engine.importers import SOURCE_FORMAT_SPREADSHEET, detect_source_format
+from csv_editor.engine.importers import (
+    SOURCE_FORMAT_JSON,
+    SOURCE_FORMAT_SPREADSHEET,
+    detect_source_format,
+)
 from csv_editor.engine.types import (
     CancelToken,
     CsvImportConfig,
@@ -658,9 +662,14 @@ def sniff_csv(
     Any parameter supplied via `override` takes precedence over auto-detection.
     """
     file_path = Path(path)
-    if detect_source_format(
+    source_kind = detect_source_format(
         file_path, override.source_format if override is not None else "auto"
-    ) == SOURCE_FORMAT_SPREADSHEET:
+    )
+    if source_kind == SOURCE_FORMAT_JSON:
+        from csv_editor.engine.importers import json_importer
+
+        return json_importer.sniff_json(file_path, override, preview_limit=preview_limit)
+    if source_kind == SOURCE_FORMAT_SPREADSHEET:
         from csv_editor.engine.importers import spreadsheet
 
         return spreadsheet.sniff_spreadsheet(file_path, override, preview_limit=preview_limit)

@@ -16,6 +16,7 @@ dependencies = [
     "charset-normalizer>=3.3.0",
     "psutil>=6.0.0",
     "python-calamine>=0.3.0",
+    "ijson>=3.3.0",
 ]
 
 [project.optional-dependencies]
@@ -70,5 +71,6 @@ module = [
     "psutil.*",
     "charset_normalizer.*",
     "python_calamine.*",
+    "ijson.*",
 ]
 ignore_missing_imports = true

@@ -144,6 +144,10 @@ class CsvImportConfig:
     # Phase 35: multi-format import ("auto" | "csv" | "spreadsheet") + worksheet selection.
     source_format: str = "auto"
     sheet_name: str | None = None
+    # Phase 36: JSON/NDJSON (record-array path, object flattening; depth 0 = unlimited).
+    json_array_path: str | None = None
+    json_flatten: bool = True
+    json_flatten_depth: int = 0
 
 
 @dataclass(slots=True)
@@ -197,6 +201,9 @@ class SniffResult:
     # Phase 35: spreadsheet worksheets ("csv" sources leave this empty).
     available_sheets: list[str] = field(default_factory=list)
     source_format: str = "csv"
+    # Phase 36: JSON record-array paths found in the sample and the layout (ndjson|json).
+    available_json_paths: list[str] = field(default_factory=list)
+    json_layout: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -275,6 +282,7 @@ class ImportDiagnostics:
     nul_byte_count: int = 0
     unclosed_quote_at_eof: bool = False
     suspicious_multiline_cell_count: int = 0
+    skipped_record_count: int = 0  # Phase 36: unparsable NDJSON lines that were skipped
 
     @property
     def jagged_row_count(self) -> int:
