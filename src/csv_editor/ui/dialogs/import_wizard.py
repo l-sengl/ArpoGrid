@@ -31,6 +31,7 @@ from csv_editor.engine.dates import get_import_column_type_options
 from csv_editor.engine.importers import (
     SOURCE_FORMAT_JSON,
     SOURCE_FORMAT_SPREADSHEET,
+    SOURCE_FORMAT_XML,
     detect_source_format,
 )
 from csv_editor.engine.jagged_repair import JaggedRepairConfig
@@ -128,12 +129,15 @@ class ImportWizardDialog(QDialog):
         _kind = detect_source_format(self._file_path)
         self._is_spreadsheet = _kind == SOURCE_FORMAT_SPREADSHEET
         self._is_json = _kind == SOURCE_FORMAT_JSON
-        self._is_csv = not (self._is_spreadsheet or self._is_json)
+        self._is_xml = _kind == SOURCE_FORMAT_XML
+        self._is_csv = not (self._is_spreadsheet or self._is_json or self._is_xml)
 
         if self._is_spreadsheet:
             window_title = t("dialogs.import_wizard.title_spreadsheet", name=self._file_path.name)
         elif self._is_json:
             window_title = t("dialogs.import_wizard.title_json", name=self._file_path.name)
+        elif self._is_xml:
+            window_title = t("dialogs.import_wizard.title_xml", name=self._file_path.name)
         else:
             window_title = t("dialogs.import_wizard.title", name=self._file_path.name)
         self.setWindowTitle(window_title)
@@ -223,6 +227,28 @@ class ImportWizardDialog(QDialog):
         json_form.addRow(t("dialogs.import_wizard.json_depth_label"), self.json_depth_spin)
         options_row.addWidget(self.json_group, 1)
         self.json_group.setVisible(self._is_json)
+
+        # XML sources: record-element path, attribute columns, and namespace stripping.
+        self.xml_group = QGroupBox(t("dialogs.import_wizard.group_xml"), self)
+        xml_form = QFormLayout(self.xml_group)
+        self.xml_path_combo = QComboBox(self)
+        self.xml_path_combo.setEditable(True)
+        self.xml_path_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.xml_path_combo.setMinimumContentsLength(18)
+        self.xml_path_combo.setToolTip(t("dialogs.import_wizard.xml_path_tooltip"))
+        xml_form.addRow(t("dialogs.import_wizard.xml_path_label"), self.xml_path_combo)
+        self.xml_attrs_check = QCheckBox(
+            t("dialogs.import_wizard.xml_include_attributes"), self
+        )
+        self.xml_attrs_check.setChecked(True)
+        xml_form.addRow("", self.xml_attrs_check)
+        self.xml_strip_ns_check = QCheckBox(
+            t("dialogs.import_wizard.xml_strip_namespaces"), self
+        )
+        self.xml_strip_ns_check.setChecked(True)
+        xml_form.addRow("", self.xml_strip_ns_check)
+        options_row.addWidget(self.xml_group, 1)
+        self.xml_group.setVisible(self._is_xml)
 
         right_group = QGroupBox(t("dialogs.import_wizard.group_rows_types"), self)
         right_form = QFormLayout(right_group)
@@ -334,8 +360,8 @@ class ImportWizardDialog(QDialog):
         bottom_row.addWidget(self.save_default_status_label)
         bottom_row.addWidget(self.advanced_repair_button)
         self.advanced_repair_button.setVisible(self._is_csv)
-        if self._is_json:
-            # Records always have named keys: header / skip-rows controls do not apply.
+        if self._is_json or self._is_xml:
+            # Structured records always derive named columns: header / skip-rows do not apply.
             self.skip_rows_spin.setEnabled(False)
             self.has_header_check.setEnabled(False)
         bottom_row.addStretch(1)
@@ -373,6 +399,39 @@ class ImportWizardDialog(QDialog):
             line_edit.editingFinished.connect(self._on_json_option_changed)
         self.json_flatten_check.toggled.connect(self._on_json_option_changed)
         self.json_depth_spin.valueChanged.connect(self._on_json_option_changed)
+        self.xml_path_combo.activated.connect(self._on_xml_option_changed)
+        xml_line_edit = self.xml_path_combo.lineEdit()
+        if xml_line_edit is not None:
+            xml_line_edit.editingFinished.connect(self._on_xml_option_changed)
+        self.xml_attrs_check.toggled.connect(self._on_xml_option_changed)
+        self.xml_strip_ns_check.toggled.connect(self._on_xml_strip_ns_toggled)
+
+    def _on_xml_option_changed(self, *_args: object) -> None:
+        if self._updating_controls:
+            return
+        self._column_types.clear()
+        self.refresh_preview()
+
+    def _on_xml_strip_ns_toggled(self, *_args: object) -> None:
+        if self._updating_controls:
+            return
+        self._column_types.clear()
+        self._updating_controls = True
+        try:
+            self.xml_path_combo.clear()
+        finally:
+            self._updating_controls = False
+        self.refresh_preview()
+
+    def _current_xml_path(self) -> str | None:
+        text = self.xml_path_combo.currentText().strip()
+        if not text:
+            return None
+        idx = self.xml_path_combo.findText(text)
+        if idx >= 0:
+            data = self.xml_path_combo.itemData(idx)
+            return str(data) if data else text
+        return text
 
     def _on_json_option_changed(self, *_args: object) -> None:
         if self._updating_controls:
@@ -673,14 +732,22 @@ class ImportWizardDialog(QDialog):
             delimiter=delimiter,
             quote_char=quote_char,
             line_terminator=line_terminator,
-            has_header=True if self._is_json else self.has_header_check.isChecked(),
-            skip_rows=0 if self._is_json else self.skip_rows_spin.value(),
+            has_header=(
+                True if (self._is_json or self._is_xml) else self.has_header_check.isChecked()
+            ),
+            skip_rows=0 if (self._is_json or self._is_xml) else self.skip_rows_spin.value(),
             all_as_text=all_as_text,
             column_types=effective_col_types,
             import_date_target_format=target_fmt,
             trim_whitespace=self.trim_whitespace_check.isChecked(),
             source_format=(
-                "spreadsheet" if self._is_spreadsheet else "json" if self._is_json else "auto"
+                "spreadsheet"
+                if self._is_spreadsheet
+                else "json"
+                if self._is_json
+                else "xml"
+                if self._is_xml
+                else "auto"
             ),
             sheet_name=(
                 str(self.sheet_combo.currentData())
@@ -694,6 +761,9 @@ class ImportWizardDialog(QDialog):
             ),
             json_flatten=self.json_flatten_check.isChecked(),
             json_flatten_depth=self.json_depth_spin.value(),
+            xml_record_path=self._current_xml_path() if self._is_xml else None,
+            xml_include_attributes=self.xml_attrs_check.isChecked(),
+            xml_strip_namespaces=self.xml_strip_ns_check.isChecked(),
         )
 
     def refresh_preview(self) -> None:
@@ -733,6 +803,27 @@ class ImportWizardDialog(QDialog):
         finally:
             self._updating_controls = False
 
+    def _populate_xml_controls(self, result: SniffResult) -> None:
+        paths = list(result.available_xml_paths)
+        chosen = result.detected_config.xml_record_path or ""
+        self._updating_controls = True
+        try:
+            existing = [
+                str(self.xml_path_combo.itemData(i) or "")
+                for i in range(self.xml_path_combo.count())
+            ]
+            if existing != paths:
+                self.xml_path_combo.clear()
+                for p in paths:
+                    self.xml_path_combo.addItem(p, p)
+            idx = self.xml_path_combo.findData(chosen)
+            if idx >= 0:
+                self.xml_path_combo.setCurrentIndex(idx)
+            elif chosen:
+                self.xml_path_combo.setCurrentText(chosen)
+        finally:
+            self._updating_controls = False
+
     def _apply_sniff_result(self, result: SniffResult, populate_controls: bool) -> None:
         if self._is_spreadsheet:
             self._updating_controls = True
@@ -749,6 +840,8 @@ class ImportWizardDialog(QDialog):
                 self._updating_controls = False
         if self._is_json:
             self._populate_json_controls(result)
+        if self._is_xml:
+            self._populate_xml_controls(result)
         if populate_controls and self._is_csv:
             self._updating_controls = True
             try:

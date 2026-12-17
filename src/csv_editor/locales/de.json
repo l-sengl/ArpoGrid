@@ -26,7 +26,7 @@
     "unknown": "unbekannt",
     "save_as_default": "Als Standard speichern",
     "file_filters": {
-      "open_supported": "Alle unterstützten Dateien (*.csv *.tsv *.txt *.xlsx *.xlsm *.xls *.xlsb *.ods *.json *.jsonl *.ndjson);;CSV-Dateien (*.csv *.tsv *.txt);;Tabellenkalkulationen (*.xlsx *.xlsm *.xls *.xlsb *.ods);;JSON-Dateien (*.json *.jsonl *.ndjson);;Alle Dateien (*)",
+      "open_supported": "Alle unterstützten Dateien (*.csv *.tsv *.txt *.xlsx *.xlsm *.xls *.xlsb *.ods *.json *.jsonl *.ndjson *.xml);;CSV-Dateien (*.csv *.tsv *.txt);;Tabellenkalkulationen (*.xlsx *.xlsm *.xls *.xlsb *.ods);;JSON-Dateien (*.json *.jsonl *.ndjson);;XML-Dateien (*.xml);;Alle Dateien (*)",
       "csv_open_star": "CSV-Dateien (*.csv *.tsv *.txt);;Alle Dateien (*.*)",
       "csv_save": "CSV-Dateien (*.csv);;Textdateien (*.txt);;Alle Dateien (*)",
       "csv_save_simple": "CSV-Dateien (*.csv);;Alle Dateien (*.*)",
@@ -422,6 +422,12 @@
       "json_depth_label": "Max. Tiefe (0 = unbegrenzt):",
       "json_layout_ndjson": "Format: JSON Lines / NDJSON (ein Datensatz pro Zeile)",
       "json_layout_json": "Format: JSON-Dokument",
+      "title_xml": "XML-Import-Assistent — {name}",
+      "group_xml": "XML-Struktur",
+      "xml_path_label": "Datensatz-Element (Record-Tag):",
+      "xml_path_tooltip": "Pfad des wiederholten Datensatz-Elements, z. B. Export/Item oder ein einzelner Tag-Name wie Item.",
+      "xml_include_attributes": "Attribute einbeziehen (@attr)",
+      "xml_strip_namespaces": "Namespaces ausblenden (lokale Tag-Namen)",
       "group_format": "Format && Kodierung",
       "encoding": "Zeichensatz (Encoding):",
       "delimiter": "Trennzeichen:",
@@ -857,7 +863,13 @@
       "json_no_records": "'{name}' enthält am gewählten Pfad keine Datensätze.",
       "json_scanning": "Analysiere JSON-Struktur ({rows:,} Datensätze)...",
       "json_reading": "Lese JSON ({rows:,} Datensätze)...",
-      "json_skipped_records": "{count:,} nicht lesbare JSON-Zeilen wurden übersprungen."
+      "json_skipped_records": "{count:,} nicht lesbare JSON-Zeilen wurden übersprungen.",
+      "xml_empty": "'{name}' ist leer und enthält keine XML-Daten.",
+      "xml_invalid_detail": "'{name}' enthält ungültiges XML: {error}",
+      "xml_not_tabular": "'{name}' enthält keine wiederholte Datensatz-Struktur (z. B. reines Dokument-/Fließtext-XML) und lässt sich nicht automatisch als Tabelle darstellen.",
+      "xml_no_records": "'{name}' enthält am gewählten Record-Pfad keine Datensätze.",
+      "xml_scanning": "Analysiere XML-Struktur ({rows:,} Datensätze)...",
+      "xml_reading": "Lese XML ({rows:,} Datensätze)..."
     },
     "exporter": {
       "overwrite_locked": "Zieldatei '{name}' konnte nicht überschrieben werden (möglicherweise in einem anderen Programm wie Excel geöffnet oder schreibgeschützt): {error}",

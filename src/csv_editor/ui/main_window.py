@@ -67,6 +67,7 @@ from csv_editor.engine.file_lock import (
 from csv_editor.engine.importers import (
     JSON_EXTENSIONS,
     SPREADSHEET_EXTENSIONS,
+    XML_EXTENSIONS,
     is_non_csv_source,
 )
 from csv_editor.engine.jagged_repair import JaggedRepairConfig, JaggedRepairSummary
@@ -3322,7 +3323,12 @@ class MainWindow(QMainWindow):
                 if url.isLocalFile():
                     suffix = Path(url.toLocalFile()).suffix.lower()
                     if suffix in (
-                        ".csv", ".tsv", ".txt", *JSON_EXTENSIONS, *SPREADSHEET_EXTENSIONS
+                        ".csv",
+                        ".tsv",
+                        ".txt",
+                        *JSON_EXTENSIONS,
+                        *SPREADSHEET_EXTENSIONS,
+                        *XML_EXTENSIONS,
                     ):
                         event.acceptProposedAction()
                         return
@@ -3353,7 +3359,12 @@ class MainWindow(QMainWindow):
                         )
                         return
                     if path.is_file() and path.suffix.lower() in (
-                        ".csv", ".tsv", ".txt", *JSON_EXTENSIONS, *SPREADSHEET_EXTENSIONS
+                        ".csv",
+                        ".tsv",
+                        ".txt",
+                        *JSON_EXTENSIONS,
+                        *SPREADSHEET_EXTENSIONS,
+                        *XML_EXTENSIONS,
                     ):
                         event.acceptProposedAction()
                         QTimer.singleShot(0, lambda p=path: self.open_csv_with_wizard(p))

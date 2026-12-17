@@ -284,6 +284,13 @@ class RecipeRunner:
                 ),
                 json_flatten=bool(imp.get("json_flatten", True)),
                 json_flatten_depth=int(imp.get("json_flatten_depth", 0)),
+                xml_record_path=(
+                    str(imp["xml_record_path"])
+                    if imp.get("xml_record_path") is not None
+                    else None
+                ),
+                xml_include_attributes=bool(imp.get("xml_include_attributes", True)),
+                xml_strip_namespaces=bool(imp.get("xml_strip_namespaces", True)),
             )
             progress(0, t("engine.recipe.importing", name=in_path.name))
             engine.load_csv(

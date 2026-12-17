@@ -768,6 +768,12 @@ def serialize_import_config(cfg: CsvImportConfig) -> dict[str, Any]:
         data["json_flatten"] = False
     if cfg.json_flatten_depth:
         data["json_flatten_depth"] = cfg.json_flatten_depth
+    if cfg.xml_record_path is not None:
+        data["xml_record_path"] = cfg.xml_record_path
+    if not cfg.xml_include_attributes:
+        data["xml_include_attributes"] = False
+    if not cfg.xml_strip_namespaces:
+        data["xml_strip_namespaces"] = False
     return data
 
 

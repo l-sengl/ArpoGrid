@@ -148,6 +148,10 @@ class CsvImportConfig:
     json_array_path: str | None = None
     json_flatten: bool = True
     json_flatten_depth: int = 0
+    # Phase 37: XML (record element path, attribute columns, namespace stripping).
+    xml_record_path: str | None = None
+    xml_include_attributes: bool = True
+    xml_strip_namespaces: bool = True
 
 
 @dataclass(slots=True)
@@ -204,6 +208,8 @@ class SniffResult:
     # Phase 36: JSON record-array paths found in the sample and the layout (ndjson|json).
     available_json_paths: list[str] = field(default_factory=list)
     json_layout: str = ""
+    # Phase 37: XML record-element paths discovered in the sample.
+    available_xml_paths: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)

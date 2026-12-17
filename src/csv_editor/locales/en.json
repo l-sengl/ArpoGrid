@@ -26,7 +26,7 @@
     "unknown": "unknown",
     "save_as_default": "Save as Default",
     "file_filters": {
-      "open_supported": "All Supported Files (*.csv *.tsv *.txt *.xlsx *.xlsm *.xls *.xlsb *.ods *.json *.jsonl *.ndjson);;CSV Files (*.csv *.tsv *.txt);;Spreadsheets (*.xlsx *.xlsm *.xls *.xlsb *.ods);;JSON Files (*.json *.jsonl *.ndjson);;All Files (*)",
+      "open_supported": "All Supported Files (*.csv *.tsv *.txt *.xlsx *.xlsm *.xls *.xlsb *.ods *.json *.jsonl *.ndjson *.xml);;CSV Files (*.csv *.tsv *.txt);;Spreadsheets (*.xlsx *.xlsm *.xls *.xlsb *.ods);;JSON Files (*.json *.jsonl *.ndjson);;XML Files (*.xml);;All Files (*)",
       "csv_open_star": "CSV Files (*.csv *.tsv *.txt);;All Files (*.*)",
       "csv_save": "CSV Files (*.csv);;Text Files (*.txt);;All Files (*)",
       "csv_save_simple": "CSV Files (*.csv);;All Files (*.*)",
@@ -422,6 +422,12 @@
       "json_depth_label": "Max. depth (0 = unlimited):",
       "json_layout_ndjson": "Format: JSON Lines / NDJSON (one record per line)",
       "json_layout_json": "Format: JSON document",
+      "title_xml": "XML Import Wizard — {name}",
+      "group_xml": "XML structure",
+      "xml_path_label": "Record element (tag path):",
+      "xml_path_tooltip": "Path of the repeating record element, e.g. Export/Item, or a single tag name such as Item.",
+      "xml_include_attributes": "Include attributes (@attr)",
+      "xml_strip_namespaces": "Hide namespaces (local tag names)",
       "group_format": "Format && Encoding",
       "encoding": "Character Set (Encoding):",
       "delimiter": "Delimiter:",
@@ -857,7 +863,13 @@
       "json_no_records": "'{name}' contains no records at the selected path.",
       "json_scanning": "Analysing JSON structure ({rows:,} records)...",
       "json_reading": "Reading JSON ({rows:,} records)...",
-      "json_skipped_records": "{count:,} unreadable JSON lines were skipped."
+      "json_skipped_records": "{count:,} unreadable JSON lines were skipped.",
+      "xml_empty": "'{name}' is empty and contains no XML data.",
+      "xml_invalid_detail": "'{name}' contains invalid XML: {error}",
+      "xml_not_tabular": "'{name}' contains no repeating record structure (e.g. prose/document XML) and cannot be automatically imported as a table.",
+      "xml_no_records": "'{name}' contains no records at the selected record path.",
+      "xml_scanning": "Analysing XML structure ({rows:,} records)...",
+      "xml_reading": "Reading XML ({rows:,} records)..."
     },
     "exporter": {
       "overwrite_locked": "Target file '{name}' could not be overwritten (it may be open in another program such as Excel or read-only): {error}",

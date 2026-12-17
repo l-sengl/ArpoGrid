@@ -1,0 +1,806 @@
+"""Streaming XML importer (`.xml`) using constant-memory `iterparse`.
+
+Streams tabular XML files via `xml.etree.ElementTree.iterparse` while immediately clearing and
+detaching finished elements so memory usage stays O(tree depth) regardless of file size.
+
+Key features:
+- Auto-detection of repeating record-element candidates (e.g. `Export/Item`, `Catalog/Product`)
+  over an initial sample, with non-tabular / prose XML detection.
+- Optional attribute columns (`@attr`, `child@attr`), nested element path flattening
+  (`address/city`), deterministic joining (`; `) of repeated child tags within a record, and
+  optional XML namespace stripping (`{http://...}Tag` -> `Tag`).
+- Encoding auto-detection (BOM + `<?xml ... encoding="..."?>` + UTF-8 fallback) with
+  fault-tolerant `errors="replace"` decoding and NUL stripping.
+- Two-pass streaming into 65,536-row Arrow IPC batches via `TempStore` (Pass 1: schema discovery
+  for optional tags / schema drift; Pass 2: batch import through the shared row-iterator pipeline).
+
+No PySide6 imports are permitted in this module.
+"""
+
+from __future__ import annotations
+
+import codecs
+import dataclasses
+import io
+import os
+import re
+import xml.etree.ElementTree as ET
+from collections import Counter
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from itertools import islice
+from pathlib import Path
+from typing import Any
+
+from csv_editor.engine import importer, sniffer
+from csv_editor.engine.temp_store import TempStore
+from csv_editor.engine.types import (
+    BATCH_SIZE,
+    CancelToken,
+    CsvImportConfig,
+    ImportDiagnostics,
+    ProgressCallback,
+    SniffResult,
+    TableSnapshot,
+    noop_progress,
+)
+from csv_editor.i18n import t
+
+XML_SAMPLE_BYTES = 512 * 1024
+_SAMPLE_MAX_ELEMENTS = 4_000
+_READ_CHUNK = 64 * 1024
+_CANCEL_INTERVAL = 1_024
+_MAX_PATH_CANDIDATES = 24
+_SCAN_PROGRESS_SHARE = 45
+_REPEAT_SEP = "; "
+
+_BOMS: tuple[tuple[bytes, str], ...] = (
+    (codecs.BOM_UTF8, "utf-8-sig"),
+    (codecs.BOM_UTF32_LE, "utf-32"),
+    (codecs.BOM_UTF32_BE, "utf-32"),
+    (codecs.BOM_UTF16_LE, "utf-16"),
+    (codecs.BOM_UTF16_BE, "utf-16"),
+)
+
+_XML_DECL_ENCODING_BYTES_RE = re.compile(
+    rb"""^\s*<\?xml\b[^>]*?\bencoding\s*=\s*["']([^"']+)["']""",
+    re.IGNORECASE,
+)
+_XML_DECL_RE = re.compile(r"^(\s*<\?xml\b)([^?]*?)(\?>)", re.IGNORECASE)
+_XML_ENC_ATTR_RE = re.compile(r"""(\bencoding\s*=\s*)(["'])[^"']*\2""", re.IGNORECASE)
+
+
+class XmlImportError(ValueError):
+    """Raised for malformed, empty, or non-tabular XML files."""
+
+
+# ----------------------------------------------------------------------------
+# Low-level fault-tolerant streaming reader
+# ----------------------------------------------------------------------------
+
+
+def _detect_encoding(head: bytes) -> str:
+    for bom, enc in _BOMS:
+        if head.startswith(bom):
+            return enc
+    match = _XML_DECL_ENCODING_BYTES_RE.search(head)
+    if match:
+        declared = match.group(1).decode("ascii", errors="ignore").strip()
+        if declared:
+            try:
+                codecs.lookup(declared)
+                return declared
+            except LookupError:
+                pass
+    return "utf-8"
+
+
+def _rewrite_xml_decl_to_utf8(text: str) -> str:
+    """Rewrite `encoding="..."` in a leading `<?xml ...?>` declaration to UTF-8."""
+    match = _XML_DECL_RE.match(text)
+    if not match:
+        return text
+    prefix, attrs, suffix = match.groups()
+    new_attrs = _XML_ENC_ATTR_RE.sub(r'\1"utf-8"', attrs, count=1)
+    return f"{prefix}{new_attrs}{suffix}{text[match.end():]}"
+
+
+class _XmlUtf8Reader(io.RawIOBase):
+    """Binary stream producing clean UTF-8 for Expat (BOM stripped, invalid bytes -> U+FFFD)."""
+
+    def __init__(self, fh: Any, encoding: str) -> None:
+        self._fh = fh
+        self._encoding = encoding
+        self._decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
+        self._pending = b""
+        self._eof = False
+        self._first_chunk = True
+        self.had_replacements = False
+
+    def readable(self) -> bool:
+        return True
+
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            size = 1 << 62
+        while len(self._pending) < size and not self._eof:
+            raw = self._fh.read(_READ_CHUNK)
+            text = self._decoder.decode(raw, final=not raw)
+            if not raw:
+                self._eof = True
+            if text:
+                if "\ufffd" in text and b"\xef\xbf\xbd" not in raw:
+                    self.had_replacements = True
+                if self._first_chunk:
+                    text = text.lstrip("\ufeff")
+                    text = _rewrite_xml_decl_to_utf8(text)
+                    self._first_chunk = False
+                if "\x00" in text:
+                    text = text.replace("\x00", "")
+                self._pending += text.encode("utf-8")
+        out, self._pending = self._pending[:size], self._pending[size:]
+        return out
+
+    def readinto(self, buffer: Any) -> int:
+        data = self.read(len(buffer))
+        buffer[: len(data)] = data
+        return len(data)
+
+
+def _open_xml_stream(path: Path) -> tuple[Any, _XmlUtf8Reader, io.BufferedReader]:
+    fh = open(path, "rb")  # noqa: SIM115 - closed by callers via try/finally
+    try:
+        head = fh.read(512)
+        fh.seek(0)
+        enc = _detect_encoding(head)
+        reader = _XmlUtf8Reader(fh, enc)
+        return fh, reader, io.BufferedReader(reader)
+    except Exception:
+        fh.close()
+        raise
+
+
+# ----------------------------------------------------------------------------
+# Tag, namespace, and path utilities
+# ----------------------------------------------------------------------------
+
+
+def _format_tag(raw_tag: str, strip_namespaces: bool) -> str:
+    if strip_namespaces and raw_tag.startswith("{"):
+        end = raw_tag.find("}")
+        if end != -1:
+            return raw_tag[end + 1 :]
+    return raw_tag
+
+
+def _split_xml_path(path: str) -> list[str]:
+    """Split a `/`-separated XML path without splitting inside `{namespace-uri}` braces."""
+    parts: list[str] = []
+    buf: list[str] = []
+    in_brace = False
+    for ch in path.strip():
+        if ch == "{":
+            in_brace = True
+            buf.append(ch)
+        elif ch == "}":
+            in_brace = False
+            buf.append(ch)
+        elif ch == "/" and not in_brace:
+            if buf:
+                parts.append("".join(buf))
+                buf.clear()
+        else:
+            buf.append(ch)
+    if buf:
+        parts.append("".join(buf))
+    return parts
+
+
+def _normalize_record_path(path: str) -> str:
+    return "/".join(_split_xml_path(path))
+
+
+def _path_matches(path_parts: list[str], target_parts: list[str]) -> bool:
+    if not target_parts:
+        return False
+    if len(target_parts) == 1:
+        return path_parts[-1] == target_parts[0]
+    return path_parts == target_parts
+
+
+# ----------------------------------------------------------------------------
+# Layout & record-candidate detection (sample scan)
+# ----------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class XmlLayout:
+    """Detected XML record-element path and candidate paths from the initial sample."""
+
+    record_path: str
+    available_paths: list[str]
+    has_namespaces: bool = False
+    had_encoding_replacements: bool = False
+
+
+@dataclass(slots=True)
+class _PathStats:
+    path_str: str
+    depth: int
+    first_order: int
+    count: int = 0
+    max_siblings: int = 0
+    has_children: bool = False
+    has_attrs: bool = False
+    has_text: bool = False
+    has_mixed_content: bool = False
+    child_tags: set[str] = field(default_factory=set)
+    attr_names: set[str] = field(default_factory=set)
+
+
+@dataclass(slots=True)
+class _OpenNode:
+    elem: ET.Element
+    tag: str
+    path_str: str
+    depth: int
+    child_counts: Counter[str] = field(default_factory=Counter)
+    pending_child: ET.Element | None = None
+    has_mixed: bool = False
+
+
+def _rank_candidates(
+    stats: dict[str, _PathStats],
+    parent_child_tags: dict[str, set[str]],
+) -> list[str]:
+    """Rank discovered XML element paths to find the best tabular record candidates."""
+    # Tier 1: repeating structured elements (children or attributes, no mixed prose content).
+    tier1 = [
+        s
+        for s in stats.values()
+        if s.depth >= 2
+        and s.max_siblings >= 2
+        and (s.has_children or s.has_attrs)
+        and not s.has_mixed_content
+    ]
+    if tier1:
+        tier1_paths = {s.path_str for s in tier1}
+
+        def _has_tier1_ancestor(path_str: str) -> bool:
+            parts = _split_xml_path(path_str)
+            for i in range(1, len(parts)):
+                if "/".join(parts[:i]) in tier1_paths:
+                    return True
+            return False
+
+        def _tier1_key(s: _PathStats) -> tuple[int, int, int, int, int, int]:
+            field_richness = len(s.child_tags) + len(s.attr_names)
+            return (
+                1 if _has_tier1_ancestor(s.path_str) else 0,
+                0 if field_richness >= 2 else 1,
+                -s.count,
+                -field_richness,
+                s.depth,
+                s.first_order,
+            )
+
+        tier1.sort(key=_tier1_key)
+        return [s.path_str for s in tier1[:_MAX_PATH_CANDIDATES]]
+
+    # Tier 2: single structured record inside a homogeneous container (1-row export).
+    tier2: list[_PathStats] = []
+    for s in stats.values():
+        if s.depth < 2 or s.has_mixed_content:
+            continue
+        field_richness = len(s.child_tags) + len(s.attr_names)
+        if field_richness < 2:
+            continue
+        parts = _split_xml_path(s.path_str)
+        parent_path = "/".join(parts[:-1])
+        if len(parent_child_tags.get(parent_path, set())) == 1:
+            tier2.append(s)
+    if tier2:
+        tier2.sort(
+            key=lambda s: (-(len(s.child_tags) + len(s.attr_names)), s.depth, s.first_order)
+        )
+        return [s.path_str for s in tier2[:_MAX_PATH_CANDIDATES]]
+
+    # Tier 3: repeating scalar leaf elements (e.g. <Items><Item>A</Item><Item>B</Item></Items>).
+    tier3 = [
+        s
+        for s in stats.values()
+        if s.depth >= 2
+        and s.max_siblings >= 2
+        and s.has_text
+        and not s.has_children
+        and not s.has_mixed_content
+    ]
+    if tier3:
+        tier3.sort(key=lambda s: (-s.count, s.depth, s.first_order))
+        return [s.path_str for s in tier3[:_MAX_PATH_CANDIDATES]]
+
+    return []
+
+
+def detect_layout(
+    path: Path,
+    requested_path: str | None = None,
+    *,
+    strip_namespaces: bool = True,
+) -> XmlLayout:
+    """Inspect an initial streaming sample of an XML file and detect record-tag candidates."""
+    file_path = Path(path)
+    try:
+        file_size = os.path.getsize(file_path)
+    except OSError as exc:
+        raise XmlImportError(
+            t("engine.importer.xml_invalid_detail", name=file_path.name, error=str(exc))
+        ) from exc
+    if file_size == 0:
+        raise XmlImportError(t("engine.importer.xml_empty", name=file_path.name))
+
+    stats: dict[str, _PathStats] = {}
+    parent_child_tags: dict[str, set[str]] = {}
+    stack: list[_OpenNode] = []
+    path_parts: list[str] = []
+    has_namespaces = False
+    elements_ended = 0
+    order_seq = 0
+
+    fh, reader, stream = _open_xml_stream(file_path)
+    try:
+        try:
+            for event, elem in ET.iterparse(stream, events=("start", "end")):
+                if event == "start":
+                    if elem.tag.startswith("{") or any(k.startswith("{") for k in elem.attrib):
+                        has_namespaces = True
+                    tag = _format_tag(elem.tag, strip_namespaces)
+                    if stack:
+                        parent = stack[-1]
+                        if parent.pending_child is not None:
+                            if parent.pending_child.tail and parent.pending_child.tail.strip():
+                                parent.has_mixed = True
+                            parent.pending_child.clear()
+                            parent.elem.remove(parent.pending_child)
+                            parent.pending_child = None
+                        if parent.elem.text and parent.elem.text.strip():
+                            parent.has_mixed = True
+                        parent.child_counts[tag] += 1
+                        parent_child_tags.setdefault(parent.path_str, set()).add(tag)
+
+                    path_parts.append(tag)
+                    path_str = "/".join(path_parts)
+                    if path_str not in stats:
+                        stats[path_str] = _PathStats(
+                            path_str=path_str,
+                            depth=len(path_parts),
+                            first_order=order_seq,
+                        )
+                        order_seq += 1
+                    stack.append(
+                        _OpenNode(
+                            elem=elem,
+                            tag=tag,
+                            path_str=path_str,
+                            depth=len(path_parts),
+                        )
+                    )
+                else:  # "end"
+                    node = stack.pop()
+                    if node.pending_child is not None:
+                        if node.pending_child.tail and node.pending_child.tail.strip():
+                            node.has_mixed = True
+                        node.pending_child.clear()
+                        node.elem.remove(node.pending_child)
+                        node.pending_child = None
+
+                    st = stats[node.path_str]
+                    st.count += 1
+                    if node.child_counts:
+                        st.has_children = True
+                        if len(st.child_tags) < 64:
+                            st.child_tags.update(node.child_counts.keys())
+                    if node.elem.attrib:
+                        st.has_attrs = True
+                        if len(st.attr_names) < 64:
+                            for raw_attr in node.elem.attrib:
+                                st.attr_names.add(_format_tag(raw_attr, strip_namespaces))
+                    if node.elem.text and node.elem.text.strip():
+                        st.has_text = True
+                    if node.has_mixed:
+                        st.has_mixed_content = True
+
+                    if stack:
+                        parent = stack[-1]
+                        sib_count = parent.child_counts[node.tag]
+                        if sib_count > st.max_siblings:
+                            st.max_siblings = sib_count
+                        # Keep only the bare element stub so its `.tail` can be inspected once.
+                        node.elem.attrib.clear()
+                        node.elem.text = None
+                        parent.pending_child = node.elem
+                    else:
+                        node.elem.clear()
+
+                    path_parts.pop()
+                    elements_ended += 1
+                    if elements_ended >= _SAMPLE_MAX_ELEMENTS and fh.tell() >= XML_SAMPLE_BYTES:
+                        break
+                    if fh.tell() >= XML_SAMPLE_BYTES * 2:
+                        break
+        except ET.ParseError as exc:
+            if not stats and "no element found" in str(exc).lower():
+                raise XmlImportError(
+                    t("engine.importer.xml_empty", name=file_path.name)
+                ) from exc
+            raise XmlImportError(
+                t("engine.importer.xml_invalid_detail", name=file_path.name, error=str(exc))
+            ) from exc
+    finally:
+        fh.close()
+
+    if not stats:
+        raise XmlImportError(t("engine.importer.xml_empty", name=file_path.name))
+
+    candidates = _rank_candidates(stats, parent_child_tags)
+    available = list(candidates)
+
+    if requested_path is not None and requested_path.strip():
+        chosen = _normalize_record_path(requested_path)
+        if chosen and chosen not in available:
+            available.append(chosen)
+    elif candidates:
+        chosen = candidates[0]
+    else:
+        raise XmlImportError(t("engine.importer.xml_not_tabular", name=file_path.name))
+
+    return XmlLayout(
+        record_path=chosen,
+        available_paths=available,
+        has_namespaces=has_namespaces,
+        had_encoding_replacements=reader.had_replacements,
+    )
+
+
+# ----------------------------------------------------------------------------
+# Element flattening
+# ----------------------------------------------------------------------------
+
+
+def _append_value(out: dict[str, str], key: str, value: str) -> None:
+    if key not in out:
+        out[key] = value
+    elif value:
+        if out[key]:
+            out[key] = f"{out[key]}{_REPEAT_SEP}{value}"
+        else:
+            out[key] = value
+
+
+def _flatten_node(
+    out: dict[str, str],
+    elem: ET.Element,
+    prefix: str,
+    include_attributes: bool,
+    strip_namespaces: bool,
+) -> None:
+    if include_attributes and elem.attrib:
+        for raw_attr, val in elem.attrib.items():
+            attr_name = _format_tag(raw_attr, strip_namespaces)
+            col = f"{prefix}@{attr_name}" if prefix else f"@{attr_name}"
+            _append_value(out, col, val)
+
+    children = list(elem)
+    if children:
+        direct_text = (elem.text or "").strip()
+        if direct_text:
+            text_col = f"{prefix}/#text" if prefix else "#text"
+            _append_value(out, text_col, direct_text)
+        for child in children:
+            child_tag = _format_tag(child.tag, strip_namespaces)
+            child_prefix = f"{prefix}/{child_tag}" if prefix else child_tag
+            _flatten_node(out, child, child_prefix, include_attributes, strip_namespaces)
+    else:
+        text = elem.text or ""
+        if prefix:
+            if not (include_attributes and elem.attrib) or text.strip():
+                _append_value(out, prefix, text)
+        elif include_attributes and elem.attrib:
+            if text.strip():
+                _append_value(out, "#text", text)
+        elif not elem.attrib or text:
+            tag_name = _format_tag(elem.tag, strip_namespaces)
+            _append_value(out, tag_name, text)
+
+
+def flatten_element(
+    elem: ET.Element,
+    *,
+    include_attributes: bool = True,
+    strip_namespaces: bool = True,
+) -> dict[str, str]:
+    """Flatten a single XML record element into `{column: text}`."""
+    out: dict[str, str] = {}
+    _flatten_node(out, elem, "", include_attributes, strip_namespaces)
+    return out
+
+
+# ----------------------------------------------------------------------------
+# Streaming record iterator (constant O(depth) memory)
+# ----------------------------------------------------------------------------
+
+
+def _iter_records(
+    path: Path,
+    record_path: str,
+    *,
+    strip_namespaces: bool,
+    cancel: CancelToken | None,
+    position_cb: Any,
+    max_bytes: int | None = None,
+) -> Iterator[ET.Element]:
+    """Yield each matching record element and immediately clear & detach it afterwards."""
+    target_parts = _split_xml_path(record_path)
+    if not target_parts:
+        return
+
+    fh, _reader, stream = _open_xml_stream(path)
+    stack: list[tuple[ET.Element, bool]] = []  # (elem, inside_record)
+    path_parts: list[str] = []
+    record_idx = 0
+    ended_idx = 0
+
+    try:
+        try:
+            for event, elem in ET.iterparse(stream, events=("start", "end")):
+                if event == "start":
+                    tag = _format_tag(elem.tag, strip_namespaces)
+                    path_parts.append(tag)
+                    parent_inside = stack[-1][1] if stack else False
+                    is_record = (not parent_inside) and _path_matches(path_parts, target_parts)
+                    stack.append((elem, parent_inside or is_record))
+                else:  # "end"
+                    _, inside = stack.pop()
+                    parent_inside = stack[-1][1] if stack else False
+                    is_record_end = inside and not parent_inside
+                    if is_record_end:
+                        if record_idx % _CANCEL_INTERVAL == 0:
+                            if cancel is not None:
+                                cancel.raise_if_cancelled()
+                            position_cb(fh.tell())
+                        record_idx += 1
+                        yield elem
+                        elem.clear()
+                        if stack:
+                            stack[-1][0].remove(elem)
+                    elif not inside:
+                        elem.clear()
+                        if stack:
+                            stack[-1][0].remove(elem)
+                    path_parts.pop()
+                    ended_idx += 1
+                    if (
+                        max_bytes is not None
+                        and not parent_inside
+                        and ended_idx % 256 == 0
+                        and fh.tell() >= max_bytes
+                    ):
+                        break
+        except ET.ParseError as exc:
+            raise XmlImportError(
+                t("engine.importer.xml_invalid_detail", name=path.name, error=str(exc))
+            ) from exc
+    finally:
+        fh.close()
+
+
+def _unique_headers(keys: list[str]) -> list[str]:
+    """Replace empty names and de-duplicate so the table never gets clashing headers."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for i, k in enumerate(keys):
+        name = k if k else f"col_{i + 1}"
+        base, n = name, 2
+        while name in seen:
+            name = f"{base}_{n}"
+            n += 1
+        seen.add(name)
+        out.append(name)
+    return out
+
+
+# ----------------------------------------------------------------------------
+# Preview (sniff)
+# ----------------------------------------------------------------------------
+
+
+def _sample_flat_records(
+    path: Path,
+    record_path: str,
+    *,
+    include_attributes: bool,
+    strip_namespaces: bool,
+    limit: int,
+) -> list[dict[str, str]]:
+    """Collect up to `limit` flattened records from the beginning of the XML file."""
+    rows: list[dict[str, str]] = []
+    gen = _iter_records(
+        path,
+        record_path,
+        strip_namespaces=strip_namespaces,
+        cancel=None,
+        position_cb=lambda _pos: None,
+        max_bytes=XML_SAMPLE_BYTES * 2,
+    )
+    try:
+        for elem in islice(gen, limit):
+            rows.append(
+                flatten_element(
+                    elem,
+                    include_attributes=include_attributes,
+                    strip_namespaces=strip_namespaces,
+                )
+            )
+    finally:
+        gen.close()
+    return rows
+
+
+def sniff_xml(
+    path: Path,
+    override: CsvImportConfig | None = None,
+    preview_limit: int = sniffer.SNIFF_PREVIEW_ROWS,
+) -> SniffResult:
+    """Build the Import-Wizard preview for an XML file (candidate paths + first 100 rows)."""
+    file_path = Path(path)
+    include_attributes = override.xml_include_attributes if override is not None else True
+    strip_namespaces = override.xml_strip_namespaces if override is not None else True
+    requested_path = override.xml_record_path if override is not None else None
+
+    layout = detect_layout(
+        file_path,
+        requested_path=requested_path,
+        strip_namespaces=strip_namespaces,
+    )
+    flat_rows = _sample_flat_records(
+        file_path,
+        layout.record_path,
+        include_attributes=include_attributes,
+        strip_namespaces=strip_namespaces,
+        limit=preview_limit,
+    )
+
+    keys: dict[str, None] = {}
+    for row in flat_rows:
+        for k in row:
+            keys.setdefault(k, None)
+    headers = _unique_headers(list(keys))
+    text_rows: list[list[str]] = []
+    if headers:
+        text_rows.append(headers)
+        text_rows.extend([row.get(k, "") for k in keys] for row in flat_rows)
+
+    cfg = CsvImportConfig(
+        path=file_path,
+        encoding="utf-8",
+        delimiter=override.delimiter if override is not None else ";",
+        quote_char=override.quote_char if override is not None else '"',
+        line_terminator="auto",
+        has_header=True,
+        skip_rows=0,
+        all_as_text=override.all_as_text if override is not None else True,
+        column_types=dict(override.column_types) if override is not None else {},
+        import_date_target_format=(
+            override.import_date_target_format if override is not None else "YYYY-MM-DD"
+        ),
+        trim_whitespace=override.trim_whitespace if override is not None else False,
+        source_format="xml",
+        xml_record_path=layout.record_path,
+        xml_include_attributes=include_attributes,
+        xml_strip_namespaces=strip_namespaces,
+    )
+    out_headers, preview_rows = sniffer.build_preview_from_rows(
+        text_rows, cfg, preview_limit=preview_limit
+    )
+    return SniffResult(
+        detected_config=cfg,
+        detected_eol_display="",
+        preview_headers=out_headers,
+        preview_rows=preview_rows,
+        had_encoding_replacements=layout.had_encoding_replacements,
+        source_format="xml",
+        available_xml_paths=list(layout.available_paths),
+    )
+
+
+# ----------------------------------------------------------------------------
+# Import (two-pass streaming into 65,536-row Arrow IPC batches)
+# ----------------------------------------------------------------------------
+
+
+def import_xml_to_ipc(
+    cfg: CsvImportConfig,
+    temp_store: TempStore,
+    cancel: CancelToken | None = None,
+    progress: ProgressCallback = noop_progress,
+    batch_size: int = BATCH_SIZE,
+    unparsable_overrides_out: dict[str, dict[int, str]] | None = None,
+    diagnostics_out: list[ImportDiagnostics] | None = None,
+) -> TableSnapshot:
+    """Stream an XML file into 65,536-row Arrow IPC batches inside the `TempStore`."""
+    file_path = Path(cfg.path)
+    progress(0, t("engine.importer.opening", name=file_path.name))
+    include_attributes = cfg.xml_include_attributes
+    strip_namespaces = cfg.xml_strip_namespaces
+    layout = detect_layout(
+        file_path,
+        requested_path=cfg.xml_record_path,
+        strip_namespaces=strip_namespaces,
+    )
+    total_bytes = max(1, os.path.getsize(file_path))
+
+    # Pass 1: discover the union of all column keys (schema drift / optional tags) in O(1) RAM.
+    keys: dict[str, None] = {}
+    record_count = 0
+
+    def _scan_pos(pos: int) -> None:
+        pct = min(_SCAN_PROGRESS_SHARE - 1, int(pos * _SCAN_PROGRESS_SHARE // total_bytes))
+        progress(pct, t("engine.importer.xml_scanning", rows=record_count))
+
+    for elem in _iter_records(
+        file_path,
+        layout.record_path,
+        strip_namespaces=strip_namespaces,
+        cancel=cancel,
+        position_cb=_scan_pos,
+    ):
+        record_count += 1
+        for k in flatten_element(
+            elem,
+            include_attributes=include_attributes,
+            strip_namespaces=strip_namespaces,
+        ):
+            if k not in keys:
+                keys[k] = None
+
+    if record_count == 0 or not keys:
+        raise XmlImportError(t("engine.importer.xml_no_records", name=file_path.name))
+    key_list = list(keys)
+    headers = _unique_headers(key_list)
+
+    # Pass 2: stream text rows in stable column order into the shared Arrow IPC pipeline.
+    emitted = 0
+
+    def _row_pos(pos: int) -> None:
+        pct = _SCAN_PROGRESS_SHARE + int(pos * (99 - _SCAN_PROGRESS_SHARE) // total_bytes)
+        progress(min(99, pct), t("engine.importer.xml_reading", rows=emitted))
+
+    def _rows() -> Iterator[list[str]]:
+        nonlocal emitted
+        yield headers
+        for elem in _iter_records(
+            file_path,
+            layout.record_path,
+            strip_namespaces=strip_namespaces,
+            cancel=cancel,
+            position_cb=_row_pos,
+        ):
+            flat = flatten_element(
+                elem,
+                include_attributes=include_attributes,
+                strip_namespaces=strip_namespaces,
+            )
+            get = flat.get
+            emitted += 1
+            yield [get(k, "") for k in key_list]
+
+    return importer.import_row_iterator_to_ipc(
+        _rows(),
+        dataclasses.replace(cfg, has_header=True, skip_rows=0),
+        temp_store,
+        cancel=cancel,
+        progress=progress,
+        batch_size=batch_size,
+        unparsable_overrides_out=unparsable_overrides_out,
+        diagnostics_out=diagnostics_out,
+    )

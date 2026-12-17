@@ -20,6 +20,7 @@ from charset_normalizer import from_bytes as cn_from_bytes
 from csv_editor.engine.importers import (
     SOURCE_FORMAT_JSON,
     SOURCE_FORMAT_SPREADSHEET,
+    SOURCE_FORMAT_XML,
     detect_source_format,
 )
 from csv_editor.engine.types import (
@@ -669,6 +670,10 @@ def sniff_csv(
         from csv_editor.engine.importers import json_importer
 
         return json_importer.sniff_json(file_path, override, preview_limit=preview_limit)
+    if source_kind == SOURCE_FORMAT_XML:
+        from csv_editor.engine.importers import xml_importer
+
+        return xml_importer.sniff_xml(file_path, override, preview_limit=preview_limit)
     if source_kind == SOURCE_FORMAT_SPREADSHEET:
         from csv_editor.engine.importers import spreadsheet
 
