@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 
 from csv_editor.engine.types import excel_col_name, parse_excel_col_name
 from csv_editor.i18n import t
@@ -236,7 +238,8 @@ def _is_ident_part(ch: str) -> bool:
     return ch.isalnum() or ch in ("_", ".")
 
 
-def tokenize_calc_formula(formula: str) -> list[Token]:
+@lru_cache(maxsize=1024)
+def tokenize_calc_formula(formula: str) -> tuple[Token, ...]:
     """Tokenize a Calc formula body (with or without leading `=`)."""
     src = formula
     pos = 0
@@ -450,7 +453,7 @@ def tokenize_calc_formula(formula: str) -> list[Token]:
         raise CalcError(ERR_SYNTAX, t("engine.formulas.err_unexpected_char", ch=ch))
 
     tokens.append(Token("EOF", "", n, n))
-    return tokens
+    return tuple(tokens)
 
 
 # ---------------------------------------------------------------------------
@@ -483,7 +486,7 @@ def _parse_col_only_token(raw: str) -> tuple[int, bool] | None:
 class _CalcParser:
     """Recursive-descent parser matching LibreOffice Calc / OpenFormula precedence."""
 
-    def __init__(self, tokens: list[Token]) -> None:
+    def __init__(self, tokens: Sequence[Token]) -> None:
         self._tokens = tokens
         self._pos = 0
         self._depth = 0
@@ -719,6 +722,7 @@ class _CalcParser:
         )
 
 
+@lru_cache(maxsize=1024)
 def parse_calc_formula(formula: str) -> CalcNode:
     """Parse a Calc formula string (`=...`) into a typed `CalcNode` AST."""
     tokens = tokenize_calc_formula(formula)

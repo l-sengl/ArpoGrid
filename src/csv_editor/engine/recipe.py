@@ -25,6 +25,7 @@ from csv_editor.engine.types import (
     DateConversionConfig,
     ExpressionMode,
     FilterCondition,
+    MemoryMode,
     ProgressCallback,
     SortSpec,
     noop_progress,
@@ -300,6 +301,51 @@ class RecipeRunner:
     """Executes a saved `Recipe` headless on a new input CSV with bounded RAM."""
 
     @staticmethod
+    def _fuse_active_steps(active_steps: list[RecipeStep]) -> list[list[RecipeStep]]:
+        """Group consecutive `filter`/`sort` steps so they execute in a single pass."""
+        groups: list[list[RecipeStep]] = []
+        for step in active_steps:
+            if (
+                step.kind in ("filter", "sort")
+                and groups
+                and groups[-1][0].kind in ("filter", "sort")
+            ):
+                groups[-1].append(step)
+            else:
+                groups.append([step])
+        return groups
+
+    @staticmethod
+    def _parse_filter_conditions(
+        cols: tuple[Any, ...], raw_filters: list[dict[str, Any]]
+    ) -> list[FilterCondition]:
+        return [
+            FilterCondition(
+                col_id=_resolve_col_id(cols, f["col"]),
+                op=f["op"],
+                value=(
+                    set(f["value"])
+                    if f["op"] in ("in_set", "not_in_set") and isinstance(f.get("value"), list)
+                    else f.get("value")
+                ),
+                value2=f.get("value2"),
+                case_sensitive=bool(f.get("case_sensitive", False)),
+            )
+            for f in raw_filters
+        ]
+
+    @staticmethod
+    def _parse_sort_specs(cols: tuple[Any, ...], raw_sorts: list[dict[str, Any]]) -> list[SortSpec]:
+        return [
+            SortSpec(
+                col_id=_resolve_col_id(cols, s["col"]),
+                descending=bool(s.get("descending", False)),
+                nulls_last=bool(s.get("nulls_last", True)),
+            )
+            for s in raw_sorts
+        ]
+
+    @staticmethod
     def run(
         recipe: Recipe,
         input_path: Path,
@@ -308,6 +354,8 @@ class RecipeRunner:
         cancel_token: CancelToken | None = None,
         temp_root: Path | None = None,
         allow_code: bool = False,
+        memory_mode: MemoryMode = "eco",
+        custom_budget_mb: int | None = None,
     ) -> Path:
         """Run `recipe` on `input_path` and stream-export the result to `output_path`."""
         from csv_editor.engine.csv_engine import CsvEngine
@@ -325,7 +373,8 @@ class RecipeRunner:
         out_path = Path(output_path)
 
         active_steps = [s for s in recipe.steps if s.enabled]
-        total_stages = 2 + len(active_steps)  # import + steps + export
+        step_groups = RecipeRunner._fuse_active_steps(active_steps)
+        total_stages = 2 + len(step_groups)  # import + fused step groups + export
 
         def _stage_progress(stage_idx: int, label: str) -> ProgressCallback:
             base = int((stage_idx * 100) // total_stages)
@@ -337,7 +386,12 @@ class RecipeRunner:
 
             return _cb
 
-        engine = CsvEngine(temp_root=temp_root)
+        engine = CsvEngine(
+            temp_root=temp_root,
+            memory_mode=memory_mode,
+            custom_budget_mb=custom_budget_mb,
+            enable_undo=False,
+        )
         try:
             if cancel_token is not None:
                 cancel_token.raise_if_cancelled()
@@ -386,12 +440,21 @@ class RecipeRunner:
                 progress=_stage_progress(0, t("engine.recipe.stage_import")),
             )
 
-            # 2. Execute enabled steps sequentially
-            for idx, step in enumerate(active_steps):
+            # 2. Execute enabled (and fused filter/sort) step groups sequentially
+            for idx, group in enumerate(step_groups):
                 if cancel_token is not None:
                     cancel_token.raise_if_cancelled()
-                cb = _stage_progress(idx + 1, step.label)
-                RecipeRunner._apply_step(engine, step, cancel=cancel_token, progress=cb)
+                if len(group) == 1:
+                    step = group[0]
+                    cb = _stage_progress(idx + 1, step.label)
+                    RecipeRunner._apply_step(engine, step, cancel=cancel_token, progress=cb)
+                else:
+                    label = " + ".join(s.label for s in group)
+                    cb = _stage_progress(idx + 1, label)
+                    RecipeRunner._apply_fused_filter_sort(
+                        engine, group, cancel=cancel_token, progress=cb
+                    )
+                engine.clear_history()
 
             # 3. Export
             if cancel_token is not None:
@@ -418,6 +481,30 @@ class RecipeRunner:
             engine.close()
 
     @staticmethod
+    def _apply_fused_filter_sort(
+        engine: Any,
+        group: list[RecipeStep],
+        cancel: CancelToken | None,
+        progress: ProgressCallback,
+    ) -> None:
+        snap = engine.current_snapshot
+        cols = snap.columns
+        final_filters: list[FilterCondition] = list(snap.active_filters)
+        final_sorts: list[SortSpec] = list(snap.active_sorts)
+        for step in group:
+            if step.kind == "filter":
+                final_filters = RecipeRunner._parse_filter_conditions(
+                    cols, step.params.get("filters", [])
+                )
+            elif step.kind == "sort":
+                final_sorts = RecipeRunner._parse_sort_specs(
+                    cols, step.params.get("sorts", [])
+                )
+        engine.apply_filters_and_sort(
+            final_filters, final_sorts, cancel=cancel, progress=progress
+        )
+
+    @staticmethod
     def _apply_step(
         engine: Any,
         step: RecipeStep,
@@ -430,34 +517,12 @@ class RecipeRunner:
         kind = step.kind
 
         if kind == "filter":
-            raw_filters = p.get("filters", [])
-            conditions = [
-                FilterCondition(
-                    col_id=_resolve_col_id(cols, f["col"]),
-                    op=f["op"],
-                    value=(
-                        set(f["value"])
-                        if f["op"] in ("in_set", "not_in_set") and isinstance(f.get("value"), list)
-                        else f.get("value")
-                    ),
-                    value2=f.get("value2"),
-                    case_sensitive=bool(f.get("case_sensitive", False)),
-                )
-                for f in raw_filters
-            ]
+            conditions = RecipeRunner._parse_filter_conditions(cols, p.get("filters", []))
             sorts = list(snap.active_sorts)
             engine.apply_filters_and_sort(conditions, sorts, cancel=cancel, progress=progress)
 
         elif kind == "sort":
-            raw_sorts = p.get("sorts", [])
-            sorts = [
-                SortSpec(
-                    col_id=_resolve_col_id(cols, s["col"]),
-                    descending=bool(s.get("descending", False)),
-                    nulls_last=bool(s.get("nulls_last", True)),
-                )
-                for s in raw_sorts
-            ]
+            sorts = RecipeRunner._parse_sort_specs(cols, p.get("sorts", []))
             filters = list(snap.active_filters)
             engine.apply_filters_and_sort(filters, sorts, cancel=cancel, progress=progress)
 

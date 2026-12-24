@@ -20,7 +20,7 @@ import datetime
 import math
 import re
 import uuid
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from decimal import ROUND_DOWN, ROUND_HALF_UP, ROUND_UP, Decimal, InvalidOperation
 from pathlib import Path
@@ -32,6 +32,7 @@ import polars as pl
 import pyarrow as pa
 
 from csv_editor.engine._arrow_utils import (
+    MAX_SAFE_FLOAT_INT,
     arrow_to_polars_type,
     build_pid_membership,
     infer_arrow_type_from_sample,
@@ -39,11 +40,11 @@ from csv_editor.engine._arrow_utils import (
 )
 from csv_editor.engine._formula_agg import (
     CondAggKind,
-    build_canonical_match_key_expr,
-    build_hash_lookup_conditional_agg,
-    column_has_dynamic_criteria_syntax,
+    ConditionalAggLookup,
+    build_conditional_agg_lookup,
     eval_conditional_agg_streaming,
     has_unescaped_wildcards,
+    lookup_active_cond_agg,
     search_calc_wildcard,
     unescape_calc_wildcards,
     wildcard_to_regex,
@@ -56,6 +57,7 @@ from csv_editor.engine._formula_dates import (
     compute_weekday_expr,
     compute_weeknum_expr,
     eval_date_func_scalar,
+    parse_calc_date_series_adaptive,
 )
 from csv_editor.engine.calc_parser import (
     CALC_ERROR_CODES,
@@ -88,6 +90,7 @@ from csv_editor.engine.exporter import (
     read_columns_as_polars_frame,
     read_columns_for_physical_ids,
     read_row_ids_slice,
+    read_row_ids_slice_numpy,
 )
 from csv_editor.engine.numbers import (
     build_parse_float_expr,
@@ -535,6 +538,8 @@ def _iter_range_values(
     snapshot: TableSnapshot,
     overlay: EditOverlay,
     temp_store: TempStore,
+    *,
+    cancel: CancelToken | None = None,
 ) -> Iterator[Any]:
     """Stream values for a range reference in row-major order in bounded 65k-row batches."""
     cols, r_start, r_end = _validate_range_ref(ref, snapshot)
@@ -548,17 +553,20 @@ def _iter_range_values(
     )
     pos = r_start
     while pos < r_end:
+        if cancel is not None:
+            cancel.raise_if_cancelled()
         take = min(BATCH_SIZE, r_end - pos)
-        if row_ids_path is not None:
-            pids: Sequence[int] = read_row_ids_slice(row_ids_path, pos, take, temp_store)
-        else:
-            pids = range(pos, pos + take)
-        col_data = read_columns_for_physical_ids(cols, pids, temp_store, overlay=overlay)
+        pids: Sequence[int] | np.ndarray = (
+            read_row_ids_slice_numpy(row_ids_path, pos, take, temp_store, use_cache=False)
+            if row_ids_path is not None
+            else range(pos, pos + take)
+        )
+        df = read_columns_as_polars_frame(cols, pids, temp_store, overlay=overlay, use_cache=False)
         if len(cols) == 1:
-            yield from col_data[cols[0].col_id]
+            yield from df[cols[0].col_id].to_list()
         else:
-            col_lists = [col_data[c.col_id] for c in cols]
-            for r_i in range(len(pids)):
+            col_lists = [df[c.col_id].to_list() for c in cols]
+            for r_i in range(len(df)):
                 for cl in col_lists:
                     yield cl[r_i]
         pos += take
@@ -580,8 +588,10 @@ def _aggregate_range(
     snapshot: TableSnapshot,
     overlay: EditOverlay,
     temp_store: TempStore,
+    *,
+    cancel: CancelToken | None = None,
 ) -> float | int:
-    """Stream-aggregate `SUM`/`AVG`/`MIN`/`MAX`/`COUNT`/`COUNTA` over arbitrarily large ranges."""
+    """Vectorized streaming `SUM`/`AVG`/`MIN`/`MAX`/`COUNT`/`COUNTA` over large ranges."""
     cols, r_start, r_end = _validate_range_ref(ref, snapshot)
     if r_start >= r_end or not cols:
         if func_name == "AVG":
@@ -601,31 +611,115 @@ def _aggregate_range(
 
     pos = r_start
     while pos < r_end:
+        if cancel is not None:
+            cancel.raise_if_cancelled()
         take = min(BATCH_SIZE, r_end - pos)
-        if row_ids_path is not None:
-            pids: Sequence[int] = read_row_ids_slice(row_ids_path, pos, take, temp_store)
-        else:
-            pids = range(pos, pos + take)
-        col_data = read_columns_for_physical_ids(cols, pids, temp_store, overlay=overlay)
-        for col in cols:
-            for val in col_data[col.col_id]:
-                if func_name == "COUNTA":
-                    if val is not None and not (isinstance(val, str) and val == ""):
-                        non_empty_count += 1
-                    continue
-                if is_calc_error_value(val):
-                    if func_name == "COUNT":
-                        continue
-                    raise CalcError(str(val), _error_detail_for_code(str(val)))
-                num = _parse_calc_float(val)
-                if num is None:
-                    continue
-                num_count += 1
-                total_sum += num
-                if min_v is None or num < min_v:
-                    min_v = num
-                if max_v is None or num > max_v:
-                    max_v = num
+        pids: Sequence[int] | np.ndarray = (
+            read_row_ids_slice_numpy(row_ids_path, pos, take, temp_store, use_cache=False)
+            if row_ids_path is not None
+            else range(pos, pos + take)
+        )
+        df = read_columns_as_polars_frame(cols, pids, temp_store, overlay=overlay, use_cache=False)
+        if len(df) == 0:
+            pos += take
+            continue
+
+        if func_name == "COUNTA":
+            ne_exprs: list[pl.Expr] = []
+            for idx_c, col in enumerate(cols):
+                dt = df.schema[col.col_id]
+                if dt.is_numeric() or dt == pl.Boolean:
+                    ne_exprs.append(pl.col(col.col_id).is_not_null().sum().alias(f"__ne_{idx_c}"))
+                else:
+                    s_col = pl.col(col.col_id).cast(pl.String, strict=False)
+                    ne_exprs.append(
+                        (pl.col(col.col_id).is_not_null() & (s_col != ""))
+                        .sum()
+                        .alias(f"__ne_{idx_c}")
+                    )
+            row = df.lazy().select(ne_exprs).collect().row(0)
+            non_empty_count += sum(int(v or 0) for v in row)
+            pos += take
+            continue
+
+        # Propagate Calc error strings for SUM / AVG / MIN / MAX (COUNT ignores error cells)
+        if func_name != "COUNT":
+            for col in cols:
+                dt = df.schema[col.col_id]
+                if not dt.is_numeric() and dt != pl.Boolean:
+                    s_col_series = df[col.col_id].cast(pl.String, strict=False)
+                    err_mask = s_col_series.is_in(_CALC_ERROR_LIST)
+                    if bool(err_mask.any()):
+                        first_err = str(s_col_series.filter(err_mask)[0])
+                        raise CalcError(first_err, _error_detail_for_code(first_err))
+
+        staged_num_exprs: list[pl.Expr] = []
+        agg_exprs: list[pl.Expr] = []
+        active_col_indices: list[int] = []
+        for idx_c, col in enumerate(cols):
+            dt = df.schema[col.col_id]
+            if dt == pl.Boolean:
+                continue
+            alias = f"__n_{idx_c}"
+            if dt.is_numeric():
+                f_e = pl.col(col.col_id).cast(pl.Float64, strict=False)
+                staged_num_exprs.append(
+                    pl.when(f_e.is_finite()).then(f_e).otherwise(None).alias(alias)
+                )
+            else:
+                staged_num_exprs.append(build_parse_float_expr(pl.col(col.col_id)).alias(alias))
+            active_col_indices.append(idx_c)
+            n_col = pl.col(alias)
+            if func_name == "COUNT":
+                agg_exprs.append(n_col.is_not_null().sum().alias(f"__c_{idx_c}"))
+            elif func_name == "SUM":
+                agg_exprs.append(n_col.sum().alias(f"__s_{idx_c}"))
+            elif func_name == "AVG":
+                agg_exprs.append(n_col.sum().alias(f"__s_{idx_c}"))
+                agg_exprs.append(n_col.is_not_null().sum().alias(f"__c_{idx_c}"))
+            elif func_name == "MIN":
+                agg_exprs.append(n_col.min().alias(f"__min_{idx_c}"))
+                agg_exprs.append(n_col.is_not_null().sum().alias(f"__c_{idx_c}"))
+            elif func_name == "MAX":
+                agg_exprs.append(n_col.max().alias(f"__max_{idx_c}"))
+                agg_exprs.append(n_col.is_not_null().sum().alias(f"__c_{idx_c}"))
+
+        if active_col_indices:
+            res_row = (
+                df.lazy().select(staged_num_exprs).select(agg_exprs).collect().row(0)
+            )
+            if func_name == "COUNT":
+                num_count += sum(int(v or 0) for v in res_row)
+            elif func_name == "SUM":
+                for v in res_row:
+                    if v is not None:
+                        total_sum += float(v)
+            elif func_name == "AVG":
+                for k in range(len(active_col_indices)):
+                    sv = res_row[2 * k]
+                    cv = int(res_row[2 * k + 1] or 0)
+                    if sv is not None:
+                        total_sum += float(sv)
+                    num_count += cv
+            elif func_name == "MIN":
+                for k in range(len(active_col_indices)):
+                    mv = res_row[2 * k]
+                    cv = int(res_row[2 * k + 1] or 0)
+                    num_count += cv
+                    if mv is not None:
+                        fmv = float(mv)
+                        if min_v is None or fmv < min_v:
+                            min_v = fmv
+            elif func_name == "MAX":
+                for k in range(len(active_col_indices)):
+                    mv = res_row[2 * k]
+                    cv = int(res_row[2 * k + 1] or 0)
+                    num_count += cv
+                    if mv is not None:
+                        fmv = float(mv)
+                        if max_v is None or fmv > max_v:
+                            max_v = fmv
+
         pos += take
 
     if func_name == "COUNTA":
@@ -680,6 +774,8 @@ def diagnose_calc_formula(
     temp_store: TempStore,
     row_shift: int = 0,
     col_shift: int = 0,
+    *,
+    _cell_reader: Callable[[int, int], Any] | None = None,
 ) -> tuple[Any, str | None]:
     """Evaluate a Calc formula and return `(result_value, localized_error_detail_or_None)`."""
     try:
@@ -727,6 +823,8 @@ def diagnose_calc_formula(
         if isinstance(node, CellRefNode):
             c_idx = node.col_idx + (0 if node.abs_col else col_shift)
             r_idx = node.row_idx + (0 if node.abs_row else row_shift)
+            if _cell_reader is not None:
+                return _cell_reader(c_idx, r_idx)
             val = _read_single_cell(c_idx, r_idx, snapshot, overlay, temp_store)
             return val
         if isinstance(node, RangeRefNode):
@@ -935,6 +1033,8 @@ def evaluate_calc_formula(
     temp_store: TempStore,
     row_shift: int = 0,
     col_shift: int = 0,
+    *,
+    _cell_reader: Callable[[int, int], Any] | None = None,
 ) -> Any:
     """Evaluate a Calc formula (`=...`) against `snapshot` + `overlay`."""
     val, _err_detail = diagnose_calc_formula(
@@ -944,6 +1044,7 @@ def evaluate_calc_formula(
         temp_store=temp_store,
         row_shift=row_shift,
         col_shift=col_shift,
+        _cell_reader=_cell_reader,
     )
     return val
 
@@ -1345,6 +1446,7 @@ class _CompiledNode:
     val: pl.Expr
     err: pl.Expr | None
     kind: _NodeKind
+    source_col_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1355,6 +1457,14 @@ class CompiledFormula:
     referenced_col_ids: tuple[str, ...]
     err_expr: pl.Expr | None = None
     normalize_int: bool = False
+    precompute: tuple[pl.Expr, ...] = ()
+    date_precompute: tuple[tuple[str, str, str], ...] = ()
+    cond_agg_lookups: tuple[ConditionalAggLookup, ...] = ()
+
+    def close(self) -> None:
+        """Deterministically release any OOC scratch files owned by conditional aggregates."""
+        for lk in self.cond_agg_lookups:
+            lk.close()
 
 
 def _err_node(code: str, kind: _NodeKind = "num") -> _CompiledNode:
@@ -1407,12 +1517,21 @@ class FormulaCompiler:
         self,
         formula: str,
         source_row: int | None = None,
+        *,
+        allow_string_coercion: bool = False,
+        cancel: CancelToken | None = None,
+        max_cond_agg_ram_bytes: int | None = None,
     ) -> CompiledFormula | None:
         """Compile `formula` into a Polars `pl.Expr`, or return `None` if not vectorizable.
 
         If `source_row` is provided (e.g. from `auto_fill`), relative cell references must
         match `source_row` (same-row relative formula); if `source_row is None` (column
         expression mode), any relative cell reference maps to its column in the current row.
+
+        When `allow_string_coercion=True` (bulk sidecar ops / large auto-fill), mixed
+        `IF`/`IFERROR`/`IFS` branches (e.g. `"num"` + `"str"` in `=IFERROR(A1/B1; "")`)
+        compile cleanly as `pl.String`; when `False` (small EditOverlay fills), only
+        `"any"` + `"str"` coerces to `pl.String` so mixed Python cell types stay exact.
         """
         try:
             tree = parse_calc_formula(formula)
@@ -1422,6 +1541,36 @@ class FormulaCompiler:
         referenced: list[str] = []
         seen_cols: set[str] = set()
         col_dtypes = {c.col_id: c.dtype for c in self._snapshot.columns}
+
+        # Precompute staging: each referenced string column is parsed at most once per batch
+        precompute_exprs: list[pl.Expr] = []
+        staged_aliases: dict[str, pl.Expr] = {}
+        date_precompute_specs: list[tuple[str, str, str]] = []
+        staged_date_aliases: set[str] = set()
+        cond_agg_lookups: list[ConditionalAggLookup] = []
+        range_agg_cache: dict[
+            tuple[str, int, int, int | None, int | None], tuple[float | None, str | None]
+        ] = {}
+        abs_cell_cache: dict[tuple[int, int], tuple[Any, str | None]] = {}
+
+        def _stage(alias: str, expr: pl.Expr) -> pl.Expr:
+            existing = staged_aliases.get(alias)
+            if existing is not None:
+                return existing
+            precompute_exprs.append(expr.alias(alias))
+            ref = pl.col(alias)
+            staged_aliases[alias] = ref
+            return ref
+
+        def _stage_date_expr(cn: _CompiledNode) -> pl.Expr:
+            if cn.source_col_id is not None:
+                alias = f"__fpc_date_{cn.source_col_id}"
+                if alias not in staged_date_aliases:
+                    staged_date_aliases.add(alias)
+                    date_precompute_specs.append((alias, cn.source_col_id, cn.kind))
+                    _stage(alias, build_parse_calc_date_expr(pl.col(cn.source_col_id), cn.kind))
+                return pl.col(alias)
+            return build_parse_calc_date_expr(cn.val, cn.kind)
 
         def _col_node(c_idx: int) -> _CompiledNode | None:
             if c_idx < 0 or c_idx >= len(self._snapshot.columns):
@@ -1441,16 +1590,23 @@ class FormulaCompiler:
                     isinstance(v, (str, bool)) for v in col_ov.values()
                 )
                 if not has_non_num_edit:
-                    return _CompiledNode(val=pl.col(cid), err=None, kind="num")
+                    return _CompiledNode(
+                        val=pl.col(cid), err=None, kind="num", source_col_id=cid
+                    )
             if dtype == pl.Boolean:
                 has_non_bool_edit = col_ov is not None and any(
                     not isinstance(v, bool) and v is not None for v in col_ov.values()
                 )
                 if not has_non_bool_edit:
-                    return _CompiledNode(val=pl.col(cid), err=None, kind="bool")
+                    return _CompiledNode(
+                        val=pl.col(cid), err=None, kind="bool", source_col_id=cid
+                    )
             s = pl.col(cid).cast(pl.String, strict=False)
-            cell_err = pl.when(s.is_in(_CALC_ERROR_LIST)).then(s).otherwise(None)
-            return _CompiledNode(val=pl.col(cid), err=cell_err, kind="any")
+            cell_err = _stage(
+                f"__fpc_err_{cid}",
+                pl.when(s.is_in(_CALC_ERROR_LIST)).then(s).otherwise(None),
+            )
+            return _CompiledNode(val=pl.col(cid), err=cell_err, kind="any", source_col_id=cid)
 
         def _is_empty_expr(cn: _CompiledNode) -> pl.Expr:
             if cn.kind in ("num", "bool"):
@@ -1463,6 +1619,11 @@ class FormulaCompiler:
                 return cn.val.cast(pl.Float64, strict=False)
             if cn.kind == "bool":
                 return pl.lit(None, dtype=pl.Float64)
+            if cn.source_col_id is not None:
+                return _stage(
+                    f"__fpc_num_{cn.source_col_id}",
+                    build_parse_float_expr(pl.col(cn.source_col_id)),
+                )
             return build_parse_float_expr(cn.val)
 
         def _arith_num(cn: _CompiledNode) -> tuple[pl.Expr, pl.Expr | None]:
@@ -1470,9 +1631,24 @@ class FormulaCompiler:
                 return cn.val.cast(pl.Float64, strict=False).fill_null(0.0), cn.err
             if cn.kind == "bool":
                 return cn.val.cast(pl.Float64, strict=False).fill_null(0.0), cn.err
-            s = cn.val.cast(pl.String, strict=False)
-            is_blank = cn.val.is_null() | (s.str.strip_chars().str.len_chars() == 0)
-            parsed = build_parse_float_expr(cn.val)
+            if cn.source_col_id is not None:
+                cid = cn.source_col_id
+                is_blank = _stage(
+                    f"__fpc_blank_{cid}",
+                    pl.col(cid).is_null()
+                    | (
+                        pl.col(cid)
+                        .cast(pl.String, strict=False)
+                        .str.strip_chars()
+                        .str.len_chars()
+                        == 0
+                    ),
+                )
+                parsed = _stage(f"__fpc_num_{cid}", build_parse_float_expr(pl.col(cid)))
+            else:
+                s = cn.val.cast(pl.String, strict=False)
+                is_blank = cn.val.is_null() | (s.str.strip_chars().str.len_chars() == 0)
+                parsed = build_parse_float_expr(cn.val)
             num = pl.when(is_blank).then(0.0).otherwise(parsed)
             bad = pl.when((~is_blank) & parsed.is_null()).then(pl.lit(ERR_VALUE)).otherwise(None)
             return num, _coalesce_errs(cn.err, bad)
@@ -1483,12 +1659,21 @@ class FormulaCompiler:
             if cn.kind == "num":
                 f = cn.val.cast(pl.Float64, strict=False).fill_null(0.0)
                 return f != 0.0, cn.err
-            s = cn.val.cast(pl.String, strict=False).str.strip_chars()
-            is_blank = cn.val.is_null() | (s.str.len_chars() == 0)
+            if cn.source_col_id is not None:
+                cid = cn.source_col_id
+                s = pl.col(cid).cast(pl.String, strict=False).str.strip_chars()
+                is_blank = _stage(
+                    f"__fpc_blank_{cid}",
+                    pl.col(cid).is_null() | (s.str.len_chars() == 0),
+                )
+                parsed = _stage(f"__fpc_num_{cid}", build_parse_float_expr(pl.col(cid)))
+            else:
+                s = cn.val.cast(pl.String, strict=False).str.strip_chars()
+                is_blank = cn.val.is_null() | (s.str.len_chars() == 0)
+                parsed = build_parse_float_expr(cn.val)
             up = s.str.to_uppercase()
             is_true = up.is_in(["TRUE", "WAHR"])
             is_false = up.is_in(["FALSE", "FALSCH"])
-            parsed = build_parse_float_expr(cn.val)
             bval = (
                 pl.when(is_blank | is_false)
                 .then(False)
@@ -1535,6 +1720,60 @@ class FormulaCompiler:
                     .otherwise(f.cast(pl.String, strict=False))
                 )
             return cn.val.cast(pl.String, strict=False).fill_null("")
+
+        def _branch_str_expr(cn: _CompiledNode) -> pl.Expr:
+            """Format a branch value as nullable `pl.String` (preserving `None` as null)."""
+            if cn.kind in ("str", "any"):
+                return cn.val.cast(pl.String, strict=False)
+            if cn.kind == "bool":
+                b = cn.val.cast(pl.Boolean, strict=False)
+                return (
+                    pl.when(b.is_null())
+                    .then(None)
+                    .when(b)
+                    .then(pl.lit("True"))
+                    .otherwise(pl.lit("False"))
+                )
+            f = cn.val.cast(pl.Float64, strict=False)
+            is_int = (
+                f.is_not_null()
+                & f.is_finite()
+                & (f == f.floor())
+                & (f.abs() < _INT_SAFE_LIMIT)
+            )
+            return (
+                pl.when(f.is_null())
+                .then(None)
+                .when(f == 0.0)
+                .then(pl.lit("0"))
+                .when(is_int)
+                .then(f.cast(pl.Int64, strict=False).cast(pl.String))
+                .otherwise(f.cast(pl.String, strict=False))
+            )
+
+        def _unify_branch_kinds(kinds: set[_NodeKind]) -> _NodeKind | None:
+            if len(kinds) == 1:
+                return next(iter(kinds))
+            if kinds == {"any", "str"}:
+                return "str"
+            if allow_string_coercion:
+                return "str"
+            return None
+
+        def _ast_has_relative_ref(ast_node: CalcNode) -> bool:
+            if isinstance(ast_node, CellRefNode):
+                return not ast_node.abs_row
+            if isinstance(ast_node, RangeRefNode):
+                return not _is_fully_absolute_range(ast_node)
+            if isinstance(ast_node, UnaryOpNode):
+                return _ast_has_relative_ref(ast_node.operand)
+            if isinstance(ast_node, BinOpNode):
+                return _ast_has_relative_ref(ast_node.left) or _ast_has_relative_ref(
+                    ast_node.right
+                )
+            if isinstance(ast_node, FuncCallNode):
+                return any(_ast_has_relative_ref(a) for a in ast_node.args)
+            return False
 
         def _apply_cmp(op: str, a: pl.Expr, b: pl.Expr) -> pl.Expr:
             if op == "=":
@@ -1608,17 +1847,24 @@ class FormulaCompiler:
                 ):
                     return _err_node(ERR_REF, "num")
                 if node.abs_row:
-                    try:
-                        scalar = _read_single_cell(
-                            node.col_idx,
-                            node.row_idx,
-                            self._snapshot,
-                            self._overlay,
-                            self._temp_store,
-                        )
-                    except CalcError as exc:
-                        return _err_node(exc.code, "num")
-                    return _compile_scalar_lit(scalar)
+                    key_cell = (node.col_idx, node.row_idx)
+                    cached_cell = abs_cell_cache.get(key_cell)
+                    if cached_cell is None:
+                        try:
+                            scalar = _read_single_cell(
+                                node.col_idx,
+                                node.row_idx,
+                                self._snapshot,
+                                self._overlay,
+                                self._temp_store,
+                            )
+                            cached_cell = (scalar, None)
+                        except CalcError as exc:
+                            cached_cell = (None, exc.code)
+                        abs_cell_cache[key_cell] = cached_cell
+                    if cached_cell[1] is not None:
+                        return _err_node(cached_cell[1], "num")
+                    return _compile_scalar_lit(cached_cell[0])
                 if source_row is not None and node.row_idx != source_row:
                     return None
                 return _col_node(node.col_idx)
@@ -1742,21 +1988,20 @@ class FormulaCompiler:
                     )
                     if t_node is None or f_node is None:
                         return None
-                    # Preserve exact Python type parity when branches have incompatible types
-                    if t_node.kind != f_node.kind and "any" not in (t_node.kind, f_node.kind):
+                    res_kind = _unify_branch_kinds({t_node.kind, f_node.kind})
+                    if res_kind is None:
                         return None
                     c_bool, c_err = _bool_expr(c_node)
-                    res_kind: _NodeKind = t_node.kind if t_node.kind == f_node.kind else "any"
-                    t_val = _arith_num(t_node)[0] if res_kind == "num" else (
-                        _str_expr(t_node) if res_kind == "str" else t_node.val
+                    t_val = (
+                        _arith_num(t_node)[0]
+                        if res_kind == "num"
+                        else (_branch_str_expr(t_node) if res_kind == "str" else t_node.val)
                     )
-                    f_val = _arith_num(f_node)[0] if res_kind == "num" else (
-                        _str_expr(f_node) if res_kind == "str" else f_node.val
+                    f_val = (
+                        _arith_num(f_node)[0]
+                        if res_kind == "num"
+                        else (_branch_str_expr(f_node) if res_kind == "str" else f_node.val)
                     )
-                    if res_kind == "any":
-                        # Avoid Polars schema mismatch if one branch is typed literal and other col
-                        if t_node.kind != f_node.kind:
-                            return None
                     branch_err: pl.Expr | None
                     if t_node.err is None and f_node.err is None:
                         branch_err = None
@@ -1780,17 +2025,19 @@ class FormulaCompiler:
                         return None
                     if p_node.err is None:
                         return p_node
-                    if p_node.kind != fb_node.kind and "any" not in (p_node.kind, fb_node.kind):
-                        return None
-                    res_kind = p_node.kind if p_node.kind == fb_node.kind else "any"
-                    if res_kind == "any" and p_node.kind != fb_node.kind:
+                    res_kind = _unify_branch_kinds({p_node.kind, fb_node.kind})
+                    if res_kind is None:
                         return None
                     has_err = p_node.err.is_not_null()
-                    p_val = _arith_num(p_node)[0] if res_kind == "num" else (
-                        _str_expr(p_node) if res_kind == "str" else p_node.val
+                    p_val = (
+                        _arith_num(p_node)[0]
+                        if res_kind == "num"
+                        else (_branch_str_expr(p_node) if res_kind == "str" else p_node.val)
                     )
-                    fb_val = _arith_num(fb_node)[0] if res_kind == "num" else (
-                        _str_expr(fb_node) if res_kind == "str" else fb_node.val
+                    fb_val = (
+                        _arith_num(fb_node)[0]
+                        if res_kind == "num"
+                        else (_branch_str_expr(fb_node) if res_kind == "str" else fb_node.val)
                     )
                     out_err = (
                         pl.when(has_err).then(fb_node.err).otherwise(None)
@@ -1803,8 +2050,8 @@ class FormulaCompiler:
                         kind=res_kind,
                     )
 
-                # Aggregates: pre-eval absolute ranges once, or vectorize horizontal same-row
-                if canon in ("SUM", "AVG", "MIN", "MAX", "COUNT"):
+                # Aggregates: pre-eval & memoize absolute ranges once, or vectorize horizontal
+                if canon in ("SUM", "AVG", "MIN", "MAX", "COUNT", "COUNTA"):
                     if not node.args:
                         return _err_node(ERR_VALUE, "num")
                     if (
@@ -1816,23 +2063,63 @@ class FormulaCompiler:
                         sr1, sr2 = range_node.start_row, range_node.end_row
                         if sr1 is not None and sr2 is not None:
                             sr1, sr2 = min(sr1, sr2), max(sr1, sr2)
-                        ref = RangeRef(
-                            start_col=min(range_node.start_col, range_node.end_col),
-                            end_col=max(range_node.start_col, range_node.end_col),
-                            start_row=sr1,
-                            end_row=sr2,
-                        )
-                        try:
-                            agg_val = _aggregate_range(
-                                canon, ref, self._snapshot, self._overlay, self._temp_store
+                        sc1 = min(range_node.start_col, range_node.end_col)
+                        sc2 = max(range_node.start_col, range_node.end_col)
+                        cache_key = (canon, sc1, sc2, sr1, sr2)
+                        cached_agg = range_agg_cache.get(cache_key)
+                        if cached_agg is None:
+                            ref = RangeRef(
+                                start_col=sc1,
+                                end_col=sc2,
+                                start_row=sr1,
+                                end_row=sr2,
                             )
-                        except CalcError as exc:
+                            try:
+                                agg_val = _aggregate_range(
+                                    canon,
+                                    ref,
+                                    self._snapshot,
+                                    self._overlay,
+                                    self._temp_store,
+                                    cancel=cancel,
+                                )
+                                cached_agg = (float(agg_val), None)
+                            except CalcError as exc:
+                                cached_agg = (None, exc.code)
+                            range_agg_cache[cache_key] = cached_agg
+                        if cached_agg[1] is not None:
                             return _CompiledNode(
                                 val=pl.lit(None, dtype=pl.Float64),
-                                err=pl.lit(exc.code),
+                                err=pl.lit(cached_agg[1]),
                                 kind="num",
                             )
-                        return _CompiledNode(val=pl.lit(float(agg_val)), err=None, kind="num")
+                        assert cached_agg[0] is not None
+                        return _CompiledNode(val=pl.lit(cached_agg[0]), err=None, kind="num")
+
+                    if canon == "COUNTA":
+                        ne_exprs: list[pl.Expr] = []
+                        ca_errs: list[pl.Expr | None] = []
+                        for arg in node.args:
+                            if isinstance(arg, RangeRefNode):
+                                expanded = _expand_same_row_range(arg)
+                                if expanded is None:
+                                    return None
+                                for cn in expanded:
+                                    ne_exprs.append((~_is_empty_expr(cn)).cast(pl.Int64))
+                            else:
+                                comp_arg = _compile(arg)
+                                if comp_arg is None:
+                                    return None
+                                ne_exprs.append((~_is_empty_expr(comp_arg)).cast(pl.Int64))
+                                if not isinstance(arg, CellRefNode):
+                                    ca_errs.append(comp_arg.err)
+                        if not ne_exprs:
+                            return None
+                        return _CompiledNode(
+                            val=pl.sum_horizontal(ne_exprs).cast(pl.Float64),
+                            err=_coalesce_errs(*ca_errs),
+                            kind="num",
+                        )
 
                     # Horizontal same-row args / range
                     item_nodes: list[tuple[_CompiledNode, bool]] = []
@@ -1896,9 +2183,6 @@ class FormulaCompiler:
                     if canon == "MAX":
                         max_e = pl.max_horizontal(num_exprs).fill_null(0.0)
                         return _CompiledNode(val=max_e, err=agg_err, kind="num")
-
-                if canon == "COUNTA":
-                    return None
 
                 # ROUND / RUNDEN (commercial half-away-from-zero, exact Decimal parity)
                 if canon == "ROUND":
@@ -2132,41 +2416,72 @@ class FormulaCompiler:
                         kind="str",
                     )
 
-                # AND / UND
-                if canon == "AND":
+                # AND / UND & OR / ODER (including same-row ranges!)
+                if canon in ("AND", "OR"):
                     if not node.args:
                         return _err_node(ERR_VALUE, "bool")
+                    has_range_arg = any(isinstance(a, RangeRefNode) for a in node.args)
                     b_exprs: list[pl.Expr] = []
                     errs = []
-                    for arg in node.args:
-                        comp_bool = _compile(arg)
-                        if comp_bool is None:
-                            return None
-                        be, berr = _bool_expr(comp_bool)
-                        b_exprs.append(be)
-                        errs.append(berr)
-                    res = b_exprs[0]
-                    for e in b_exprs[1:]:
-                        res = res & e
-                    return _CompiledNode(val=res, err=_coalesce_errs(*errs), kind="bool")
+                    if not has_range_arg:
+                        for arg in node.args:
+                            comp_bool = _compile(arg)
+                            if comp_bool is None:
+                                return None
+                            be, berr = _bool_expr(comp_bool)
+                            b_exprs.append(be)
+                            errs.append(berr)
+                        res = (
+                            pl.all_horizontal(b_exprs)
+                            if canon == "AND"
+                            else pl.any_horizontal(b_exprs)
+                        )
+                        return _CompiledNode(val=res, err=_coalesce_errs(*errs), kind="bool")
 
-                # OR / ODER
-                if canon == "OR":
-                    if not node.args:
-                        return _err_node(ERR_VALUE, "bool")
-                    b_exprs = []
-                    errs = []
+                    neutral = True if canon == "AND" else False
+                    valid_flags: list[pl.Expr] = []
                     for arg in node.args:
-                        comp_bool = _compile(arg)
-                        if comp_bool is None:
-                            return None
-                        be, berr = _bool_expr(comp_bool)
-                        b_exprs.append(be)
-                        errs.append(berr)
-                    res = b_exprs[0]
-                    for e in b_exprs[1:]:
-                        res = res | e
-                    return _CompiledNode(val=res, err=_coalesce_errs(*errs), kind="bool")
+                        if isinstance(arg, RangeRefNode):
+                            expanded = _expand_same_row_range(arg)
+                            if expanded is None:
+                                return None
+                            for cn in expanded:
+                                errs.append(cn.err)
+                                if cn.kind == "bool":
+                                    is_val = cn.val.is_not_null()
+                                    bv = cn.val.cast(pl.Boolean, strict=False).fill_null(neutral)
+                                elif cn.kind == "num":
+                                    f = cn.val.cast(pl.Float64, strict=False)
+                                    is_val = f.is_not_null()
+                                    bv = (f != 0.0).fill_null(neutral)
+                                else:
+                                    f = _try_num_expr(cn)
+                                    is_val = f.is_not_null()
+                                    bv = (f != 0.0).fill_null(neutral)
+                                valid_flags.append(is_val)
+                                b_exprs.append(pl.when(is_val).then(bv).otherwise(neutral))
+                        else:
+                            comp_bool = _compile(arg)
+                            if comp_bool is None:
+                                return None
+                            be, berr = _bool_expr(comp_bool)
+                            errs.append(berr)
+                            valid_flags.append(pl.lit(True))
+                            b_exprs.append(be)
+                    if not b_exprs:
+                        return _err_node(ERR_VALUE, "bool")
+                    any_valid = pl.any_horizontal(valid_flags)
+                    res = (
+                        pl.all_horizontal(b_exprs)
+                        if canon == "AND"
+                        else pl.any_horizontal(b_exprs)
+                    )
+                    no_val_err = pl.when(~any_valid).then(pl.lit(ERR_VALUE)).otherwise(None)
+                    return _CompiledNode(
+                        val=res,
+                        err=_coalesce_errs(*errs, no_val_err),
+                        kind="bool",
+                    )
 
                 # NOT / NICHT
                 if canon == "NOT":
@@ -2232,24 +2547,27 @@ class FormulaCompiler:
                             return None
                         cb, cerr = _bool_expr(cn_c)
                         pairs_compiled.append((cb, cerr, cn_v))
-                    kinds = {p[2].kind for p in pairs_compiled}
-                    if len(kinds) > 1:
+                    res_k = _unify_branch_kinds({p[2].kind for p in pairs_compiled})
+                    if res_k is None:
                         return None
-                    res_k: _NodeKind = next(iter(kinds))
-                    val_out: pl.Expr = pl.lit(
-                        None,
-                        dtype=(
-                            pl.String
-                            if res_k == "str"
-                            else (pl.Boolean if res_k == "bool" else pl.Float64)
-                        ),
+                    val_out: pl.Expr = (
+                        pl.lit(None)
+                        if res_k == "any"
+                        else pl.lit(
+                            None,
+                            dtype=(
+                                pl.String
+                                if res_k == "str"
+                                else (pl.Boolean if res_k == "bool" else pl.Float64)
+                            ),
+                        )
                     )
                     err_out: pl.Expr = pl.lit(ERR_NA, dtype=pl.String)
                     for cb, cerr, cn_v in reversed(pairs_compiled):
                         v_e = (
                             _arith_num(cn_v)[0]
                             if res_k == "num"
-                            else (_str_expr(cn_v) if res_k == "str" else cn_v.val)
+                            else (_branch_str_expr(cn_v) if res_k == "str" else cn_v.val)
                         )
                         v_err = (
                             cn_v.err if cn_v.err is not None else pl.lit(None, dtype=pl.String)
@@ -2464,7 +2782,7 @@ class FormulaCompiler:
                     a0 = _compile(node.args[0])
                     if a0 is None:
                         return None
-                    d_e = build_parse_calc_date_expr(a0.val, a0.kind)
+                    d_e = _stage_date_expr(a0)
                     bad_d = pl.when(d_e.is_null()).then(pl.lit(ERR_VALUE)).otherwise(None)
                     if canon == "YEAR":
                         out_e = d_e.dt.year().cast(pl.Float64)
@@ -2492,7 +2810,7 @@ class FormulaCompiler:
                     a0 = _compile(node.args[0])
                     if a0 is None:
                         return None
-                    d_e = build_parse_calc_date_expr(a0.val, a0.kind)
+                    d_e = _stage_date_expr(a0)
                     bad_d = pl.when(d_e.is_null()).then(pl.lit(ERR_VALUE)).otherwise(None)
                     return _CompiledNode(
                         val=compute_weeknum_expr(d_e, rt).cast(pl.Float64),
@@ -2514,7 +2832,7 @@ class FormulaCompiler:
                     a0 = _compile(node.args[0])
                     if a0 is None:
                         return None
-                    d_e = build_parse_calc_date_expr(a0.val, a0.kind)
+                    d_e = _stage_date_expr(a0)
                     bad_d = pl.when(d_e.is_null()).then(pl.lit(ERR_VALUE)).otherwise(None)
                     return _CompiledNode(
                         val=compute_weekday_expr(d_e, rt).cast(pl.Float64),
@@ -2549,8 +2867,8 @@ class FormulaCompiler:
                     a1 = _compile(node.args[1])
                     if a0 is None or a1 is None:
                         return None
-                    d_end = build_parse_calc_date_expr(a0.val, a0.kind)
-                    d_start = build_parse_calc_date_expr(a1.val, a1.kind)
+                    d_end = _stage_date_expr(a0)
+                    d_start = _stage_date_expr(a1)
                     bad_d = (
                         pl.when(d_end.is_null() | d_start.is_null())
                         .then(pl.lit(ERR_VALUE))
@@ -2624,7 +2942,7 @@ class FormulaCompiler:
                         else ("SUMIF" if canon == "SUMIF" else "AVERAGEIF")
                     )
 
-                    # Case 1: Constant criteria (literal or absolute cell ref) -> single O(N) pass
+                    # Case 1: Constant criteria (literal, absolute cell ref, or constant expr)
                     crit_arg = node.args[1]
                     const_crit_found = False
                     const_crit_val: Any = None
@@ -2646,6 +2964,18 @@ class FormulaCompiler:
                             const_crit_found = True
                         except CalcError as exc:
                             return _err_node(exc.code, "num")
+                    elif not _ast_has_relative_ref(crit_arg):
+                        const_comp = _compile(crit_arg)
+                        if const_comp is not None:
+                            dummy = pl.DataFrame({"__d__": [0]})
+                            sel = [const_comp.val.alias("__v")]
+                            if const_comp.err is not None:
+                                sel.append(const_comp.err.alias("__e"))
+                            row0 = dummy.lazy().select(sel).collect().row(0)
+                            if len(row0) == 2 and row0[1] is not None:
+                                return _err_node(str(row0[1]), "num")
+                            const_crit_val = row0[0]
+                            const_crit_found = True
 
                     if const_crit_found:
                         try:
@@ -2660,56 +2990,44 @@ class FormulaCompiler:
                                 snapshot=self._snapshot,
                                 overlay=self._overlay,
                                 temp_store=self._temp_store,
+                                cancel=cancel,
                             )
                         except CalcError as exc:
                             return _err_node(exc.code, "num")
                         return _CompiledNode(val=pl.lit(float(agg_val)), err=None, kind="num")
 
-                    # Case 2: Row-wise relative criteria (e.g. `=COUNTIF($A:$A; A2)`)
-                    # -> O(N) 65k-batch Polars hash aggregation + O(1) per-row lookup!
-                    # Dynamic expression criteria like `">" & B1` must fall back to the
-                    # exact evaluator so comparison operators & wildcards are interpreted.
-                    if not isinstance(crit_arg, CellRefNode):
-                        return None
+                    # Case 2: Row-wise relative criteria (e.g. `=COUNTIF($A:$A; A2)`,
+                    # `=COUNTIF($A:$A; ">" & B1)`, or columns containing sparse wildcards)
+                    # -> Bounded-RAM / OOC streaming left-join + isolated dynamic key eval!
                     if len(crit_cols) != 1 or (sum_cols is not None and len(sum_cols) != 1):
                         return None
-                    # Check full criteria column across all batches for dynamic operator/wildcard
-                    # syntax (`">10"`, `"*abc*"`); when lookup col == range col, reuse the
-                    # deduplicated hash-agg keys in O(unique_keys) instead of scanning twice.
-                    same_lookup_col = False
-                    if 0 <= crit_arg.col_idx < len(self._snapshot.columns):
-                        lookup_col_ref = self._snapshot.columns[crit_arg.col_idx]
-                        if lookup_col_ref.col_id == crit_cols[0].col_id:
-                            same_lookup_col = True
-                        elif column_has_dynamic_criteria_syntax(
-                            lookup_col_ref, self._snapshot, self._overlay, self._temp_store
-                        ):
-                            return None
                     crit_compiled = _compile(crit_arg)
                     if crit_compiled is None:
                         return None
-                    lookup_key = build_canonical_match_key_expr(
-                        crit_compiled.val, crit_compiled.kind
-                    )
-                    hash_res = build_hash_lookup_conditional_agg(
+                    lk_uid = uuid.uuid4().hex[:10]
+                    val_alias = f"__fpc_cagg_val_{lk_uid}"
+                    err_alias = f"__fpc_cagg_err_{lk_uid}"
+                    lookup = build_conditional_agg_lookup(
+                        val_alias=val_alias,
+                        err_alias=err_alias,
                         func_name=cond_kind,
                         crit_col=crit_cols[0],
                         crit_start=c_start,
                         crit_end=c_end,
                         sum_col=sum_cols[0] if sum_cols is not None else None,
                         sum_start=s_start,
-                        lookup_key_expr=lookup_key,
+                        crit_expr=crit_compiled.val,
+                        crit_kind=crit_compiled.kind,
                         snapshot=self._snapshot,
                         overlay=self._overlay,
                         temp_store=self._temp_store,
-                        abort_on_dynamic_key=same_lookup_col,
+                        cancel=cancel,
+                        max_ram_bytes=max_cond_agg_ram_bytes,
                     )
-                    if hash_res is None:
-                        return None
-                    val_e, agg_err = hash_res
+                    cond_agg_lookups.append(lookup)
                     return _CompiledNode(
-                        val=val_e,
-                        err=_coalesce_errs(crit_compiled.err, agg_err),
+                        val=pl.col(val_alias),
+                        err=_coalesce_errs(crit_compiled.err, pl.col(err_alias)),
                         kind="num",
                     )
 
@@ -2717,14 +3035,24 @@ class FormulaCompiler:
 
             return None
 
-        compiled = _compile(tree)
+        try:
+            compiled = _compile(tree)
+        except BaseException:
+            for lk in cond_agg_lookups:
+                lk.close()
+            raise
         if compiled is None:
+            for lk in cond_agg_lookups:
+                lk.close()
             return None
         return CompiledFormula(
             expr=compiled.val,
             referenced_col_ids=tuple(referenced),
             err_expr=compiled.err,
             normalize_int=compiled.kind == "num",
+            precompute=tuple(precompute_exprs),
+            date_precompute=tuple(date_precompute_specs),
+            cond_agg_lookups=tuple(cond_agg_lookups),
         )
 
 
@@ -3174,6 +3502,91 @@ def _build_polars_expr_from_text(
     return result, tuple(used_ids)
 
 
+def _analyze_python_expr_columns(
+    tree: ast.Expression,
+    columns: Sequence[ColumnRef],
+    source_col_id: str | None,
+) -> tuple[tuple[ColumnRef, ...], list[tuple[str, str]], bool, bool]:
+    """Static AST projection pushdown for `mode="python"` expressions.
+
+    Returns `(needed_cols, letter_bindings, needs_row_dict, row_escapes)`:
+    - `needed_cols`: minimal subset of `columns` actually referenced by the expression.
+    - `letter_bindings`: `(excel_letter, col_id)` pairs referenced as bare identifiers (`A`, `B`).
+    - `needs_row_dict`: True if `row` is referenced at all.
+    - `row_escapes`: True if `row` is used outside static `row["Col"]` / `row.get("Col", ...)`.
+    """
+    by_name = {col.name: col for col in columns}
+    by_id = {col.col_id: col for col in columns}
+    by_letter = {excel_col_name(i): col for i, col in enumerate(columns)}
+
+    safe_row_name_ids: set[int] = set()
+    row_static_keys: set[str] = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "row"
+            and isinstance(node.slice, ast.Constant)
+            and isinstance(node.slice.value, str)
+        ):
+            safe_row_name_ids.add(id(node.value))
+            row_static_keys.add(node.slice.value)
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "get"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "row"
+            and len(node.args) >= 1
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+        ):
+            safe_row_name_ids.add(id(node.func.value))
+            row_static_keys.add(node.args[0].value)
+
+    uses_row = False
+    row_escapes = False
+    uses_val = False
+    letter_bindings: list[tuple[str, str]] = []
+    seen_letters: set[str] = set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            if node.id == "row":
+                uses_row = True
+                if id(node) not in safe_row_name_ids:
+                    row_escapes = True
+            elif node.id == "val":
+                uses_val = True
+            elif node.id in by_letter and node.id not in seen_letters:
+                seen_letters.add(node.id)
+                letter_bindings.append((node.id, by_letter[node.id].col_id))
+
+    if row_escapes:
+        all_letters = [(excel_col_name(i), c.col_id) for i, c in enumerate(columns)]
+        return tuple(columns), all_letters, True, True
+
+    needed: list[ColumnRef] = []
+    seen_cids: set[str] = set()
+
+    def _add(col: ColumnRef | None) -> None:
+        if col is not None and col.col_id not in seen_cids:
+            seen_cids.add(col.col_id)
+            needed.append(col)
+
+    for _let, cid in letter_bindings:
+        _add(by_id.get(cid))
+    for k in row_static_keys:
+        _add(by_name.get(k))
+    if uses_val:
+        if source_col_id is not None:
+            _add(by_id.get(source_col_id))
+        elif columns:
+            _add(columns[0])
+
+    return tuple(needed), letter_bindings, uses_row, False
+
+
 def _eval_python_batch(
     code_obj: Any,
     columns: Sequence[ColumnRef],
@@ -3181,12 +3594,28 @@ def _eval_python_batch(
     source_col_id: str | None,
     row_count: int,
     error_value: Any = "#FEHLER",
+    *,
+    letter_bindings: Sequence[tuple[str, str]] | None = None,
+    needs_row_dict: bool = True,
+    row_escapes: bool = True,
+    cancel: CancelToken | None = None,
 ) -> list[Any]:
     """Evaluate a compiled Python row expression across a 65k batch with restricted builtins."""
-    col_names = [col.name for col in columns]
-    col_letters = [excel_col_name(i) for i in range(len(columns))]
-    col_lists = [col_data[col.col_id] for col in columns]
+    active_cols = [col for col in columns if col.col_id in col_data]
+    col_names = [col.name for col in active_cols]
+    col_lists = [col_data[col.col_id] for col in active_cols]
+    if letter_bindings is not None:
+        bound_letters = [
+            (let, col_data[cid]) for let, cid in letter_bindings if cid in col_data
+        ]
+    else:
+        bound_letters = [
+            (excel_col_name(i), col_data[col.col_id])
+            for i, col in enumerate(columns)
+            if col.col_id in col_data
+        ]
     src_vals = col_data.get(source_col_id) if source_col_id is not None else None
+    default_list = col_lists[0] if col_lists else None
 
     safe_globals: dict[str, Any] = {
         "__builtins__": SAFE_PYTHON_BUILTINS,
@@ -3195,15 +3624,28 @@ def _eval_python_batch(
         "datetime": SAFE_DATETIME_NAMESPACE,
     }
     out: list[Any] = [None] * row_count
+    shared_row_dict: dict[str, Any] = {}
+    local_ns: dict[str, Any] = {"row": shared_row_dict} if needs_row_dict else {}
+
     for r in range(row_count):
-        row_dict: dict[str, Any] = {}
-        local_ns: dict[str, Any] = {"row": row_dict}
-        for i, cname in enumerate(col_names):
-            v = col_lists[i][r]
-            row_dict[cname] = v
-            local_ns[col_letters[i]] = v
-        default_val = col_lists[0][r] if col_lists else None
-        local_ns["val"] = src_vals[r] if src_vals is not None else default_val
+        if (r & 4095) == 0 and cancel is not None:
+            cancel.raise_if_cancelled()
+        if needs_row_dict:
+            if row_escapes:
+                row_dict: dict[str, Any] = {}
+                local_ns["row"] = row_dict
+            else:
+                row_dict = shared_row_dict
+            for i, cname in enumerate(col_names):
+                row_dict[cname] = col_lists[i][r]
+        for let, clist in bound_letters:
+            local_ns[let] = clist[r]
+        if src_vals is not None:
+            local_ns["val"] = src_vals[r]
+        elif default_list is not None:
+            local_ns["val"] = default_list[r]
+        else:
+            local_ns["val"] = None
         try:
             out[r] = eval(code_obj, safe_globals, local_ns)  # noqa: S307
         except Exception:  # noqa: BLE001
@@ -3221,8 +3663,13 @@ def eval_batch_polars_series(
     normalize_int: bool = False,
     *,
     use_cache: bool = True,
+    precompute: tuple[pl.Expr, ...] = (),
+    date_precompute: tuple[tuple[str, str, str], ...] = (),
+    cond_agg_lookups: tuple[ConditionalAggLookup, ...] = (),
+    date_format_hints: dict[str, list[str]] | None = None,
+    cancel: CancelToken | None = None,
 ) -> pl.Series | list[Any]:
-    """Evaluate a compiled Polars expression directly on zero-copy Arrow -> Polars batches.
+    """Evaluate a compiled Polars expression via `.lazy()` (Polars CSE) + precompute staging.
 
     Returns a `pl.Series` directly (0 Python cell objects) whenever no Calc error strings
     need to be mixed into a numeric series; falls back to `list[Any]` only on batches that
@@ -3241,6 +3688,98 @@ def eval_batch_polars_series(
         )
     else:
         df = pl.DataFrame({"__dummy__": pl.repeat(0, n_rows, dtype=pl.Int8, eager=True)})
+
+    if not precompute and not date_precompute and not cond_agg_lookups:
+        # Backwards-compatibility: auto-resolve `__fpc_*` aliases when legacy callers pass
+        # `compiled.expr` / `compiled.err_expr` without forwarding `precompute` / lookups.
+        root_names: set[str] = set(expr.meta.root_names())
+        if err_expr is not None:
+            root_names.update(err_expr.meta.root_names())
+        missing_fpc = [r for r in root_names if r.startswith("__fpc_") and r not in df.columns]
+        if missing_fpc:
+            auto_pre: list[pl.Expr] = []
+            auto_dates: list[tuple[str, str, str]] = []
+            auto_lookups: list[ConditionalAggLookup] = []
+            seen_lk_ids: set[int] = set()
+
+            def _add_fpc_alias(alias: str) -> None:
+                if alias.startswith("__fpc_err_"):
+                    cid = alias[len("__fpc_err_") :]
+                    if cid in df.columns:
+                        s = pl.col(cid).cast(pl.String, strict=False)
+                        auto_pre.append(
+                            pl.when(s.is_in(_CALC_ERROR_LIST)).then(s).otherwise(None).alias(alias)
+                        )
+                elif alias.startswith("__fpc_num_"):
+                    cid = alias[len("__fpc_num_") :]
+                    if cid in df.columns:
+                        auto_pre.append(build_parse_float_expr(pl.col(cid)).alias(alias))
+                elif alias.startswith("__fpc_blank_"):
+                    cid = alias[len("__fpc_blank_") :]
+                    if cid in df.columns:
+                        s = pl.col(cid).cast(pl.String, strict=False).str.strip_chars()
+                        auto_pre.append(
+                            (pl.col(cid).is_null() | (s.str.len_chars() == 0)).alias(alias)
+                        )
+                elif alias.startswith("__fpc_date_"):
+                    cid = alias[len("__fpc_date_") :]
+                    if cid in df.columns:
+                        dt = df.schema[cid]
+                        kind = "num" if dt.is_numeric() else ("bool" if dt == pl.Boolean else "any")
+                        auto_dates.append((alias, cid, kind))
+                elif alias.startswith(("__fpc_cagg_val_", "__fpc_cagg_err_")):
+                    lk = lookup_active_cond_agg(alias)
+                    if lk is not None and id(lk) not in seen_lk_ids:
+                        seen_lk_ids.add(id(lk))
+                        auto_lookups.append(lk)
+                        for sub_r in lk.crit_expr.meta.root_names():
+                            if sub_r.startswith("__fpc_") and sub_r not in df.columns:
+                                _add_fpc_alias(sub_r)
+
+            for m_alias in missing_fpc:
+                _add_fpc_alias(m_alias)
+            if auto_pre:
+                precompute = tuple(auto_pre)
+            if auto_dates:
+                date_precompute = tuple(auto_dates)
+            if auto_lookups:
+                cond_agg_lookups = tuple(auto_lookups)
+
+    computed_aliases: set[str] = set()
+    if date_precompute:
+        date_series: list[pl.Series] = []
+        for alias, col_id, kind in date_precompute:
+            if col_id in df.columns:
+                hint = (
+                    date_format_hints.setdefault(col_id, [])
+                    if date_format_hints is not None
+                    else None
+                )
+                d_s = parse_calc_date_series_adaptive(df[col_id], kind, format_hint=hint).alias(
+                    alias
+                )
+                date_series.append(d_s)
+                computed_aliases.add(alias)
+        if date_series:
+            df = df.with_columns(date_series)
+
+    rem_precompute = (
+        [e for e in precompute if e.meta.output_name() not in computed_aliases]
+        if computed_aliases
+        else list(precompute)
+    )
+
+    if cond_agg_lookups:
+        if rem_precompute:
+            df = df.lazy().with_columns(rem_precompute).collect()
+            rem_precompute = []
+        lookup_series: list[pl.Series] = []
+        for lk in cond_agg_lookups:
+            v_s, e_s = lk.apply_to_batch(df, cancel=cancel)
+            lookup_series.append(v_s)
+            lookup_series.append(e_s)
+        if lookup_series:
+            df = df.with_columns(lookup_series)
 
     def _maybe_norm_series(s: pl.Series) -> pl.Series:
         if not normalize_int or s.dtype != pl.Float64:
@@ -3264,11 +3803,15 @@ def eval_batch_polars_series(
             return pl.repeat(s[0], n_rows, dtype=s.dtype, eager=True).alias(s.name)
         return s
 
+    lf = df.lazy()
+    if rem_precompute:
+        lf = lf.with_columns(rem_precompute)
+
     if err_expr is None:
-        res_series = _maybe_norm_series(df.select(expr.alias("__out__"))["__out__"])
+        res_series = _maybe_norm_series(lf.select(expr.alias("__out__")).collect()["__out__"])
         return _ensure_len(res_series)
 
-    res_df = df.select([expr.alias("__out__"), err_expr.alias("__err__")])
+    res_df = lf.select([expr.alias("__out__"), err_expr.alias("__err__")]).collect()
     out_s = res_df["__out__"]
     err_s = res_df["__err__"]
     if err_s.null_count() == len(err_s):
@@ -3296,6 +3839,11 @@ def eval_batch_polars_expr(
     normalize_int: bool = False,
     *,
     use_cache: bool = True,
+    precompute: tuple[pl.Expr, ...] = (),
+    date_precompute: tuple[tuple[str, str, str], ...] = (),
+    cond_agg_lookups: tuple[ConditionalAggLookup, ...] = (),
+    date_format_hints: dict[str, list[str]] | None = None,
+    cancel: CancelToken | None = None,
 ) -> list[Any]:
     """Evaluate a Polars expression on `phys_ids` and return a Python list of results."""
     if len(phys_ids) == 0:
@@ -3309,6 +3857,11 @@ def eval_batch_polars_expr(
         err_expr=err_expr,
         normalize_int=normalize_int,
         use_cache=use_cache,
+        precompute=precompute,
+        date_precompute=date_precompute,
+        cond_agg_lookups=cond_agg_lookups,
+        date_format_hints=date_format_hints,
+        cancel=cancel,
     )
     return res.to_list() if isinstance(res, pl.Series) else res
 
@@ -3357,17 +3910,23 @@ def preview_expression_op(
         compiler = FormulaCompiler(snapshot, overlay, temp_store)
         compiled = compiler.try_compile(expr_text, source_row=None)
         if compiled is not None:
-            col_map = {c.col_id: c for c in snapshot.columns}
-            ref_cols = tuple(col_map[cid] for cid in compiled.referenced_col_ids)
-            after_vals = _eval_batch_polars_expr(
-                compiled.expr,
-                ref_cols,
-                pids,
-                overlay,
-                temp_store,
-                err_expr=compiled.err_expr,
-                normalize_int=compiled.normalize_int,
-            )
+            try:
+                col_map = {c.col_id: c for c in snapshot.columns}
+                ref_cols = tuple(col_map[cid] for cid in compiled.referenced_col_ids)
+                after_vals = _eval_batch_polars_expr(
+                    compiled.expr,
+                    ref_cols,
+                    pids,
+                    overlay,
+                    temp_store,
+                    err_expr=compiled.err_expr,
+                    normalize_int=compiled.normalize_int,
+                    precompute=compiled.precompute,
+                    date_precompute=compiled.date_precompute,
+                    cond_agg_lookups=compiled.cond_agg_lookups,
+                )
+            finally:
+                compiled.close()
         else:
             after_vals = [
                 evaluate_calc_formula(expr_text, snapshot, overlay, temp_store, row_shift=r)
@@ -3379,16 +3938,25 @@ def preview_expression_op(
         ref_cols = tuple(col_map[cid] for cid in ref_ids)
         after_vals = _eval_batch_polars_expr(pl_expr, ref_cols, pids, overlay, temp_store)
     elif mode == "python":
-        code_obj = _compile_safe_python_expr(expr_text)
-        col_data = read_columns_for_physical_ids(
-            snapshot.columns, pids, temp_store, overlay=overlay
+        py_tree = _validate_safe_expr_ast(expr_text)
+        code_obj = compile(py_tree, "<python_expr>", "eval")
+        py_needed_cols, py_letter_bindings, py_needs_row, py_row_escapes = (
+            _analyze_python_expr_columns(py_tree, snapshot.columns, before_col.col_id)
+        )
+        col_data = (
+            read_columns_for_physical_ids(py_needed_cols, pids, temp_store, overlay=overlay)
+            if py_needed_cols
+            else {}
         )
         after_vals = _eval_python_batch(
             code_obj,
-            snapshot.columns,
+            py_needed_cols,
             col_data,
             source_col_id=before_col.col_id,
             row_count=len(pids),
+            letter_bindings=py_letter_bindings,
+            needs_row_dict=py_needs_row,
+            row_escapes=py_row_escapes,
         )
     else:
         raise ValueError(f"Unsupported expression mode: {mode!r}")
@@ -3417,6 +3985,117 @@ def _values_to_arrow_array(values: Sequence[Any], arrow_type: pa.DataType) -> pa
     return pa.array(values, type=arrow_type)
 
 
+def _series_to_str_for_mix(s: pl.Series) -> pl.Series:
+    if s.dtype == pl.String:
+        return s
+    if s.dtype == pl.Boolean:
+        return (
+            pl.DataFrame({"_v": s})
+            .lazy()
+            .select(
+                pl.when(pl.col("_v"))
+                .then(pl.lit("True"))
+                .when(~pl.col("_v"))
+                .then(pl.lit("False"))
+                .otherwise(None)
+                .alias("_v")
+            )
+            .collect()["_v"]
+        )
+    return s.cast(pl.String, strict=False)
+
+
+def _mix_visible_series_polars(
+    comp_s: pl.Series,
+    orig_s: pl.Series | None,
+    sub_mask: np.ndarray,
+) -> pl.Series:
+    """Mix computed and original batch Series using Polars `pl.when(sub_mask)` (no `.to_list()`)."""
+    mask_s = pl.Series("__vis__", sub_mask)
+    if orig_s is None:
+        return (
+            pl.DataFrame({"__c__": comp_s, "__m__": mask_s})
+            .lazy()
+            .select(pl.when(pl.col("__m__")).then(pl.col("__c__")).otherwise(None).alias("__out__"))
+            .collect()["__out__"]
+        )
+    c_dt = comp_s.dtype
+    o_dt = orig_s.dtype
+    if c_dt == o_dt or c_dt == pl.Null or o_dt == pl.Null:
+        c_eff, o_eff = comp_s, orig_s
+    elif c_dt.is_numeric() and o_dt.is_numeric():
+        needs_str = False
+        for int_cand, flt_cand in ((comp_s, orig_s), (orig_s, comp_s)):
+            if int_cand.dtype.is_integer() and flt_cand.dtype.is_float():
+                nn = int_cand.drop_nulls()
+                if len(nn) > 0 and bool((nn.cast(pl.Int64).abs() > MAX_SAFE_FLOAT_INT).any()):
+                    needs_str = True
+                    break
+        if needs_str:
+            c_eff = _series_to_str_for_mix(comp_s)
+            o_eff = _series_to_str_for_mix(orig_s)
+        else:
+            c_eff = comp_s.cast(pl.Float64, strict=False)
+            o_eff = orig_s.cast(pl.Float64, strict=False)
+    else:
+        c_eff = _series_to_str_for_mix(comp_s)
+        o_eff = _series_to_str_for_mix(orig_s)
+    return (
+        pl.DataFrame({"__c__": c_eff, "__o__": o_eff, "__m__": mask_s})
+        .lazy()
+        .select(
+            pl.when(pl.col("__m__")).then(pl.col("__c__")).otherwise(pl.col("__o__")).alias("__out__")
+        )
+        .collect()["__out__"]
+    )
+
+
+def _extract_fallback_cell_refs(
+    formula: str,
+    n_cols: int,
+) -> tuple[tuple[int, ...], int, int, tuple[tuple[int, int], ...]]:
+    """Inspect AST cell refs to enable batch column preloading for row-by-row Calc fallback."""
+    try:
+        tree = parse_calc_formula(formula)
+    except CalcError:
+        return (), 0, 0, ()
+
+    rel_cols: set[int] = set()
+    abs_cells: set[tuple[int, int]] = set()
+    min_r_off: int | None = None
+    max_r_off: int | None = None
+
+    def _walk(node: CalcNode) -> None:
+        nonlocal min_r_off, max_r_off
+        if isinstance(node, CellRefNode):
+            if 0 <= node.col_idx < n_cols:
+                if node.abs_row:
+                    if node.row_idx >= 0:
+                        abs_cells.add((node.col_idx, node.row_idx))
+                else:
+                    rel_cols.add(node.col_idx)
+                    if min_r_off is None or node.row_idx < min_r_off:
+                        min_r_off = node.row_idx
+                    if max_r_off is None or node.row_idx > max_r_off:
+                        max_r_off = node.row_idx
+        elif isinstance(node, UnaryOpNode):
+            _walk(node.operand)
+        elif isinstance(node, BinOpNode):
+            _walk(node.left)
+            _walk(node.right)
+        elif isinstance(node, FuncCallNode):
+            for a in node.args:
+                _walk(a)
+
+    _walk(tree)
+    return (
+        tuple(sorted(rel_cols)),
+        min_r_off if min_r_off is not None else 0,
+        max_r_off if max_r_off is not None else 0,
+        tuple(sorted(abs_cells)),
+    )
+
+
 def apply_expression_column_op(
     snapshot: TableSnapshot,
     target_col_name: str,
@@ -3441,11 +4120,19 @@ def apply_expression_column_op(
     physical_name = overwrite_col.physical_name if overwrite_col is not None else target_col_id
 
     # Compile expression once up front
+    compiled_calc: CompiledFormula | None = None
     pl_expr: pl.Expr | None = None
     pl_err_expr: pl.Expr | None = None
     pl_normalize_int: bool = False
+    pl_precompute: tuple[pl.Expr, ...] = ()
+    pl_date_precompute: tuple[tuple[str, str, str], ...] = ()
+    pl_cond_agg_lookups: tuple[ConditionalAggLookup, ...] = ()
     ref_cols: tuple[ColumnRef, ...] = ()
     py_code: Any = None
+    py_needed_cols: tuple[ColumnRef, ...] = ()
+    py_letter_bindings: list[tuple[str, str]] = []
+    py_needs_row_dict: bool = True
+    py_row_escapes: bool = True
 
     unfiltered_snap: TableSnapshot | None = (
         replace(snapshot, view_row_ids_path=None, visible_rows=snapshot.total_rows)
@@ -3456,166 +4143,127 @@ def apply_expression_column_op(
 
     if mode == "calc":
         compiler = FormulaCompiler(eval_snap, overlay, temp_store)
-        compiled = compiler.try_compile(expr_text, source_row=None)
-        if compiled is not None:
-            pl_expr = compiled.expr
-            pl_err_expr = compiled.err_expr
-            pl_normalize_int = compiled.normalize_int
-            ref_cols = tuple(col_map[cid] for cid in compiled.referenced_col_ids)
+        compiled_calc = compiler.try_compile(
+            expr_text, source_row=None, allow_string_coercion=True, cancel=cancel
+        )
+        if compiled_calc is not None:
+            pl_expr = compiled_calc.expr
+            pl_err_expr = compiled_calc.err_expr
+            pl_normalize_int = compiled_calc.normalize_int
+            pl_precompute = compiled_calc.precompute
+            pl_date_precompute = compiled_calc.date_precompute
+            pl_cond_agg_lookups = compiled_calc.cond_agg_lookups
+            ref_cols = tuple(col_map[cid] for cid in compiled_calc.referenced_col_ids)
     elif mode == "polars":
         pl_expr, ref_ids = _build_polars_expr_from_text(expr_text, snapshot.columns)
         ref_cols = tuple(col_map[cid] for cid in ref_ids)
     elif mode == "python":
-        py_code = _compile_safe_python_expr(expr_text)
+        py_tree = _validate_safe_expr_ast(expr_text)
+        py_code = compile(py_tree, "<python_expr>", "eval")
+        py_needed_cols, py_letter_bindings, py_needs_row_dict, py_row_escapes = (
+            _analyze_python_expr_columns(py_tree, snapshot.columns, overwrite_col_id)
+        )
     else:
         raise ValueError(f"Unsupported expression mode: {mode!r}")
 
-    # Optional visible-row mask when `only_visible=True` and filter is active
-    vis_mask: np.ndarray | None = None
-    if only_visible and snapshot.view_row_ids_path is not None and snapshot.physical_row_count > 0:
-        vis_mask, _ = build_pid_membership(
-            snapshot.view_row_ids_path,
-            snapshot.visible_rows,
-            snapshot.physical_row_count,
-            temp_store,
-            cancel=cancel,
+    try:
+        # Optional visible-row mask when `only_visible=True` and filter is active
+        vis_mask: np.ndarray | None = None
+        if (
+            only_visible
+            and snapshot.view_row_ids_path is not None
+            and snapshot.physical_row_count > 0
+        ):
+            vis_mask, _ = build_pid_membership(
+                snapshot.view_row_ids_path,
+                snapshot.visible_rows,
+                snapshot.physical_row_count,
+                temp_store,
+                cancel=cancel,
+            )
+
+        phys_count = snapshot.physical_row_count
+        num_batches = (phys_count + BATCH_SIZE - 1) // BATCH_SIZE if phys_count > 0 else 0
+        sidecar_path: Path | None = None
+        target_arrow_type: pa.DataType = pa.string()
+
+        # Build visual-row mapping for non-vectorizable Calc formulas & collect inserted rows
+        phys_to_vis_vrow: np.ndarray | None = None
+        phys_to_base_vrow: np.ndarray | None = None
+        inserted_vis_entries: list[tuple[int, int]] = []
+
+        active_ids_path = (
+            eval_snap.view_row_ids_path
+            if eval_snap.view_row_ids_path is not None
+            else eval_snap.base_row_ids_path
+        )
+        active_row_total = (
+            eval_snap.visible_rows
+            if eval_snap.view_row_ids_path is not None
+            else eval_snap.total_rows
         )
 
-    phys_count = snapshot.physical_row_count
-    num_batches = (phys_count + BATCH_SIZE - 1) // BATCH_SIZE if phys_count > 0 else 0
-    sidecar_path: Path | None = None
-    target_arrow_type: pa.DataType = pa.string()
+        need_calc_map = mode == "calc" and pl_expr is None
+        if need_calc_map and phys_count > 0 and active_ids_path is not None:
+            phys_to_vis_vrow = np.full(phys_count, -1, dtype=np.int32)
 
-    # Build visual-row mapping for non-vectorizable Calc formulas & collect synthetic inserted rows
-    phys_to_vis_vrow: np.ndarray | None = None
-    phys_to_base_vrow: np.ndarray | None = None
-    inserted_vis_entries: list[tuple[int, int]] = []
-
-    active_ids_path = (
-        eval_snap.view_row_ids_path
-        if eval_snap.view_row_ids_path is not None
-        else eval_snap.base_row_ids_path
-    )
-    active_row_total = (
-        eval_snap.visible_rows
-        if eval_snap.view_row_ids_path is not None
-        else eval_snap.total_rows
-    )
-
-    need_calc_map = mode == "calc" and pl_expr is None
-    if need_calc_map and phys_count > 0 and active_ids_path is not None:
-        phys_to_vis_vrow = np.full(phys_count, -1, dtype=np.int32)
-
-    if active_ids_path is not None and active_row_total > 0:
-        vpos = 0
-        for chunk in iter_row_id_chunks(active_ids_path, active_row_total, temp_store):
-            if cancel is not None:
-                cancel.raise_if_cancelled()
-            for off_i, raw_pid in enumerate(chunk.tolist()):
-                pid_i = int(raw_pid)
-                vrow_i = vpos + off_i
-                if pid_i >= INSERTED_ROW_BIT:
-                    inserted_vis_entries.append((vrow_i, pid_i))
-                elif phys_to_vis_vrow is not None and 0 <= pid_i < phys_count:
-                    phys_to_vis_vrow[pid_i] = vrow_i
-            vpos += int(chunk.size)
-
-    progress(0, t("engine.formulas.start", name=target_col_name))
-
-    if phys_count > 0:
-        sidecar_path = temp_store.next_path(prefix="sidecar", suffix=".arrow")
-        writer: ManagedIpcWriter | None = None
-        schema: pa.Schema | None = None
-        try:
-            for b_idx in range(num_batches):
+        if active_ids_path is not None and active_row_total > 0:
+            vpos = 0
+            for chunk in iter_row_id_chunks(active_ids_path, active_row_total, temp_store):
                 if cancel is not None:
                     cancel.raise_if_cancelled()
+                # Vectorized NumPy scan for INSERTED_ROW_BIT & phys->vrow scatter
+                ins_offs = np.flatnonzero(chunk >= INSERTED_ROW_BIT)
+                for off_val in ins_offs:
+                    off_i = int(off_val)
+                    inserted_vis_entries.append((vpos + off_i, int(chunk[off_i])))
+                if phys_to_vis_vrow is not None:
+                    valid_offs = np.flatnonzero(chunk < phys_count)
+                    if valid_offs.size > 0:
+                        phys_to_vis_vrow[chunk[valid_offs]] = vpos + valid_offs
+                vpos += int(chunk.size)
 
-                b_start = b_idx * BATCH_SIZE
-                expected = min(BATCH_SIZE, phys_count - b_start)
-                pids = range(b_start, b_start + expected)
-                use_batch_cache = temp_store.memory_mode != "eco"
+        # Pre-extract fallback cell ref info once for non-vectorizable Calc formulas
+        fb_rel_cols: tuple[int, ...] = ()
+        fb_min_off = 0
+        fb_max_off = 0
+        fb_abs_cache: dict[tuple[int, int], Any] = {}
+        if need_calc_map:
+            fb_rel_cols, fb_min_off, fb_max_off, fb_abs_coords = _extract_fallback_cell_refs(
+                expr_text, len(eval_snap.columns)
+            )
+            for ac_idx, ar_idx in fb_abs_coords:
+                fb_abs_cache[(ac_idx, ar_idx)] = _read_single_cell(
+                    ac_idx, ar_idx, eval_snap, overlay, temp_store
+                )
 
-                batch_series: pl.Series | None = None
-                vals: list[Any] | None = None
-                if pl_expr is not None:
-                    res = eval_batch_polars_series(
-                        pl_expr,
-                        ref_cols,
-                        pids,
-                        overlay,
-                        temp_store,
-                        err_expr=pl_err_expr,
-                        normalize_int=pl_normalize_int,
-                        use_cache=use_batch_cache,
-                    )
-                    if isinstance(res, pl.Series):
-                        batch_series = res
-                    else:
-                        vals = res
-                elif mode == "python":
-                    col_data = read_columns_for_physical_ids(
-                        snapshot.columns,
-                        pids,
-                        temp_store,
-                        overlay=overlay,
-                        use_cache=use_batch_cache,
-                    )
-                    vals = _eval_python_batch(
-                        py_code,
-                        snapshot.columns,
-                        col_data,
-                        source_col_id=overwrite_col_id,
-                        row_count=expected,
-                    )
-                else:
-                    if phys_to_vis_vrow is None:
-                        vals = [
-                            evaluate_calc_formula(
-                                expr_text, eval_snap, overlay, temp_store, row_shift=r
-                            )
-                            for r in range(b_start, b_start + expected)
-                        ]
-                    else:
-                        vals = [None] * expected
-                        orig_fallback: list[Any] | None = None
-                        for i in range(expected):
-                            pid_i = b_start + i
-                            vrow_i = int(phys_to_vis_vrow[pid_i])
-                            if vrow_i >= 0:
-                                vals[i] = evaluate_calc_formula(
-                                    expr_text, eval_snap, overlay, temp_store, row_shift=vrow_i
-                                )
-                            elif (
-                                not only_visible
-                                and phys_to_base_vrow is not None
-                                and unfiltered_snap is not None
-                                and int(phys_to_base_vrow[pid_i]) >= 0
-                            ):
-                                vals[i] = evaluate_calc_formula(
-                                    expr_text,
-                                    unfiltered_snap,
-                                    overlay,
-                                    temp_store,
-                                    row_shift=int(phys_to_base_vrow[pid_i]),
-                                )
-                            elif overwrite_col is not None:
-                                if orig_fallback is None:
-                                    orig_fallback = read_columns_for_physical_ids(
-                                        (overwrite_col,), pids, temp_store, overlay=overlay
-                                    )[overwrite_col.col_id]
-                                vals[i] = orig_fallback[i]
+        date_format_hints: dict[str, list[str]] = {}
+        progress(0, t("engine.formulas.start", name=target_col_name))
 
-                # Preserve non-visible rows if `only_visible=True`
-                if vis_mask is not None:
-                    sub_mask = vis_mask[b_start : b_start + expected]
-                    if not np.all(sub_mask):
-                        if batch_series is not None:
-                            vals = batch_series.to_list()
-                            batch_series = None
-                        assert vals is not None
+        if phys_count > 0:
+            sidecar_path = temp_store.next_path(prefix="sidecar", suffix=".arrow")
+            writer: ManagedIpcWriter | None = None
+            schema: pa.Schema | None = None
+            try:
+                for b_idx in range(num_batches):
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+
+                    b_start = b_idx * BATCH_SIZE
+                    expected = min(BATCH_SIZE, phys_count - b_start)
+                    pids = range(b_start, b_start + expected)
+                    use_batch_cache = temp_store.memory_mode != "eco"
+
+                    batch_series: pl.Series | None = None
+                    vals: list[Any] | None = None
+                    sub_mask: np.ndarray | None = (
+                        vis_mask[b_start : b_start + expected] if vis_mask is not None else None
+                    )
+
+                    # Fast zero-copy skip when `only_visible=True` and batch has 0 visible rows
+                    if sub_mask is not None and not np.any(sub_mask):
                         if overwrite_col is not None:
-                            orig_vals = read_columns_for_physical_ids(
+                            batch_series = read_columns_as_polars_frame(
                                 (overwrite_col,),
                                 pids,
                                 temp_store,
@@ -3623,109 +4271,292 @@ def apply_expression_column_op(
                                 use_cache=use_batch_cache,
                             )[overwrite_col.col_id]
                         else:
-                            orig_vals = [None] * expected
-                        for i in range(expected):
-                            if not sub_mask[i]:
-                                vals[i] = orig_vals[i]
-
-                if batch_series is not None:
-                    if writer is None:
-                        target_arrow_type = infer_arrow_type_from_series(batch_series)
-                        schema = pa.schema([pa.field(physical_name, target_arrow_type)])
-                        writer = temp_store.create_writer(sidecar_path, schema)
-
-                    assert schema is not None
-                    sidecar_path, schema, writer, target_arrow_type = (
-                        safe_series_to_sidecar_batch(
-                            batch_series,
-                            physical_name,
-                            sidecar_path,
-                            schema,
-                            writer,
-                            target_arrow_type,
+                            batch_series = pl.repeat(
+                                None, expected, dtype=pl.Null, eager=True
+                            ).alias("__out__")
+                    elif pl_expr is not None:
+                        res = eval_batch_polars_series(
+                            pl_expr,
+                            ref_cols,
+                            pids,
+                            overlay,
                             temp_store,
+                            err_expr=pl_err_expr,
+                            normalize_int=pl_normalize_int,
+                            use_cache=use_batch_cache,
+                            precompute=pl_precompute,
+                            date_precompute=pl_date_precompute,
+                            cond_agg_lookups=pl_cond_agg_lookups,
+                            date_format_hints=date_format_hints,
                             cancel=cancel,
                         )
+                        if isinstance(res, pl.Series):
+                            batch_series = res
+                        else:
+                            vals = res
+                    elif mode == "python":
+                        col_data = (
+                            read_columns_for_physical_ids(
+                                py_needed_cols,
+                                pids,
+                                temp_store,
+                                overlay=overlay,
+                                use_cache=use_batch_cache,
+                            )
+                            if py_needed_cols
+                            else {}
+                        )
+                        vals = _eval_python_batch(
+                            py_code,
+                            py_needed_cols,
+                            col_data,
+                            source_col_id=overwrite_col_id,
+                            row_count=expected,
+                            letter_bindings=py_letter_bindings,
+                            needs_row_dict=py_needs_row_dict,
+                            row_escapes=py_row_escapes,
+                            cancel=cancel,
+                        )
+                    else:
+                        n_eval_cols = len(eval_snap.columns)
+                        vis_rows_total = eval_snap.visible_rows
+                        preloaded_by_cidx: dict[int, list[Any]] = {}
+                        win_start = 0
+                        win_end = 0
+                        if phys_to_vis_vrow is None and fb_rel_cols:
+                            w_s = max(0, b_start + fb_min_off)
+                            w_e = min(vis_rows_total, b_start + expected + fb_max_off)
+                            if w_e > w_s and (w_e - w_s) <= BATCH_SIZE + 256:
+                                win_start, win_end = w_s, w_e
+                                p_cols = tuple(eval_snap.columns[ci] for ci in fb_rel_cols)
+                                p_data = read_columns_for_physical_ids(
+                                    p_cols,
+                                    range(win_start, win_end),
+                                    temp_store,
+                                    overlay=overlay,
+                                    use_cache=False,
+                                )
+                                for ci in fb_rel_cols:
+                                    preloaded_by_cidx[ci] = p_data[eval_snap.columns[ci].col_id]
+
+                        def _fast_cell_reader(
+                            c_idx: int,
+                            r_idx: int,
+                            _n_cols: int = n_eval_cols,
+                            _vis_total: int = vis_rows_total,
+                            _ws: int = win_start,
+                            _we: int = win_end,
+                            _pre: dict[int, list[Any]] = preloaded_by_cidx,
+                        ) -> Any:
+                            if c_idx < 0 or c_idx >= _n_cols or r_idx < 0:
+                                raise CalcError(ERR_REF, t("engine.formulas.err_invalid_ref"))
+                            if r_idx >= _vis_total:
+                                return None
+                            abs_key = (c_idx, r_idx)
+                            if abs_key in fb_abs_cache:
+                                return fb_abs_cache[abs_key]
+                            col_buf = _pre.get(c_idx)
+                            if col_buf is not None and _ws <= r_idx < _we:
+                                return col_buf[r_idx - _ws]
+                            return _read_single_cell(c_idx, r_idx, eval_snap, overlay, temp_store)
+
+                        if phys_to_vis_vrow is None:
+                            vals = [None] * expected
+                            for i in range(expected):
+                                if (i & 1023) == 0 and cancel is not None:
+                                    cancel.raise_if_cancelled()
+                                vals[i] = evaluate_calc_formula(
+                                    expr_text,
+                                    eval_snap,
+                                    overlay,
+                                    temp_store,
+                                    row_shift=b_start + i,
+                                    _cell_reader=_fast_cell_reader,
+                                )
+                        else:
+                            vals = [None] * expected
+                            orig_fallback: list[Any] | None = None
+                            for i in range(expected):
+                                if (i & 1023) == 0 and cancel is not None:
+                                    cancel.raise_if_cancelled()
+                                pid_i = b_start + i
+                                vrow_i = int(phys_to_vis_vrow[pid_i])
+                                if vrow_i >= 0:
+                                    vals[i] = evaluate_calc_formula(
+                                        expr_text,
+                                        eval_snap,
+                                        overlay,
+                                        temp_store,
+                                        row_shift=vrow_i,
+                                        _cell_reader=_fast_cell_reader,
+                                    )
+                                elif (
+                                    not only_visible
+                                    and phys_to_base_vrow is not None
+                                    and unfiltered_snap is not None
+                                    and int(phys_to_base_vrow[pid_i]) >= 0
+                                ):
+                                    vals[i] = evaluate_calc_formula(
+                                        expr_text,
+                                        unfiltered_snap,
+                                        overlay,
+                                        temp_store,
+                                        row_shift=int(phys_to_base_vrow[pid_i]),
+                                    )
+                                elif overwrite_col is not None:
+                                    if orig_fallback is None:
+                                        orig_fallback = read_columns_for_physical_ids(
+                                            (overwrite_col,), pids, temp_store, overlay=overlay
+                                        )[overwrite_col.col_id]
+                                    vals[i] = orig_fallback[i]
+
+                    # Preserve non-visible rows if `only_visible=True` (partial batch)
+                    if sub_mask is not None and np.any(sub_mask) and not np.all(sub_mask):
+                        if batch_series is not None:
+                            orig_s = (
+                                read_columns_as_polars_frame(
+                                    (overwrite_col,),
+                                    pids,
+                                    temp_store,
+                                    overlay=overlay,
+                                    use_cache=use_batch_cache,
+                                )[overwrite_col.col_id]
+                                if overwrite_col is not None
+                                else None
+                            )
+                            batch_series = _mix_visible_series_polars(
+                                batch_series, orig_s, sub_mask
+                            )
+                        else:
+                            assert vals is not None
+                            if overwrite_col is not None:
+                                orig_vals = read_columns_for_physical_ids(
+                                    (overwrite_col,),
+                                    pids,
+                                    temp_store,
+                                    overlay=overlay,
+                                    use_cache=use_batch_cache,
+                                )[overwrite_col.col_id]
+                            else:
+                                orig_vals = [None] * expected
+                            for i in range(expected):
+                                if not sub_mask[i]:
+                                    vals[i] = orig_vals[i]
+
+                    if batch_series is not None:
+                        if writer is None:
+                            target_arrow_type = infer_arrow_type_from_series(batch_series)
+                            schema = pa.schema([pa.field(physical_name, target_arrow_type)])
+                            writer = temp_store.create_writer(sidecar_path, schema)
+
+                        assert schema is not None
+                        sidecar_path, schema, writer, target_arrow_type = (
+                            safe_series_to_sidecar_batch(
+                                batch_series,
+                                physical_name,
+                                sidecar_path,
+                                schema,
+                                writer,
+                                target_arrow_type,
+                                temp_store,
+                                cancel=cancel,
+                            )
+                        )
+                    else:
+                        assert vals is not None
+                        if writer is None:
+                            target_arrow_type = _infer_arrow_type_from_sample(vals)
+                            schema = pa.schema([pa.field(physical_name, target_arrow_type)])
+                            writer = temp_store.create_writer(sidecar_path, schema)
+
+                        assert schema is not None
+                        sidecar_path, schema, writer, target_arrow_type = (
+                            safe_values_to_sidecar_batch(
+                                vals,
+                                physical_name,
+                                sidecar_path,
+                                schema,
+                                writer,
+                                target_arrow_type,
+                                temp_store,
+                                cancel=cancel,
+                            )
+                        )
+
+                    pct = min(99, int(((b_idx + 1) * 100) // max(num_batches, 1)))
+                    progress(pct, t("engine.formulas.progress", name=target_col_name, pct=pct))
+            except BaseException:
+                if writer is not None:
+                    writer.abort()
+                else:
+                    temp_store.remove_file(sidecar_path)
+                raise
+            else:
+                if writer is not None:
+                    writer.close()
+
+        # Evaluate synthetic inserted rows (`pid >= INSERTED_ROW_BIT`) into `cur_overlay`
+        inserted_updates: dict[int, Any] = {}
+
+        def _eval_inserted_group(
+            entries: list[tuple[int, int]],
+            eval_snap_inner: TableSnapshot,
+        ) -> None:
+            if not entries:
+                return
+            for start_i in range(0, len(entries), BATCH_SIZE):
+                if cancel is not None:
+                    cancel.raise_if_cancelled()
+                sub = entries[start_i : start_i + BATCH_SIZE]
+                ins_pids = [pid_i for _, pid_i in sub]
+                if pl_expr is not None:
+                    ins_vals = _eval_batch_polars_expr(
+                        pl_expr,
+                        ref_cols,
+                        ins_pids,
+                        overlay,
+                        temp_store,
+                        err_expr=pl_err_expr,
+                        normalize_int=pl_normalize_int,
+                        precompute=pl_precompute,
+                        date_precompute=pl_date_precompute,
+                        cond_agg_lookups=pl_cond_agg_lookups,
+                        date_format_hints=date_format_hints,
+                        cancel=cancel,
+                    )
+                elif mode == "python":
+                    col_data = (
+                        read_columns_for_physical_ids(
+                            py_needed_cols, ins_pids, temp_store, overlay=overlay
+                        )
+                        if py_needed_cols
+                        else {}
+                    )
+                    ins_vals = _eval_python_batch(
+                        py_code,
+                        py_needed_cols,
+                        col_data,
+                        source_col_id=overwrite_col_id,
+                        row_count=len(ins_pids),
+                        letter_bindings=py_letter_bindings,
+                        needs_row_dict=py_needs_row_dict,
+                        row_escapes=py_row_escapes,
+                        cancel=cancel,
                     )
                 else:
-                    assert vals is not None
-                    if writer is None:
-                        target_arrow_type = _infer_arrow_type_from_sample(vals)
-                        schema = pa.schema([pa.field(physical_name, target_arrow_type)])
-                        writer = temp_store.create_writer(sidecar_path, schema)
-
-                    assert schema is not None
-                    sidecar_path, schema, writer, target_arrow_type = (
-                        safe_values_to_sidecar_batch(
-                            vals,
-                            physical_name,
-                            sidecar_path,
-                            schema,
-                            writer,
-                            target_arrow_type,
-                            temp_store,
-                            cancel=cancel,
+                    ins_vals = [
+                        evaluate_calc_formula(
+                            expr_text, eval_snap_inner, overlay, temp_store, row_shift=vrow_i
                         )
-                    )
+                        for vrow_i, _ in sub
+                    ]
+                for (_, pid_i), val_i in zip(sub, ins_vals, strict=True):
+                    inserted_updates[pid_i] = val_i
 
-                pct = min(99, int(((b_idx + 1) * 100) // max(num_batches, 1)))
-                progress(pct, t("engine.formulas.progress", name=target_col_name, pct=pct))
-        except BaseException:
-            if writer is not None:
-                writer.abort()
-            else:
-                temp_store.remove_file(sidecar_path)
-            raise
-        else:
-            if writer is not None:
-                writer.close()
-
-    # Evaluate synthetic inserted rows (`pid >= INSERTED_ROW_BIT`) into `cur_overlay`
-    inserted_updates: dict[int, Any] = {}
-
-    def _eval_inserted_group(
-        entries: list[tuple[int, int]],
-        eval_snap: TableSnapshot,
-    ) -> None:
-        if not entries:
-            return
-        for start_i in range(0, len(entries), BATCH_SIZE):
-            if cancel is not None:
-                cancel.raise_if_cancelled()
-            sub = entries[start_i : start_i + BATCH_SIZE]
-            ins_pids = [pid_i for _, pid_i in sub]
-            if pl_expr is not None:
-                ins_vals = _eval_batch_polars_expr(
-                    pl_expr,
-                    ref_cols,
-                    ins_pids,
-                    overlay,
-                    temp_store,
-                    err_expr=pl_err_expr,
-                    normalize_int=pl_normalize_int,
-                )
-            elif mode == "python":
-                col_data = read_columns_for_physical_ids(
-                    snapshot.columns, ins_pids, temp_store, overlay=overlay
-                )
-                ins_vals = _eval_python_batch(
-                    py_code,
-                    snapshot.columns,
-                    col_data,
-                    source_col_id=overwrite_col_id,
-                    row_count=len(ins_pids),
-                )
-            else:
-                ins_vals = [
-                    evaluate_calc_formula(
-                        expr_text, eval_snap, overlay, temp_store, row_shift=vrow_i
-                    )
-                    for vrow_i, _ in sub
-                ]
-            for (_, pid_i), val_i in zip(sub, ins_vals, strict=True):
-                inserted_updates[pid_i] = val_i
-
-    _eval_inserted_group(inserted_vis_entries, eval_snap)
+        _eval_inserted_group(inserted_vis_entries, eval_snap)
+    finally:
+        if compiled_calc is not None:
+            compiled_calc.close()
 
     if phys_count == 0 and inserted_updates:
         target_arrow_type = _infer_arrow_type_from_sample(list(inserted_updates.values()))

@@ -24,7 +24,10 @@ from csv_editor.engine.calc_parser import (
     CalcError,
     is_calc_error_value,
 )
-from csv_editor.engine.dates import build_parse_datetime_expr
+from csv_editor.engine.dates import (
+    build_parse_datetime_expr,
+    parse_datetime_series_adaptive,
+)
 from csv_editor.engine.numbers import parse_number_scalar
 from csv_editor.i18n import t
 
@@ -251,6 +254,83 @@ def build_parse_calc_date_expr(val_expr: pl.Expr, kind: str) -> pl.Expr:
 def build_parse_calc_date_col_expr(col_name: str) -> pl.Expr:
     """Fast vectorized parser for a raw string column via `dates.build_parse_datetime_expr`."""
     return build_parse_datetime_expr(col_name, source_mode="auto_dmy").cast(pl.Date)
+
+
+def parse_calc_date_series_adaptive(
+    series: pl.Series,
+    kind: str,
+    *,
+    format_hint: list[str] | None = None,
+) -> pl.Series:
+    """Adaptive short-circuit `pl.Date` batch parser matching `parse_calc_date_scalar`.
+
+    Uses `dates.parse_datetime_series_adaptive()` (format cache + null-subset short-circuit +
+    time-format skip when no `':'`), then checks only remaining unparsed rows for Excel
+    serial numbers.
+    """
+    out_name = series.name or "_calc_date"
+    n = len(series)
+    if n == 0 or series.null_count() == n or kind == "bool":
+        return pl.repeat(None, n, dtype=pl.Date, eager=True).alias(out_name)
+
+    if kind == "num":
+        return (
+            pl.DataFrame({"_v": series})
+            .lazy()
+            .select(build_parse_calc_date_expr(pl.col("_v"), "num").alias(out_name))
+            .collect()[out_name]
+        )
+
+    if series.dtype == pl.Date:
+        return series.rename(out_name)
+    if series.dtype == pl.Datetime or isinstance(series.dtype, pl.Datetime):
+        return series.cast(pl.Date).rename(out_name)
+
+    dt_s = parse_datetime_series_adaptive(
+        series,
+        source_mode="auto_dmy",
+        normalize_tz=True,
+        format_hint=format_hint,
+    ).cast(pl.Date)
+
+    raw_s = series.cast(pl.String, strict=False)
+    still = dt_s.is_null() & raw_s.is_not_null()
+    if bool(still.any()):
+        rem_idx = still.arg_true()
+        rem_s = raw_s.gather(rem_idx).str.strip_chars()
+        serial_expr = pl.col("_s").str.replace(",", ".", literal=True).cast(
+            pl.Float64, strict=False
+        )
+        s_days = serial_expr.floor().cast(pl.Int32)
+        s_adj = (
+            pl.when((s_days >= 1) & (s_days < 60))
+            .then(s_days + 1)
+            .when(s_days == 60)
+            .then(None)
+            .otherwise(s_days)
+        )
+        serial_date_s = (
+            pl.DataFrame({"_s": rem_s})
+            .lazy()
+            .select(
+                pl.when(
+                    (pl.col("_s").str.len_chars() > 0)
+                    & serial_expr.is_finite()
+                    & (serial_expr >= 0.0)
+                    & (serial_expr <= 2_958_465.0)
+                )
+                .then(s_adj + pl.lit(_EXCEL_TO_UNIX_DAYS, dtype=pl.Int32))
+                .otherwise(None)
+                .cast(pl.Date)
+                .alias("_sd")
+            )
+            .collect()["_sd"]
+        )
+        hit = serial_date_s.is_not_null()
+        if bool(hit.any()):
+            dt_s = dt_s.scatter(rem_idx.filter(hit), serial_date_s.filter(hit))
+
+    return dt_s.rename(out_name)
 
 
 def compute_weekday_scalar(d: datetime.date, return_type: int) -> int:

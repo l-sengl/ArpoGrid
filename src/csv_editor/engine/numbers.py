@@ -380,11 +380,8 @@ def build_parse_float_expr(
     return pl.when(raw_f.is_finite()).then(raw_f).otherwise(None)
 
 
-def build_parse_int_expr(
-    col_expr: pl.Expr,
-    decimal_separator: DecimalSeparatorMode = "auto",
-) -> pl.Expr:
-    """Build a vectorized Polars `Int64` parser preserving exact 64-bit precision."""
+def _build_parse_int_from_float_expr(col_expr: pl.Expr, f_col: pl.Expr) -> pl.Expr:
+    """Build `Int64` parse expression reusing an already-staged `Float64` column `f_col`."""
     cleaned = (
         col_expr.cast(pl.String, strict=False)
         .str.replace_all("\u00a0", "", literal=True)
@@ -397,18 +394,26 @@ def build_parse_int_expr(
         .then(cleaned.cast(pl.Int64, strict=False))
         .otherwise(None)
     )
-    as_float = build_parse_float_expr(col_expr, decimal_separator=decimal_separator)
     integral_float = (
         pl.when(
-            as_float.is_not_null()
-            & (as_float == as_float.floor())
-            & (as_float >= -9_223_372_036_854_775_000.0)
-            & (as_float <= 9_223_372_036_854_775_000.0)
+            f_col.is_not_null()
+            & (f_col == f_col.floor())
+            & (f_col >= -9_223_372_036_854_775_000.0)
+            & (f_col <= 9_223_372_036_854_775_000.0)
         )
-        .then(as_float.cast(pl.Int64, strict=False))
+        .then(f_col.cast(pl.Int64, strict=False))
         .otherwise(None)
     )
     return pl.coalesce([direct_int, integral_float])
+
+
+def build_parse_int_expr(
+    col_expr: pl.Expr,
+    decimal_separator: DecimalSeparatorMode = "auto",
+) -> pl.Expr:
+    """Build a vectorized Polars `Int64` parser preserving exact 64-bit precision."""
+    as_float = build_parse_float_expr(col_expr, decimal_separator=decimal_separator)
+    return _build_parse_int_from_float_expr(col_expr, as_float)
 
 
 # ---------------------------------------------------------------------------
@@ -606,6 +611,8 @@ def safe_series_to_sidecar_batch(
     cur_arrow_type: pa.DataType,
     temp_store: TempStore,
     cancel: CancelToken | None = None,
+    *,
+    known_over53: bool | None = None,
 ) -> tuple[Path, pa.Schema, ManagedIpcWriter, pa.DataType]:
     """Write a Polars Series directly to `cur_writer` via Arrow, widening type if needed."""
     n = len(series)
@@ -622,12 +629,18 @@ def safe_series_to_sidecar_batch(
     ):
         over_53 = False
         if pa.types.is_int64(batch_type):
-            non_null = series.drop_nulls()
-            if len(non_null) > 0:
-                over_53 = bool((non_null.cast(pl.Int64).abs() > MAX_SAFE_FLOAT_INT).any())
+            if known_over53 is not None:
+                over_53 = known_over53
+            else:
+                non_null = series.drop_nulls()
+                if len(non_null) > 0:
+                    over_53 = bool((non_null.cast(pl.Int64).abs() > MAX_SAFE_FLOAT_INT).any())
         elif pa.types.is_int64(cur_arrow_type):
-            cur_writer.close()
-            over_53 = _sidecar_int64_has_over_53bit(cur_path, temp_store, cancel)
+            if known_over53 is not None:
+                over_53 = known_over53
+            else:
+                cur_writer.close()
+                over_53 = _sidecar_int64_has_over_53bit(cur_path, temp_store, cancel)
         needed_type = pa.string() if over_53 else pa.float64()
     else:
         needed_type = pa.string()
@@ -870,7 +883,9 @@ def apply_column_type_conversion_op(
             if len(col_sample) < 512 and col.ipc_path is not None and phys_count > 0:
                 s_reader = temp_store.open_reader(col.ipc_path)
                 if s_reader.num_record_batches > 0:
-                    b0 = temp_store.get_column_batch(col.ipc_path, 0, col.physical_name)
+                    b0 = temp_store.get_column_batch(
+                        col.ipc_path, 0, col.physical_name, use_cache=False
+                    )
                     take_n = min(len(b0), min(phys_count, 2048))
                     for off, v in enumerate(b0.slice(0, take_n).to_pylist()):
                         if live_phys_mask is not None and not live_phys_mask[off]:
@@ -926,6 +941,7 @@ def apply_column_type_conversion_op(
                 else -1
             )
 
+            sidecar_has_over53 = False
             try:
                 for b_idx in range(num_batches):
                     if cancel is not None:
@@ -941,7 +957,7 @@ def apply_column_type_conversion_op(
                         and b_idx < src_reader.num_record_batches
                     ):
                         src_col = temp_store.get_column_batch(
-                            col.ipc_path, b_idx, col.physical_name
+                            col.ipc_path, b_idx, col.physical_name, use_cache=False
                         )
                         if len(src_col) > expected_rows:
                             src_col = src_col.slice(0, expected_rows)
@@ -991,46 +1007,68 @@ def apply_column_type_conversion_op(
                             df_b = pl.DataFrame({physical_name: in_series})
                             live_expr = pl.lit(True)
 
-                        orig_str = pl.col(physical_name).cast(pl.String, strict=False)
-                        non_blank = (
-                            live_expr
-                            & orig_str.is_not_null()
-                            & (orig_str.str.strip_chars().str.len_chars() > 0)
+                        raw_orig_s = pl.col(physical_name).cast(pl.String, strict=False)
+                        orig_s_expr = (
+                            pl.when(live_expr).then(raw_orig_s).otherwise(None)
+                            if live_phys_mask is not None
+                            else raw_orig_s
+                        )
+                        non_blank_expr = (
+                            pl.col("_s").is_not_null()
+                            & (pl.col("_s").str.strip_chars().str.len_chars() > 0)
                         )
                         allow_large_f = config.target_type == "float"
-                        f_expr = build_parse_float_expr(
+                        raw_f_expr = build_parse_float_expr(
                             pl.col(physical_name),
                             decimal_separator=eff_sep,
                             allow_large_int_as_float=allow_large_f,
                         )
-                        i_expr = build_parse_int_expr(
-                            pl.col(physical_name), decimal_separator=eff_sep
+                        f_stage_expr = (
+                            pl.when(live_expr).then(raw_f_expr).otherwise(None)
+                            if live_phys_mask is not None
+                            else raw_f_expr
                         )
-                        if live_phys_mask is not None:
-                            f_expr = pl.when(live_expr).then(f_expr).otherwise(None)
-                            i_expr = pl.when(live_expr).then(i_expr).otherwise(None)
-                            orig_str = pl.when(live_expr).then(orig_str).otherwise(None)
 
                         if config.target_type == "integer":
-                            res_df = df_b.select(
-                                i_expr.alias("_i"),
-                                orig_str.alias("_s"),
-                                (non_blank & i_expr.is_null()).sum().alias("_bad"),
+                            raw_i_expr = _build_parse_int_from_float_expr(
+                                pl.col(physical_name), pl.col("_f")
                             )
-                            bad_cnt = int(res_df.get_column("_bad")[0] or 0)
+                            i_stage_expr = (
+                                pl.when(live_expr).then(raw_i_expr).otherwise(None)
+                                if live_phys_mask is not None
+                                else raw_i_expr
+                            )
+                            staged = (
+                                df_b.lazy()
+                                .with_columns(
+                                    orig_s_expr.alias("_s"),
+                                    f_stage_expr.alias("_f"),
+                                )
+                                .with_columns(i_stage_expr.alias("_i"))
+                                .select(["_i", "_s"])
+                                .collect()
+                            )
+                            bad_cnt = int(
+                                staged.lazy()
+                                .select((non_blank_expr & pl.col("_i").is_null()).sum())
+                                .collect()
+                                .item()
+                                or 0
+                            )
                             total_unparsable += bad_cnt
                             if bad_cnt > 0 and config.on_unparsable == "keep_text":
-                                mixed_vals: list[Any] = [
-                                    iv if iv is not None else sv
-                                    for iv, sv in zip(
-                                        res_df.get_column("_i").to_list(),
-                                        res_df.get_column("_s").to_list(),
-                                        strict=True,
+                                out_s = (
+                                    staged.lazy()
+                                    .select(
+                                        pl.coalesce(
+                                            [pl.col("_i").cast(pl.String), pl.col("_s")]
+                                        ).alias("_out")
                                     )
-                                ]
+                                    .collect()["_out"]
+                                )
                                 sidecar_path, schema, writer, cur_arrow_type = (
-                                    safe_values_to_sidecar_batch(
-                                        mixed_vals,
+                                    safe_series_to_sidecar_batch(
+                                        out_s,
                                         physical_name,
                                         sidecar_path,
                                         schema,
@@ -1041,12 +1079,12 @@ def apply_column_type_conversion_op(
                                     )
                                 )
                             elif pa.types.is_int64(cur_arrow_type):
-                                arr = res_df.get_column("_i").to_arrow().cast(pa.int64())
+                                arr = staged.get_column("_i").to_arrow().cast(pa.int64())
                                 writer.write_batch(pa.RecordBatch.from_arrays([arr], schema=schema))
                             else:
                                 sidecar_path, schema, writer, cur_arrow_type = (
-                                    safe_values_to_sidecar_batch(
-                                        res_df.get_column("_i").to_list(),
+                                    safe_series_to_sidecar_batch(
+                                        staged.get_column("_i"),
                                         physical_name,
                                         sidecar_path,
                                         schema,
@@ -1058,25 +1096,36 @@ def apply_column_type_conversion_op(
                                 )
 
                         elif config.target_type == "float":
-                            res_df = df_b.select(
-                                f_expr.alias("_f"),
-                                orig_str.alias("_s"),
-                                (non_blank & f_expr.is_null()).sum().alias("_bad"),
+                            staged = (
+                                df_b.lazy()
+                                .with_columns(
+                                    orig_s_expr.alias("_s"),
+                                    f_stage_expr.alias("_f"),
+                                )
+                                .select(["_f", "_s"])
+                                .collect()
                             )
-                            bad_cnt = int(res_df.get_column("_bad")[0] or 0)
+                            bad_cnt = int(
+                                staged.lazy()
+                                .select((non_blank_expr & pl.col("_f").is_null()).sum())
+                                .collect()
+                                .item()
+                                or 0
+                            )
                             total_unparsable += bad_cnt
                             if bad_cnt > 0 and config.on_unparsable == "keep_text":
-                                mixed_vals = [
-                                    fv if fv is not None else sv
-                                    for fv, sv in zip(
-                                        res_df.get_column("_f").to_list(),
-                                        res_df.get_column("_s").to_list(),
-                                        strict=True,
+                                out_s = (
+                                    staged.lazy()
+                                    .select(
+                                        pl.coalesce(
+                                            [pl.col("_f").cast(pl.String), pl.col("_s")]
+                                        ).alias("_out")
                                     )
-                                ]
+                                    .collect()["_out"]
+                                )
                                 sidecar_path, schema, writer, cur_arrow_type = (
-                                    safe_values_to_sidecar_batch(
-                                        mixed_vals,
+                                    safe_series_to_sidecar_batch(
+                                        out_s,
                                         physical_name,
                                         sidecar_path,
                                         schema,
@@ -1087,12 +1136,12 @@ def apply_column_type_conversion_op(
                                     )
                                 )
                             elif pa.types.is_float64(cur_arrow_type):
-                                arr = res_df.get_column("_f").to_arrow().cast(pa.float64())
+                                arr = staged.get_column("_f").to_arrow().cast(pa.float64())
                                 writer.write_batch(pa.RecordBatch.from_arrays([arr], schema=schema))
                             else:
                                 sidecar_path, schema, writer, cur_arrow_type = (
-                                    safe_values_to_sidecar_batch(
-                                        res_df.get_column("_f").to_list(),
+                                    safe_series_to_sidecar_batch(
+                                        staged.get_column("_f"),
                                         physical_name,
                                         sidecar_path,
                                         schema,
@@ -1105,36 +1154,71 @@ def apply_column_type_conversion_op(
 
                         else:
                             # target_type == "number": Int64 while integral, else Float64/String
-                            res_df = df_b.select(
-                                i_expr.alias("_i"),
-                                f_expr.alias("_f"),
-                                orig_str.alias("_s"),
-                                (f_expr.is_not_null() & i_expr.is_null()).any().alias("_has_frac"),
-                                (
-                                    i_expr.is_not_null() & (i_expr.abs() > MAX_SAFE_FLOAT_INT)
-                                ).any().alias("_has_over53"),
-                                (
-                                    non_blank & f_expr.is_null() & i_expr.is_null()
-                                ).sum().alias("_bad"),
+                            raw_i_expr = _build_parse_int_from_float_expr(
+                                pl.col(physical_name), pl.col("_f")
                             )
-                            has_frac = bool(res_df.get_column("_has_frac")[0])
-                            has_over53 = bool(res_df.get_column("_has_over53")[0])
-                            bad_cnt = int(res_df.get_column("_bad")[0] or 0)
+                            i_stage_expr = (
+                                pl.when(live_expr).then(raw_i_expr).otherwise(None)
+                                if live_phys_mask is not None
+                                else raw_i_expr
+                            )
+                            staged = (
+                                df_b.lazy()
+                                .with_columns(
+                                    orig_s_expr.alias("_s"),
+                                    f_stage_expr.alias("_f"),
+                                )
+                                .with_columns(i_stage_expr.alias("_i"))
+                                .select(["_i", "_f", "_s"])
+                                .collect()
+                            )
+                            stats_row = (
+                                staged.lazy()
+                                .select(
+                                    (pl.col("_f").is_not_null() & pl.col("_i").is_null())
+                                    .any()
+                                    .alias("_has_frac"),
+                                    (
+                                        pl.col("_i").is_not_null()
+                                        & (pl.col("_i").abs() > MAX_SAFE_FLOAT_INT)
+                                    )
+                                    .any()
+                                    .alias("_has_over53"),
+                                    (
+                                        non_blank_expr
+                                        & pl.col("_f").is_null()
+                                        & pl.col("_i").is_null()
+                                    )
+                                    .sum()
+                                    .alias("_bad"),
+                                )
+                                .collect()
+                                .row(0)
+                            )
+                            has_frac = bool(stats_row[0])
+                            has_over53 = bool(stats_row[1])
+                            bad_cnt = int(stats_row[2] or 0)
+                            if has_over53:
+                                sidecar_has_over53 = True
                             total_unparsable += bad_cnt
 
                             if bad_cnt > 0 and config.on_unparsable == "keep_text":
-                                mixed_vals = [
-                                    (iv if iv is not None else (fv if fv is not None else sv))
-                                    for iv, fv, sv in zip(
-                                        res_df.get_column("_i").to_list(),
-                                        res_df.get_column("_f").to_list(),
-                                        res_df.get_column("_s").to_list(),
-                                        strict=True,
+                                out_s = (
+                                    staged.lazy()
+                                    .select(
+                                        pl.coalesce(
+                                            [
+                                                pl.col("_i").cast(pl.String),
+                                                pl.col("_f").cast(pl.String),
+                                                pl.col("_s"),
+                                            ]
+                                        ).alias("_out")
                                     )
-                                ]
+                                    .collect()["_out"]
+                                )
                                 sidecar_path, schema, writer, cur_arrow_type = (
-                                    safe_values_to_sidecar_batch(
-                                        mixed_vals,
+                                    safe_series_to_sidecar_batch(
+                                        out_s,
                                         physical_name,
                                         sidecar_path,
                                         schema,
@@ -1142,20 +1226,25 @@ def apply_column_type_conversion_op(
                                         cur_arrow_type,
                                         temp_store,
                                         cancel=cancel,
+                                        known_over53=sidecar_has_over53,
                                     )
                                 )
                             elif pa.types.is_string(cur_arrow_type):
-                                str_vals = [
-                                    (iv if iv is not None else fv)
-                                    for iv, fv in zip(
-                                        res_df.get_column("_i").to_list(),
-                                        res_df.get_column("_f").to_list(),
-                                        strict=True,
+                                out_s = (
+                                    staged.lazy()
+                                    .select(
+                                        pl.coalesce(
+                                            [
+                                                pl.col("_i").cast(pl.String),
+                                                pl.col("_f").cast(pl.String),
+                                            ]
+                                        ).alias("_out")
                                     )
-                                ]
+                                    .collect()["_out"]
+                                )
                                 sidecar_path, schema, writer, cur_arrow_type = (
-                                    safe_values_to_sidecar_batch(
-                                        str_vals,
+                                    safe_series_to_sidecar_batch(
+                                        out_s,
                                         physical_name,
                                         sidecar_path,
                                         schema,
@@ -1163,16 +1252,12 @@ def apply_column_type_conversion_op(
                                         cur_arrow_type,
                                         temp_store,
                                         cancel=cancel,
+                                        known_over53=sidecar_has_over53,
                                     )
                                 )
                             elif has_frac or pa.types.is_float64(cur_arrow_type):
-                                widen_to_str = has_over53
+                                widen_to_str = sidecar_has_over53
                                 if pa.types.is_int64(cur_arrow_type):
-                                    if not widen_to_str and b_idx > 0:
-                                        writer.close()
-                                        widen_to_str = _sidecar_int64_has_over_53bit(
-                                            sidecar_path, temp_store, cancel
-                                        )
                                     target_t = pa.string() if widen_to_str else pa.float64()
                                     sidecar_path, schema, writer = widen_single_col_sidecar(
                                         old_path=sidecar_path,
@@ -1195,17 +1280,21 @@ def apply_column_type_conversion_op(
                                     cur_arrow_type = pa.string()
 
                                 if pa.types.is_string(cur_arrow_type):
-                                    str_vals = [
-                                        (iv if iv is not None else fv)
-                                        for iv, fv in zip(
-                                            res_df.get_column("_i").to_list(),
-                                            res_df.get_column("_f").to_list(),
-                                            strict=True,
+                                    out_s = (
+                                        staged.lazy()
+                                        .select(
+                                            pl.coalesce(
+                                                [
+                                                    pl.col("_i").cast(pl.String),
+                                                    pl.col("_f").cast(pl.String),
+                                                ]
+                                            ).alias("_out")
                                         )
-                                    ]
+                                        .collect()["_out"]
+                                    )
                                     sidecar_path, schema, writer, cur_arrow_type = (
-                                        safe_values_to_sidecar_batch(
-                                            str_vals,
+                                        safe_series_to_sidecar_batch(
+                                            out_s,
                                             physical_name,
                                             sidecar_path,
                                             schema,
@@ -1213,15 +1302,16 @@ def apply_column_type_conversion_op(
                                             cur_arrow_type,
                                             temp_store,
                                             cancel=cancel,
+                                            known_over53=sidecar_has_over53,
                                         )
                                     )
                                 else:
-                                    arr = res_df.get_column("_f").to_arrow().cast(pa.float64())
+                                    arr = staged.get_column("_f").to_arrow().cast(pa.float64())
                                     writer.write_batch(
                                         pa.RecordBatch.from_arrays([arr], schema=schema)
                                     )
                             else:
-                                arr = res_df.get_column("_i").to_arrow().cast(pa.int64())
+                                arr = staged.get_column("_i").to_arrow().cast(pa.int64())
                                 writer.write_batch(pa.RecordBatch.from_arrays([arr], schema=schema))
 
                     done_units = processed_cols * max(1, num_batches) + (b_idx + 1)

@@ -61,15 +61,14 @@ class CsvEngine:
     """Thread-safe out-of-core CSV document engine backed by 65k-row Arrow IPC batches."""
 
     def __init__(
-        self,
-        temp_root: Path | None = None,
-        memory_mode: eng_types.MemoryMode = "eco",
-        custom_budget_mb: int | None = None,
+        self, temp_root: Path | None = None, memory_mode: eng_types.MemoryMode = "eco",
+        custom_budget_mb: int | None = None, *, enable_undo: bool = True,
     ) -> None:
         self._temp_root = temp_root
         self._temp_store = TempStore(
             temp_root=temp_root, memory_mode=memory_mode, custom_budget_mb=custom_budget_mb
         )
+        self._enable_undo: bool = bool(enable_undo)
         self._lock = threading.RLock()
         self._doc_generation: int = 0
         self._current_snapshot: TableSnapshot | None = None
@@ -78,13 +77,12 @@ class CsvEngine:
         self._pinned_snapshots: list[TableSnapshot] = []
         self._overlays: dict[int, EditOverlay] = {0: EditOverlay()}
         self._formulas: dict[int, dict[str, dict[int, str]]] = {0: {}}
-        self._next_overlay_version: int = 1
-        self._next_inserted_row_idx: int = 0
+        self._next_overlay_version, self._next_inserted_row_idx = 1, 0
         self._recipe_source_name: str = t("engine.recipe.untitled")
         self._recipe_import_config: dict[str, Any] = {}
         self._recipe_export_config: dict[str, Any] = {}
         self._recipe_steps_by_snap: dict[int, tuple[RecipeStep, ...]] = {}
-        self._last_import_diagnostics: eng_types.ImportDiagnostics = eng_types.ImportDiagnostics()
+        self._last_import_diagnostics = eng_types.ImportDiagnostics()
         self._last_import_config: CsvImportConfig | None = None
         self._last_repair_summary: jagged_repair.JaggedRepairSummary | None = None
 
@@ -145,7 +143,6 @@ class CsvEngine:
             yield pinned
 
     def _reserve_inserted_row_ids(self, count: int) -> np.ndarray:
-        """Atomically allocate `count` synthetic `INSERTED_ROW_BIT` UInt32 row IDs."""
         with self._lock:
             start_idx = self._next_inserted_row_idx
             self._next_inserted_row_idx = start_idx + count
@@ -168,18 +165,14 @@ class CsvEngine:
         self._doc_generation += 1
         self._undo_stack.clear()
         self._redo_stack.clear()
-        self._overlays = {0: overlay}
-        self._formulas = {0: {}}
-        self._next_overlay_version = 1
-        self._next_inserted_row_idx = 0
+        self._overlays, self._formulas = {0: overlay}, {0: {}}
+        self._next_overlay_version, self._next_inserted_row_idx = 1, 0
         self._current_snapshot = snapshot
         self._recipe_source_name = source_name
-        self._recipe_import_config = import_config
-        self._recipe_export_config = {}
+        self._recipe_import_config, self._recipe_export_config = import_config, {}
         self._recipe_steps_by_snap = {id(snapshot): ()}
         self._last_import_diagnostics = diagnostics or eng_types.ImportDiagnostics()
-        self._last_import_config = import_cfg_obj
-        self._last_repair_summary = repair_summary
+        self._last_import_config, self._last_repair_summary = import_cfg_obj, repair_summary
         self._gc_temp_store()
         return snapshot
 
@@ -220,7 +213,7 @@ class CsvEngine:
                 self._formulas[snapshot.overlay_version] = self._formulas.get(prev_ver, {})
             if snapshot.overlay_version >= self._next_overlay_version:
                 self._next_overlay_version = snapshot.overlay_version + 1
-            if cur is not None:
+            if cur is not None and self._enable_undo:
                 self._undo_stack.append(cur)
                 while len(self._undo_stack) > eng_types.MAX_UNDO_STEPS:
                     self._undo_stack.pop(0)
@@ -469,11 +462,11 @@ class CsvEngine:
 
     def can_undo(self) -> bool:
         with self._lock:
-            return len(self._undo_stack) > 0
+            return bool(self._undo_stack)
 
     def can_redo(self) -> bool:
         with self._lock:
-            return len(self._redo_stack) > 0
+            return bool(self._redo_stack)
 
     @property
     def undo_description(self) -> str | None:
@@ -486,6 +479,13 @@ class CsvEngine:
     def redo_description(self) -> str | None:
         with self._lock:
             return self._redo_stack[-1].description or None if self._redo_stack else None
+
+    def clear_history(self) -> list[Path]:
+        """Clear Undo/Redo history and release unreferenced TempStore files."""
+        with self._lock:
+            self._undo_stack.clear()
+            self._redo_stack.clear()
+            return self._gc_temp_store()
 
     def undo(self) -> TableSnapshot:
         """Revert to the previous TableSnapshot in O(1)."""

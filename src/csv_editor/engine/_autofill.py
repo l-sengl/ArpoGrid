@@ -385,6 +385,10 @@ def stream_compiled_formula_to_sidecar(
     progress: ProgressCallback = noop_progress,
     err_expr: pl.Expr | None = None,
     normalize_int: bool = False,
+    *,
+    precompute: tuple[pl.Expr, ...] = (),
+    date_precompute: tuple[tuple[str, str, str], ...] = (),
+    cond_agg_lookups: tuple[Any, ...] = (),
 ) -> tuple[ColumnRef, EditOverlay]:
     """Stream a compiled Polars formula expr into a new sidecar `.arrow` in 65k batches."""
     phys_count = snapshot.physical_row_count
@@ -395,6 +399,7 @@ def stream_compiled_formula_to_sidecar(
     writer: ManagedIpcWriter | None = None
     schema: pa.Schema | None = None
     target_arrow_type: pa.DataType = pa.string()
+    date_format_hints: dict[str, list[str]] = {}
 
     try:
         for b_idx in range(num_batches):
@@ -429,6 +434,11 @@ def stream_compiled_formula_to_sidecar(
                     err_expr=err_expr,
                     normalize_int=normalize_int,
                     use_cache=use_batch_cache,
+                    precompute=precompute,
+                    date_precompute=date_precompute,
+                    cond_agg_lookups=cond_agg_lookups,
+                    date_format_hints=date_format_hints,
+                    cancel=cancel,
                 )
                 if isinstance(res, pl.Series):
                     batch_series = res
@@ -459,6 +469,11 @@ def stream_compiled_formula_to_sidecar(
                     err_expr=err_expr,
                     normalize_int=normalize_int,
                     use_cache=use_batch_cache,
+                    precompute=precompute,
+                    date_precompute=date_precompute,
+                    cond_agg_lookups=cond_agg_lookups,
+                    date_format_hints=date_format_hints,
+                    cancel=cancel,
                 )
                 vals = orig_vals
                 if contiguous_range is not None:
@@ -587,106 +602,122 @@ def fill_selection_on_snapshot(
                 col_formula = shift_calc_formula(
                     value_or_formula, row_delta=0, col_delta=c_idx - base_col_idx
                 )
-                compiled = compiler.try_compile(col_formula, source_row=start)
-                if (
-                    compiled is not None
-                    and snapshot.physical_row_count > 0
-                    and (
-                        target_count + cur_overlay.col_edit_count(cid)
-                        > OVERLAY_PROMOTION_THRESHOLD
-                        or target_count > 10_000
-                    )
-                ):
-                    if cached_mask is None:
-                        cached_mask = build_selection_mask(
-                            snapshot, start, stop, step, temp_store, cancel=cancel
+                use_sidecar_fill = snapshot.physical_row_count > 0 and (
+                    target_count + cur_overlay.col_edit_count(cid) > OVERLAY_PROMOTION_THRESHOLD
+                    or target_count > 10_000
+                )
+                compiled = compiler.try_compile(
+                    col_formula,
+                    source_row=start,
+                    allow_string_coercion=use_sidecar_fill,
+                    cancel=cancel,
+                )
+                try:
+                    if compiled is not None and use_sidecar_fill:
+                        if cached_mask is None:
+                            cached_mask = build_selection_mask(
+                                snapshot, start, stop, step, temp_store, cancel=cancel
+                            )
+                        contig, pmask, ins_pids = cached_mask
+                        ref_cols = tuple(col_map[rcid] for rcid in compiled.referenced_col_ids)
+                        new_ref, cur_overlay = stream_compiled_formula_to_sidecar(
+                            col_ref=updated_cols[c_idx],
+                            snapshot=snapshot,
+                            overlay=cur_overlay,
+                            expr=compiled.expr,
+                            ref_cols=ref_cols,
+                            contiguous_range=contig,
+                            phys_mask=pmask,
+                            temp_store=temp_store,
+                            cancel=cancel,
+                            progress=progress,
+                            err_expr=compiled.err_expr,
+                            normalize_int=compiled.normalize_int,
+                            precompute=compiled.precompute,
+                            date_precompute=compiled.date_precompute,
+                            cond_agg_lookups=compiled.cond_agg_lookups,
                         )
-                    contig, pmask, ins_pids = cached_mask
-                    ref_cols = tuple(col_map[rcid] for rcid in compiled.referenced_col_ids)
-                    new_ref, cur_overlay = stream_compiled_formula_to_sidecar(
-                        col_ref=updated_cols[c_idx],
-                        snapshot=snapshot,
-                        overlay=cur_overlay,
-                        expr=compiled.expr,
-                        ref_cols=ref_cols,
-                        contiguous_range=contig,
-                        phys_mask=pmask,
-                        temp_store=temp_store,
-                        cancel=cancel,
-                        progress=progress,
-                        err_expr=compiled.err_expr,
-                        normalize_int=compiled.normalize_int,
-                    )
-                    if new_ref.ipc_path is not None:
-                        created_sidecars.append(new_ref.ipc_path)
-                    updated_cols[c_idx] = new_ref
-                    new_formulas.pop(cid, None)
-                    if ins_pids:
-                        ins_vals = eval_batch_polars_expr(
+                        if new_ref.ipc_path is not None:
+                            created_sidecars.append(new_ref.ipc_path)
+                        updated_cols[c_idx] = new_ref
+                        new_formulas.pop(cid, None)
+                        if ins_pids:
+                            ins_vals = eval_batch_polars_expr(
+                                compiled.expr,
+                                ref_cols,
+                                ins_pids,
+                                cur_overlay,
+                                temp_store,
+                                err_expr=compiled.err_expr,
+                                normalize_int=compiled.normalize_int,
+                                precompute=compiled.precompute,
+                                date_precompute=compiled.date_precompute,
+                                cond_agg_lookups=compiled.cond_agg_lookups,
+                                cancel=cancel,
+                            )
+                            cur_overlay = cur_overlay.with_edits(
+                                {cid: dict(zip(ins_pids, ins_vals, strict=True))}
+                            )
+                        continue
+
+                    if cached_vlist is None or cached_pids is None:
+                        cached_vlist = list(target_vrows)
+                        if row_ids_path is None:
+                            cached_pids = list(target_vrows)
+                        elif step == 1:
+                            cached_pids = read_row_ids_slice(
+                                row_ids_path, start, target_count, temp_store
+                            )
+                        else:
+                            cached_pids = resolve_visual_rows(snapshot, cached_vlist, temp_store)
+
+                    col_fmap = new_formulas.setdefault(cid, {})
+                    if compiled is not None:
+                        ref_cols = tuple(col_map[rcid] for rcid in compiled.referenced_col_ids)
+                        comp_vals = eval_batch_polars_expr(
                             compiled.expr,
                             ref_cols,
-                            ins_pids,
+                            cached_pids,
                             cur_overlay,
                             temp_store,
                             err_expr=compiled.err_expr,
                             normalize_int=compiled.normalize_int,
+                            precompute=compiled.precompute,
+                            date_precompute=compiled.date_precompute,
+                            cond_agg_lookups=compiled.cond_agg_lookups,
+                            cancel=cancel,
                         )
                         cur_overlay = cur_overlay.with_edits(
-                            {cid: dict(zip(ins_pids, ins_vals, strict=True))}
+                            {cid: dict(zip(cached_pids, comp_vals, strict=True))}
                         )
-                    continue
-
-                if cached_vlist is None or cached_pids is None:
-                    cached_vlist = list(target_vrows)
-                    if row_ids_path is None:
-                        cached_pids = list(target_vrows)
-                    elif step == 1:
-                        cached_pids = read_row_ids_slice(
-                            row_ids_path, start, target_count, temp_store
-                        )
+                        for vrow, pid in zip(cached_vlist, cached_pids, strict=True):
+                            col_fmap[pid] = shift_calc_formula(col_formula, vrow - start)
                     else:
-                        cached_pids = resolve_visual_rows(snapshot, cached_vlist, temp_store)
-
-                col_fmap = new_formulas.setdefault(cid, {})
-                if compiled is not None:
-                    ref_cols = tuple(col_map[rcid] for rcid in compiled.referenced_col_ids)
-                    comp_vals = eval_batch_polars_expr(
-                        compiled.expr,
-                        ref_cols,
-                        cached_pids,
-                        cur_overlay,
-                        temp_store,
-                        err_expr=compiled.err_expr,
-                        normalize_int=compiled.normalize_int,
-                    )
-                    cur_overlay = cur_overlay.with_edits(
-                        {cid: dict(zip(cached_pids, comp_vals, strict=True))}
-                    )
-                    for vrow, pid in zip(cached_vlist, cached_pids, strict=True):
-                        col_fmap[pid] = shift_calc_formula(col_formula, vrow - start)
-                else:
-                    refs_self = cid in collect_referenced_col_ids(col_formula, snapshot)
-                    col_updates: dict[int, Any] = {}
-                    eval_overlay = cur_overlay
-                    for idx_r, (vrow, pid) in enumerate(
-                        zip(cached_vlist, cached_pids, strict=True)
-                    ):
-                        if (idx_r & 1023) == 0 and cancel is not None:
-                            cancel.raise_if_cancelled()
-                        delta = vrow - start
-                        val_r = evaluate_calc_formula(
-                            col_formula,
-                            snapshot,
-                            eval_overlay,
-                            temp_store,
-                            row_shift=delta,
-                        )
-                        col_updates[pid] = val_r
-                        if refs_self:
-                            eval_overlay = eval_overlay.with_edits({cid: {pid: val_r}})
-                        if target_count <= 10_000:
-                            col_fmap[pid] = shift_calc_formula(col_formula, delta)
-                    cur_overlay = cur_overlay.with_edits({cid: col_updates})
+                        refs_self = cid in collect_referenced_col_ids(col_formula, snapshot)
+                        col_updates: dict[int, Any] = {}
+                        eval_overlay = cur_overlay
+                        for idx_r, (vrow, pid) in enumerate(
+                            zip(cached_vlist, cached_pids, strict=True)
+                        ):
+                            if (idx_r & 1023) == 0 and cancel is not None:
+                                cancel.raise_if_cancelled()
+                            delta = vrow - start
+                            val_r = evaluate_calc_formula(
+                                col_formula,
+                                snapshot,
+                                eval_overlay,
+                                temp_store,
+                                row_shift=delta,
+                            )
+                            col_updates[pid] = val_r
+                            if refs_self:
+                                eval_overlay = eval_overlay.with_edits({cid: {pid: val_r}})
+                            if target_count <= 10_000:
+                                col_fmap[pid] = shift_calc_formula(col_formula, delta)
+                        cur_overlay = cur_overlay.with_edits({cid: col_updates})
+                finally:
+                    if compiled is not None:
+                        compiled.close()
         else:
             # Determine which columns will exceed OVERLAY_PROMOTION_THRESHOLD
             streaming_col_ids: set[str] = set()
@@ -880,69 +911,88 @@ def auto_fill_op(
             )
 
             if src_formula is not None:
-                compiled = compiler.try_compile(src_formula, source_row=src_vrows[0])
+                use_sidecar_af = snapshot.physical_row_count > 0 and (
+                    target_count + cur_overlay.col_edit_count(cid) > OVERLAY_PROMOTION_THRESHOLD
+                    or target_count > 10_000
+                )
+                compiled = compiler.try_compile(
+                    src_formula,
+                    source_row=src_vrows[0],
+                    allow_string_coercion=use_sidecar_af,
+                    cancel=cancel,
+                )
                 if compiled is not None:
-                    ref_cols = tuple(col_map[rcid] for rcid in compiled.referenced_col_ids)
-                    if snapshot.physical_row_count > 0 and (
-                        target_count + cur_overlay.col_edit_count(cid)
-                        > OVERLAY_PROMOTION_THRESHOLD
-                        or target_count > 10_000
-                    ):
-                        contig, pmask, ins_pids = build_selection_mask(
-                            snapshot, t_start, t_stop, t_step, temp_store, cancel=cancel
-                        )
-                        new_ref, cur_overlay = stream_compiled_formula_to_sidecar(
-                            col_ref=col_ref,
-                            snapshot=snapshot,
-                            overlay=cur_overlay,
-                            expr=compiled.expr,
-                            ref_cols=ref_cols,
-                            contiguous_range=contig,
-                            phys_mask=pmask,
-                            temp_store=temp_store,
-                            cancel=cancel,
-                            progress=progress,
-                            err_expr=compiled.err_expr,
-                            normalize_int=compiled.normalize_int,
-                        )
-                        if new_ref.ipc_path is not None:
-                            created_paths.append(new_ref.ipc_path)
-                        updated_cols[c_idx] = new_ref
-                        new_formulas.pop(cid, None)
-                        if ins_pids:
-                            ins_vals = eval_batch_polars_expr(
-                                compiled.expr,
-                                ref_cols,
-                                ins_pids,
-                                cur_overlay,
-                                temp_store,
+                    try:
+                        ref_cols = tuple(col_map[rcid] for rcid in compiled.referenced_col_ids)
+                        if use_sidecar_af:
+                            contig, pmask, ins_pids = build_selection_mask(
+                                snapshot, t_start, t_stop, t_step, temp_store, cancel=cancel
+                            )
+                            new_ref, cur_overlay = stream_compiled_formula_to_sidecar(
+                                col_ref=col_ref,
+                                snapshot=snapshot,
+                                overlay=cur_overlay,
+                                expr=compiled.expr,
+                                ref_cols=ref_cols,
+                                contiguous_range=contig,
+                                phys_mask=pmask,
+                                temp_store=temp_store,
+                                cancel=cancel,
+                                progress=progress,
                                 err_expr=compiled.err_expr,
                                 normalize_int=compiled.normalize_int,
+                                precompute=compiled.precompute,
+                                date_precompute=compiled.date_precompute,
+                                cond_agg_lookups=compiled.cond_agg_lookups,
                             )
-                            cur_overlay = cur_overlay.with_edits(
-                                {cid: dict(zip(ins_pids, ins_vals, strict=True))}
-                            )
-                        continue
+                            if new_ref.ipc_path is not None:
+                                created_paths.append(new_ref.ipc_path)
+                            updated_cols[c_idx] = new_ref
+                            new_formulas.pop(cid, None)
+                            if ins_pids:
+                                ins_vals = eval_batch_polars_expr(
+                                    compiled.expr,
+                                    ref_cols,
+                                    ins_pids,
+                                    cur_overlay,
+                                    temp_store,
+                                    err_expr=compiled.err_expr,
+                                    normalize_int=compiled.normalize_int,
+                                    precompute=compiled.precompute,
+                                    date_precompute=compiled.date_precompute,
+                                    cond_agg_lookups=compiled.cond_agg_lookups,
+                                    cancel=cancel,
+                                )
+                                cur_overlay = cur_overlay.with_edits(
+                                    {cid: dict(zip(ins_pids, ins_vals, strict=True))}
+                                )
+                            continue
 
-                    # Small vectorized formula fill -> EditOverlay + cached shifted formulas
-                    tgt_vlist = list(tgt_vrows_range)
-                    tgt_pids = resolve_visual_rows(snapshot, tgt_vlist, temp_store)
-                    comp_vals = eval_batch_polars_expr(
-                        compiled.expr,
-                        ref_cols,
-                        tgt_pids,
-                        cur_overlay,
-                        temp_store,
-                        err_expr=compiled.err_expr,
-                        normalize_int=compiled.normalize_int,
-                    )
-                    cur_overlay = cur_overlay.with_edits(
-                        {cid: dict(zip(tgt_pids, comp_vals, strict=True))}
-                    )
-                    col_fmap = new_formulas.setdefault(cid, {})
-                    for vrow, pid in zip(tgt_vlist, tgt_pids, strict=True):
-                        col_fmap[pid] = shift_calc_formula(src_formula, vrow - src_vrows[0])
-                    continue
+                        # Small vectorized formula fill -> EditOverlay + cached shifted formulas
+                        tgt_vlist = list(tgt_vrows_range)
+                        tgt_pids = resolve_visual_rows(snapshot, tgt_vlist, temp_store)
+                        comp_vals = eval_batch_polars_expr(
+                            compiled.expr,
+                            ref_cols,
+                            tgt_pids,
+                            cur_overlay,
+                            temp_store,
+                            err_expr=compiled.err_expr,
+                            normalize_int=compiled.normalize_int,
+                            precompute=compiled.precompute,
+                            date_precompute=compiled.date_precompute,
+                            cond_agg_lookups=compiled.cond_agg_lookups,
+                            cancel=cancel,
+                        )
+                        cur_overlay = cur_overlay.with_edits(
+                            {cid: dict(zip(tgt_pids, comp_vals, strict=True))}
+                        )
+                        col_fmap = new_formulas.setdefault(cid, {})
+                        for vrow, pid in zip(tgt_vlist, tgt_pids, strict=True):
+                            col_fmap[pid] = shift_calc_formula(src_formula, vrow - src_vrows[0])
+                        continue
+                    finally:
+                        compiled.close()
 
                 # Non-vectorizable formula fallback: row-by-row batch evaluation
                 tgt_vlist = list(tgt_vrows_range)
