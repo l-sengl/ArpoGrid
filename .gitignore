@@ -23,6 +23,7 @@ dist/
 test_artifacts/
 test_data/
 src/csv_editor.zip
+docs/phase40_performance_audit.md
 
 # LibreOffice lockfiles
 .~lock.*#

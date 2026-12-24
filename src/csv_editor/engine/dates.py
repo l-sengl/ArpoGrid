@@ -325,11 +325,12 @@ def _clean_date_string_expr(col_expr: pl.Expr) -> pl.Expr:
 def _extract_tz_offset_us_expr(col_expr: pl.Expr) -> pl.Expr:
     """Extract ISO timezone offset (`+HH:MM` / `-HHMM`) as signed microseconds, else 0."""
     raw = col_expr.cast(pl.String).str.strip_chars()
-    sign_str = raw.str.extract(r"\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?([+-])\d{2}:?\d{2}$", 1)
-    hh_str = raw.str.extract(r"\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?[+-](\d{2}):?\d{2}$", 1)
-    mm_str = raw.str.extract(r"\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?[+-]\d{2}:?(\d{2})$", 1)
-    hh = hh_str.cast(pl.Int64, strict=False).fill_null(0)
-    mm = mm_str.cast(pl.Int64, strict=False).fill_null(0)
+    groups = raw.str.extract_groups(
+        r"\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?<sign>[+-])(?<hh>\d{2}):?(?<mm>\d{2})$"
+    )
+    sign_str = groups.struct.field("sign")
+    hh = groups.struct.field("hh").cast(pl.Int64, strict=False).fill_null(0)
+    mm = groups.struct.field("mm").cast(pl.Int64, strict=False).fill_null(0)
     total_us = (hh * 60 + mm) * 60_000_000
     return (
         pl.when(sign_str == "+")
@@ -342,12 +343,9 @@ def _extract_tz_offset_us_expr(col_expr: pl.Expr) -> pl.Expr:
 
 def _apply_tz_utc_normalization(dt_expr: pl.Expr, raw_col: pl.Expr) -> pl.Expr:
     """Convert parsed naive datetime with an explicit ISO `[+-]HH:MM` suffix to UTC."""
+    # Single evaluation of `dt_expr` and `offset_us` (null - offset == null, dt - 0 == dt)
     offset_us = _extract_tz_offset_us_expr(raw_col)
-    return (
-        pl.when(dt_expr.is_not_null() & (offset_us != 0))
-        .then((dt_expr.cast(pl.Int64) - offset_us).cast(pl.Datetime("us")))
-        .otherwise(dt_expr)
-    )
+    return (dt_expr.cast(pl.Int64) - offset_us).cast(pl.Datetime("us"))
 
 
 def _coalesce_datetime_formats(
@@ -373,6 +371,8 @@ def build_parse_datetime_expr(
     col_name: str,
     source_mode: DateOrderMode = "auto_dmy",
     custom_source_format: str = "",
+    *,
+    normalize_tz: bool = True,
 ) -> pl.Expr:
     """Build a vectorized Polars expression parsing `col_name` into `pl.Datetime('us')`."""
     raw_col = pl.col(col_name)
@@ -380,17 +380,17 @@ def build_parse_datetime_expr(
 
     if source_mode == "dmy":
         parsed = _coalesce_datetime_formats(cleaned, _DMY_DATETIME_FORMATS)
-        return _apply_tz_utc_normalization(parsed, raw_col)
+        return _apply_tz_utc_normalization(parsed, raw_col) if normalize_tz else parsed
 
     if source_mode == "mdy":
         parsed = _coalesce_datetime_formats(cleaned, _MDY_DATETIME_FORMATS)
-        return _apply_tz_utc_normalization(parsed, raw_col)
+        return _apply_tz_utc_normalization(parsed, raw_col) if normalize_tz else parsed
 
     if source_mode == "ymd":
         parsed = _coalesce_datetime_formats(
             cleaned, _YMD_DATETIME_FORMATS, include_compact_ymd=True
         )
-        return _apply_tz_utc_normalization(parsed, raw_col)
+        return _apply_tz_utc_normalization(parsed, raw_col) if normalize_tz else parsed
 
     if source_mode == "auto_dmy":
         parsed = _coalesce_datetime_formats(
@@ -398,7 +398,7 @@ def build_parse_datetime_expr(
             _YMD_DATETIME_FORMATS + _DMY_DATETIME_FORMATS + _MDY_DATETIME_FORMATS,
             include_compact_ymd=True,
         )
-        return _apply_tz_utc_normalization(parsed, raw_col)
+        return _apply_tz_utc_normalization(parsed, raw_col) if normalize_tz else parsed
 
     if source_mode == "excel_serial":
         num = cleaned.str.replace(",", ".", literal=True).cast(pl.Float64, strict=False)
@@ -449,14 +449,15 @@ def build_parse_datetime_expr(
         fmt = translate_calc_date_pattern(custom_source_format)
         dt_expr = cleaned.str.to_datetime(fmt, strict=False, time_unit="us")
         d_expr = cleaned.str.to_date(fmt, strict=False).cast(pl.Datetime("us"))
-        return _apply_tz_utc_normalization(pl.coalesce([dt_expr, d_expr]), raw_col)
+        parsed = pl.coalesce([dt_expr, d_expr])
+        return _apply_tz_utc_normalization(parsed, raw_col) if normalize_tz else parsed
 
     parsed = _coalesce_datetime_formats(
         cleaned,
         _YMD_DATETIME_FORMATS + _DMY_DATETIME_FORMATS + _MDY_DATETIME_FORMATS,
         include_compact_ymd=True,
     )
-    return _apply_tz_utc_normalization(parsed, raw_col)
+    return _apply_tz_utc_normalization(parsed, raw_col) if normalize_tz else parsed
 
 
 def format_datetime_expr(
@@ -513,23 +514,44 @@ def convert_series_date_format(
     if series.dtype in (pl.Date, pl.Datetime) or isinstance(series.dtype, pl.Datetime):
         dt_expr = pl.col(col_name).cast(pl.Datetime("us"))
     else:
-        dt_expr = build_parse_datetime_expr(col_name, source_mode, custom_source_format)
+        has_time_colon = (
+            series.dtype == pl.String
+            and series.len() > 0
+            and bool(series.str.contains(":", literal=True).any())
+        )
+        dt_expr = build_parse_datetime_expr(
+            col_name,
+            source_mode,
+            custom_source_format,
+            normalize_tz=has_time_colon,
+        )
 
-    formatted = format_datetime_expr(dt_expr, target_format=target_format, locale=locale)
-
+    fmt_col = pl.col("__csv_ed_fmt__")
     if keep_unparsed:
-        out_expr = pl.coalesce([formatted, orig_str]).alias(col_name)
-        changed_cond = formatted.is_not_null() & (formatted != orig_str.fill_null(""))
+        out_expr = pl.coalesce([fmt_col, orig_str]).alias(col_name)
+        changed_cond = fmt_col.is_not_null() & (fmt_col != orig_str.fill_null(""))
     else:
-        out_expr = formatted.alias(col_name)
+        out_expr = fmt_col.alias(col_name)
         changed_cond = (
-            (formatted.is_not_null() & (formatted != orig_str.fill_null("")))
-            | (formatted.is_null() & orig_str.is_not_null() & (orig_str != ""))
+            (fmt_col.is_not_null() & (fmt_col != orig_str.fill_null("")))
+            | (fmt_col.is_null() & orig_str.is_not_null() & (orig_str != ""))
         )
 
     changed_expr = changed_cond.sum().alias("_changed")
 
-    res = df.select([out_expr, changed_expr])
+    res = (
+        df.lazy()
+        .with_columns(dt_expr.alias("__csv_ed_dt__"))
+        .with_columns(
+            format_datetime_expr(
+                pl.col("__csv_ed_dt__"),
+                target_format=target_format,
+                locale=locale,
+            ).alias("__csv_ed_fmt__")
+        )
+        .select([out_expr, changed_expr])
+        .collect()
+    )
     out_series = res.get_column(col_name)
     changed_count = int(res.get_column("_changed")[0] or 0)
     return out_series, changed_count

@@ -242,8 +242,13 @@ def iter_row_id_chunks(
         return
 
     reader = temp_store.open_reader(row_ids_path)
-    for b_idx in range(reader.num_record_batches):
-        col = reader.get_batch(b_idx).column(0)
+    num_batches = reader.num_record_batches
+    if num_batches == 0:
+        return
+    col_name = reader.schema.field(0).name
+    use_cache = temp_store.memory_mode != "eco"
+    for b_idx in range(num_batches):
+        col = temp_store.get_column_batch(row_ids_path, b_idx, col_name, use_cache=use_cache)
         arr = col.to_numpy(zero_copy_only=False)
         if arr.dtype != np.uint32:
             arr = arr.astype(np.uint32, copy=False)
@@ -410,7 +415,10 @@ def resolve_visual_rows(
 
     reader = temp_store.open_reader(row_ids_path)
     num_batches = reader.num_record_batches
-    batch0_rows = reader.get_batch(0).num_rows if num_batches > 0 else 0
+    if num_batches == 0:
+        return []
+    col_name = reader.schema.field(0).name
+    batch0_rows = reader.batch0_rows
     uniform = num_batches <= 1 or batch0_rows == BATCH_SIZE
 
     if not uniform:
@@ -419,22 +427,38 @@ def resolve_visual_rows(
             for vrow in visual_rows
         ]
 
-    by_batch: dict[int, list[tuple[int, int]]] = {}
-    for out_pos, vrow in enumerate(visual_rows):
-        b_idx = vrow // BATCH_SIZE
-        b_off = vrow % BATCH_SIZE
-        bucket = by_batch.get(b_idx)
-        if bucket is None:
-            by_batch[b_idx] = [(out_pos, b_off)]
-        else:
-            bucket.append((out_pos, b_off))
+    if len(visual_rows) == 1:
+        vrow = visual_rows[0]
+        col = temp_store.get_column_batch(
+            row_ids_path, vrow // BATCH_SIZE, col_name, use_cache=True
+        )
+        arr = col.to_numpy(zero_copy_only=False)
+        return [int(arr[vrow % BATCH_SIZE])]
 
-    phys_ids = [0] * len(visual_rows)
-    for b_idx, items in by_batch.items():
-        col = reader.get_batch(b_idx).column(0)
-        for out_pos, b_off in items:
-            phys_ids[out_pos] = int(col[b_off].as_py())
-    return phys_ids
+    vrows_np = np.asarray(visual_rows, dtype=np.int64)
+    b_ids = vrows_np // BATCH_SIZE
+    b_offs = vrows_np % BATCH_SIZE
+    first_b = int(b_ids[0])
+    if bool(np.all(b_ids == first_b)):
+        col = temp_store.get_column_batch(row_ids_path, first_b, col_name, use_cache=True)
+        arr = col.to_numpy(zero_copy_only=False)
+        return [int(x) for x in arr[b_offs].tolist()]
+
+    by_batch: dict[int, tuple[list[int], list[int]]] = {}
+    for out_pos, (b_val, off_val) in enumerate(zip(b_ids.tolist(), b_offs.tolist(), strict=True)):
+        bucket = by_batch.get(b_val)
+        if bucket is None:
+            by_batch[b_val] = ([out_pos], [off_val])
+        else:
+            bucket[0].append(out_pos)
+            bucket[1].append(off_val)
+
+    out_np = np.empty(len(visual_rows), dtype=np.uint32)
+    for b_idx, (out_positions, offs) in by_batch.items():
+        col = temp_store.get_column_batch(row_ids_path, b_idx, col_name, use_cache=True)
+        arr = col.to_numpy(zero_copy_only=False)
+        out_np[out_positions] = arr[offs]
+    return [int(x) for x in out_np.tolist()]
 
 
 def build_pid_membership(
@@ -470,33 +494,39 @@ def drop_formulas_for_columns(
     cur_formulas: dict[str, dict[int, str]],
     col_ids: Iterable[str],
 ) -> dict[str, dict[int, str]] | None:
-    """Return a new formulas map with `col_ids` removed, or `None` if unchanged."""
+    """Return a new formulas map with `col_ids` removed (CoW), or `None` if unchanged."""
     remove_set = set(col_ids)
     if not any(cid in cur_formulas for cid in remove_set):
         return None
-    return {cid: dict(fmap) for cid, fmap in cur_formulas.items() if cid not in remove_set}
+    return {cid: fmap for cid, fmap in cur_formulas.items() if cid not in remove_set}
 
 
 def drop_formulas_for_edits(
     cur_formulas: dict[str, dict[int, str]],
     edits_by_col: Mapping[str, Iterable[int]],
 ) -> dict[str, dict[int, str]] | None:
-    """Return a new formulas map with overwritten `(col_id, pid)` entries removed."""
-    if not cur_formulas:
+    """Return a new formulas map with overwritten `(col_id, pid)` entries removed (CoW)."""
+    if not cur_formulas or not edits_by_col:
         return None
-    changed = False
-    out = {cid: dict(fmap) for cid, fmap in cur_formulas.items()}
+    out: dict[str, dict[int, str]] | None = None
     for cid, pids in edits_by_col.items():
-        fmap = out.get(cid)
-        if not fmap:
+        src_fmap = cur_formulas.get(cid)
+        if not src_fmap:
             continue
+        col_copy: dict[int, str] | None = None
         for pid in pids:
-            if pid in fmap:
-                fmap.pop(pid, None)
-                changed = True
-        if not fmap:
-            out.pop(cid, None)
-    return out if changed else None
+            if pid in src_fmap:
+                if col_copy is None:
+                    col_copy = dict(src_fmap)
+                col_copy.pop(pid, None)
+        if col_copy is not None:
+            if out is None:
+                out = dict(cur_formulas)
+            if col_copy:
+                out[cid] = col_copy
+            else:
+                out.pop(cid, None)
+    return out
 
 
 def next_default_column_name(existing_names: set[str], target_1based_idx: int) -> str:

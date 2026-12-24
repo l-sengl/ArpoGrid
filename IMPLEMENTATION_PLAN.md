@@ -2868,75 +2868,229 @@ Aufgabe – Implementiere Teilpaket 39c (UI-, Clipboard-, OOC- & CI/Packaging-H�
 
 ---
 
-### Phase 40 (Performance- & Speicher-Audit-Optimierung – provisorisch, zur späteren Vertiefung): Beseitigung von I/O-, CPU-, `O(N²)`- & RAM-Engpässen für 1M–10M+ Zeilen & 50–200 Spalten
+### Phase 40 (Performance- & Speicher-Audit-Optimierung, ~4–5 Tage): Beseitigung von I/O-, CPU-, `O(N²)`-, RAM-Engpässen & Phase-39-Regressionen für 1M–10M+ Zeilen & 50–200 Spalten
 
-> **Status:** Provisorischer Sammel-Eintrag auf Basis des Performance- & Speicher-Audits (inkl. Live-Micro-Benchmarks auf Python 3.11 / Polars 2.2 / PyArrow 26.0). Die einzelnen Teilpakete werden vor der Umsetzung noch detailliert vertieft, priorisiert und mit Copy-Paste-Prompts versehen. Überschneidungen mit Phase 39 (Sicherheit/Integrität, z. B. `pl`-Proxy, `_header_tooltips`, `copy_selection`, `run_merge`-Fan-In, `spreadsheet.py`-Doppel-Decode) sind entsprechend gekennzeichnet und werden dort bzw. gemeinsam gelöst.
+> **Status:** Bereinigter & abgestimmter Post-Phase-39-Plan (abgeglichen gegen Commit `7217cea` + Hotfixes für `cut_selection()`-Async-Race & `dates.py`-TZ-5,6×-Regression bereits umgesetzt & per Tests verifiziert). Durch Phase 39 bereits erledigte Audit-Punkte wurden entfernt (`pl`-Proxy & `mode="polars"`-Spaltentracking, `spreadsheet.py` Doppel-Decode & `_preview_cache`-Cap, `run_merge`-Fan-In-Cap, `copy_selection`-Async/Zelllimit, `_header_tooltips`-Sync, `MojibakeRepairDialog`-Cancel, `src/csv_editor.zip`, `delete_visual_rows_op`-`np.bool_`, `_Utf8Reader`/`_XmlUtf8Reader`-`bytearray`-Cursor, `sniffer.py`-`buf_parts`, `_stream_range_values()`-Generator, `_solve_delimiter_excess`-DP-Memoisierung).
 
-* **Ziele & gemessene Baseline-Engpässe:**
-  * `TempStore.get_column_batch()` RAM-Hit auf Windows: `1,22 ms` / Call (durch `Path.resolve()`) → Ziel `< 2 µs` (~600×).
-  * 30-Spalten-Export (`eco`, 2 Batches): `60` Disk-Reads statt `2` (30×–200× Amplifikation bei `use_cache=False`); Export-Durchsatz selbst aus RAM nur `16 MB/s` → Ziel `> 250 MB/s` (~15–25×).
-  * `read_row_ids_slice()` beim Scrollen (`eco`): `20` ungecachte Disk-Reads für 10 Pages im selben Batch → Ziel `1` gecachter Read.
-  * Datumskonvertierung (`dates.py`, `auto_dmy`, 65k Batch): `1.609 ms` (~246 s / 10M) → Ziel `< 15 ms` (~1,8 s / 10M, ~137×).
-  * Calc-Formeln auf Default-`all_as_text=True`-Spalten (`=A1+B1`, `=ROUNDUP(...)`, `=MOD(...)`): `255–657 s` / 10M durch fehlende Polars-CSE; `=IF(A1="x"; B1; "y")` & `=IFERROR(A1/B1; "")` fallen komplett in den Row-by-Row-Fallback → Ziel `< 1–5 s` / 10M.
+* **Verbindliche Architektur-Entscheidungen für Phase 40 (abgestimmt):**
+  1. **Breite Basis-Tabellen (40a):** `TempStore.get_columns_batch()` wird **immer** eingeführt; zusätzlich werden neu importierte Basis-Tabellen ab **`> 32` Spalten** in **16-Spalten-Gruppen** (separate IPC-Dateien pro Gruppe, bestehender `ColumnRef`-Vertrag bleibt 100 % unverändert) gespeichert.
+  2. **`IF`/`IFERROR`/`IFS`-Typ-Semantik (40c):** `"any"` + `"str"` werden immer als `pl.String` vektorisiert; gemischtes `"num"` + `"str"` (z. B. `=IFERROR(A1/B1; "")`) wird über ein Flag `allow_string_coercion=True` im **Bulk-/Sidecar-Modus** (`apply_expression_column_op` & großes `auto_fill > 10k`, wo Arrow ohnehin auf `pa.string()` aufweitet) als `pl.String` kompiliert, während kleine Overlay-Einzelzellen 100 % exakte gemischte Python-Typen behalten.
+  3. **Eco-Out-of-Core-Dedup & sortierter Spill-Export (40b & 40d):** `eco`-Deduplizierung nutzt **Hash-Partitionierung** (`hash(keys) % P` in `<= 24 MB` `TempStore`-Partitionen mit exaktem `__seq__`-Erhalt für `keep="first"/"last"`); sortierter Multi-GB-Spill-Export nutzt **gebucketete sequenzielle Passes** (bzw. Polars `scan_ipc` + `sink_csv` im Clean-UTF-8-Fall ohne Overlay).
+  4. **UI-`PageCache` & Explicit-EOL-Prüfung (40b & 40e):** `PageCache` nutzt ein **horizontales Spalten-Fenster** (sichtbare + Frozen Columns + `±8` Spalten Puffer) plus ein hartes **Byte-Cap (`48 MB` `eco` / `192 MB` `auto`/`turbo`)**; `_file_has_strict_eol_mismatch()` behält den C-Speed-1-MB-Binary-Scan, erhält aber `CancelToken`, `str.find()`-Sprünge und Ergebnis-Caching für Gang-2 (kein doppelter Vollscan).
 
-* **Provisorische Arbeitspakete:**
+* **Gemessene Post-Phase-39 Baseline-Engpässe (Referenzziele):**
+  * `TempStore.get_column_batch()` RAM-Hit auf Windows: `1,2–4,5 ms` / Call (durch `Path.resolve()`) → **Ziel `< 20 µs`**.
+  * 30-Spalten-Export (`eco`, 2 Batches): `60` Disk-Reads statt `2` (30×–200× Amplifikation bei `use_cache=False`); Export-Durchsatz `6–20 MB/s` → **Ziel `disk_reads == num_batches` & `> 200 MB/s`**.
+  * `read_row_ids_slice()` beim Scrollen (`eco`): `20` ungecachte Disk-Reads für 10 Pages im selben Batch → **Ziel `1` gecachter Read**.
+  * Datumskonvertierung (`dates.py`, `auto_dmy`, 65k Batch): nach Hotfix `1.197 ms` (vorher `9.046 ms`) → **Ziel `< 30 ms`** via Short-Circuit (~1,8–4 s / 10M).
+  * Calc-Formeln auf Default-`all_as_text=True`-Spalten (`=A1+B1`, `=ROUNDUP(...)`, `=IF(A1="x"; B1; "y")`, `=IFERROR(A1/B1; "")`): aktuell Minuten bis Row-by-Row-Fallback → **Ziel `< 1–5 s` / 10M** und `try_compile(...) is not None`.
 
-  #### Teilpaket 40a (P0 – `TempStore`, Row-ID-Caching & Speicherbudgets)
-  1. **`Path.resolve()`-Cache in `TempStore` (`temp_store.py`):** Kanonische `next_path()`-Pfade ohne wiederholte Win32-`resolve()`-Syscalls direkt in `_in_memory_files`/`_spilled_files` bzw. über einen Pfad-Cache auflösen.
-  2. **Multi-Column-Batch-Read (`temp_store.py`, `exporter.py`, `operations.py`, `_autofill.py`):** `TempStore.get_columns_batch(path, batch_idx, col_names, *, use_cache=True)` einführen, damit bei `use_cache=False` (Export & `eco`-Bulk-Ops) jeder `RecordBatch` genau **1×** statt `C×` von Disk gelesen und LZ4-dekomprimiert wird.
-  3. **`TempStore._lock` von Disk-I/O entkoppeln (`temp_store.py`, `main_window.py`):** `get_memory_status()` non-blocking machen (verhindert UI-/Cancel-Freezes durch `_ram_timer` während Disk-Spills); Spills zweistufig außerhalb des globalen Locks schreiben; `pa.default_memory_pool().release_unused()` nach größeren Spills/Evictions aufrufen.
-  4. **Row-ID-Zugriffe cachen (`exporter.py`, `_arrow_utils.py`, `temp_store.py`):** `batch0_rows` lazy auf `ManagedIpcReader` cachen; `read_row_ids_slice*` über `TempStore`-Block-Cache & Lock leiten; `resolve_visual_rows()` auf NumPy-Indexing umstellen.
-  5. **Spaltengruppen für breite Tabellen & koordinierte RAM-Budgets (`importer.py`, `temp_store.py`, `_out_of_core.py`, `overlay.py`):** Breite Basis-Tabellen (`> 16` Spalten) ggf. in Spaltengruppen splitten (echter Projection-Pushdown auf Disk); `TempStore`-, `POLARS_OOC_MEMORY_BUDGET_MB`- und `_out_of_core`-Budgets koordinieren; globales Gesamt-Overlay-Zelllimit ergänzen & `promote_overlay_column()` über Polars/PyArrow (`Series.scatter`/`pc.cast`) statt `to_pylist()` vektorisieren.
+* **Arbeitspakete (empfohlene Reihenfolge: `40a` → `40b` → `40c` → `40d` → `40e`):**
 
-  #### Teilpaket 40b (P0 – Export, CSV-/JSON-/XML-/Spreadsheet-Importer & Sniffer)
-  1. **Schneller Rust-/Polars-CSV-Export (`exporter.py`):** Fast-Path via `read_columns_as_polars_frame(..., use_cache=False)` + `df.write_csv()` mit `4 MB` Write-Buffer (Nicht-UTF-8 per `codecs.getincrementalencoder` transcodieren); im Fallback (`quote_char=None`) `zip(*ordered_cols)` ohne Python-`_format_csv_cell`; sortierten Spill-Export gegen `O(B²)`-Batch-Thrashing absichern.
+  #### Teilpaket 40a (P0, ~1 Tag – `TempStore`, Lock-Contention, Row-ID-Caching, 16er-Spaltengruppen & Overlay-Budgets)
+  1. **`Path.resolve()`-Cache in `TempStore` (`temp_store.py`):**
+     * Kanonische Pfade aus `next_path()` direkt ohne wiederholte Win32-`path.resolve()`-Syscalls über einen internen `_resolved_cache: dict[Path, Path]` (bzw. Fast-Path-Check in `_in_memory_files`/`_spilled_files`) auflösen; Cache-Einträge in `remove_file()`/`release_unreferenced()`/`close_all()` mitbereinigen.
+  2. **Multi-Column-Batch-Read (`temp_store.py`, `exporter.py`, `operations.py`, `_autofill.py`):**
+     * `TempStore.get_columns_batch(path, batch_idx, col_names, *, use_cache=True) -> list[pa.Array]` implementieren, das pro `(path, batch_idx)` genau **1×** `ipc_reader.get_batch(batch_idx)` ausführt (und `_managed._io_lock` respektiert!) und alle angefragten Spalten extrahiert.
+     * Alle Multi-Column-Batch-Leser in `exporter.py` (`read_columns_as_polars_frame`, `read_columns_for_physical_ids`) und Call-Sites in `operations.py`/`_autofill.py` auf `get_columns_batch()` umstellen.
+  3. **`TempStore._lock` & Phase-39-Reader-Drain entkoppeln (`temp_store.py`, `csv_engine.py`):**
+     * `get_memory_status()` non-blocking machen (gecachete Zähler / `acquire(blocking=False)`), damit `_ram_timer` niemals den UI-Thread inkl. ProgressDialog-Abbrechen blockiert.
+     * Disk-Spills in `_spill_in_memory_file_locked()` zweistufig außerhalb des globalen Locks schreiben (Eintrag schützen, LZ4-Write ohne Lock, danach unter Lock committen); nach größeren Spills/Evictions `pa.default_memory_pool().release_unused()` aufrufen.
+     * **Per-File-Refcounting statt globalem `_active_reader_ops`:** `ManagedIpcReader.get_batch()` darf nicht zweimal das globale `TempStore._lock` gegen laufende Spills blockieren, und `close_reader()` darf in `_gc_temp_store()` (unter `CsvEngine._lock`) niemals bis 5 s auf unbeteiligte Reader warten; `MAX_OPEN_READERS`-Eviction darf nur Reader mit `refcount == 0` schließen (und bei Re-Open transparent neu öffnen statt `RuntimeError`).
+  4. **Row-ID-Zugriffe cachen (`exporter.py`, `_arrow_utils.py`, `temp_store.py`):**
+     * `batch0_rows: int | None` lazy auf `ManagedIpcReader` cachen; `read_row_ids_slice()` & `read_row_ids_slice_numpy()` über `TempStore`-Block-Cache (`get_column_batch(..., "row_id", use_cache=...)`) statt direktem uncached `reader.get_batch()` leiten.
+     * `resolve_visual_rows()` (`_arrow_utils.py`) auf NumPy-Indexing (`col.to_numpy(zero_copy_only=False)[offs]`) umstellen.
+  5. **16-Spalten-Gruppen für breite Tabellen, koordinierte Budgets & Overlay-Promotion (`importer.py`, `temp_store.py`, `_out_of_core.py`, `overlay.py`, `_arrow_utils.py`):**
+     * Basis-Tabellen mit **`num_cols > 32`** in Gang-1 und Gang-2 beim Import automatisch in **16-Spalten-Gruppen** (`base_g0_XXXX.arrow`, `base_g1_XXXX.arrow`, …) schreiben (`ColumnRef.ipc_path` zeigt pro Spalte auf ihre Gruppe; deterministisches Abort-/Cleanup bei Fehler/Cancel; Schema-Widening betrifft nur noch die jeweilige 16er-Gruppe!).
+     * `POLARS_OOC_MEMORY_BUDGET_MB` & `compute_ooc_key_budget_bytes` konservativ gegen `TempStore` koordinieren (Clean-Read-Cache vor OOC-Akkumulation evicten).
+     * Globales Gesamt-Overlay-Zelllimit einführen (z. B. `200_000` Zellen in `eco`, `1_000_000` in `auto`/`turbo`) und `promote_overlay_column()` (`overlay.py`) via Polars `Series.scatter` / `pc.cast` statt `to_pylist()` vektorisieren; `drop_formulas_for_edits()` (`_arrow_utils.py`) auf CoW (nur geänderte Spalten kopieren) umstellen.
+
+  #### Teilpaket 40b (P0, ~1 Tag – Polars-CSV-Export, Sort-Spill-Export, CSV-Import/CP1252/EOL & JSON/XML/Spreadsheet)
+  1. **Schneller Rust-/Polars-CSV-Export & sortierter Spill-Export (`exporter.py`):**
+     * Fast-Path bei vorhandenem `quote_char`: 65k-Batches via `read_columns_as_polars_frame(..., use_cache=False)` (nutzt `get_columns_batch` aus 40a!) + `read_row_ids_slice_numpy()` lesen, optionales `sanitize_formulas=True` vektorisiert in Polars anwenden, per `df.write_csv(..., separator=..., quote_char=..., line_terminator=...)` in `buffering=4 * 1024 * 1024` schreiben (Nicht-UTF-8 über `codecs.getincrementalencoder(cfg.encoding)(errors=error_policy)` unter Erhalt von `ExportEncodingError`).
+     * Fallback (`quote_char=None`): `buffering=4 * 1024 * 1024`, `zip(*ordered_cols)`, ohne Python-`_format_csv_cell` wenn `not sanitize_formulas`.
+     * **Sortierter Multi-GB-Spill-Export (kein `O(B²)`-Thrashing):** Wenn `row_ids_path` aktiv, nicht-kontiguierlich und Quelldateien gespillt sind (> Cache-Budget), entweder bei Clean-UTF-8-Fällen ohne Overlay via Polars OOC (`scan_ipc` + Join/Gather + `sink_csv`), oder über **gebucketete sequenzielle Passes** (Output-Batches in RAM-begrenzten Gruppen verarbeiten, sodass jeder Quell-Batch sequenziell statt `B²`-mal gelesen wird).
   2. **Gang-1 & Gang-2 CSV-Import + `sniffer.py` (`importer.py`, `sniffer.py`):**
-     * Gang-1: Multiline-Regex-Scan (`count_matches(r"\r\n|\n|\r")`) bei `newlines_in_values=False`/`quote_char=None` überspringen und sonst per SIMD-Precheck + `len_bytes > 100`-Filter begrenzen; PyArrow-Backend (`all_as_text=True`) ohne Polars-Triple-Copy direkt schreiben; `pending_dfs` gebündelt concat-en.
-     * Gang-2 / CP1252: Streaming-UTF-8-Transcoding-Wrapper (`io.RawIOBase` + `memoryview`-Cursor) vor `pa_csv.open_csv` für CP1252/Latin-1/ISO-8859-15; `batch_rows` direkt nach Transposition leeren; Numeric-Overrides vektorisieren; `_read_fast_import_first_row` mit Byte-Limit & `CancelToken` versehen.
-     * `sniffer.py`: `iter_csv_rows_explicit_eol` von `O(K²)`/`O(N²)` und Zeichen-für-Zeichen-Python-Loops auf `pending_parts`-Liste, inkrementellen Quote-State und `str.find()` umstellen *(teilweise Synergie mit Phase 39b)*.
+     * **Phase-39-Regression `_file_has_strict_eol_mismatch()` (`importer.py:697-846, 930-933, 1765`):** `cancel: CancelToken | None` durchreichen, die Zeichen-für-Zeichen-Python-Schleife (`L795-836`) durch `str.find()`-Sprünge ersetzen, das Ergebnis an `open_raw_csv_rows()` weiterreichen (kein doppelter Vollscan bei Gang-2-Fallback), und bei `line_terminator == "auto"` weiterhin komplett überspringen.
+     * Gang-1: Multiline-Regex-Scan (`count_matches(r"\r\n|\n|\r")`) überspringen wenn `backend == "pyarrow" and not has_quoted_newline` oder `quote_char is None`; sonst SIMD-Precheck `contains("\n", literal=True).any() or contains("\r", literal=True).any()` und Regex nur auf `s_c.filter(len_bytes > 100)`. Bei `backend == "pyarrow"` + `all_as_text=True` + `not trim_whitespace` ohne Polars-Triple-Copy direkt in PyArrow puffern/schreiben; sonst `pending_dfs: list` gebündelt einmalig concat-en.
+     * Gang-2 / CP1252: Streaming-UTF-8-Transcoding-`io.RawIOBase` (1-MB-Chunks + `memoryview`-Cursor) vor `pa_csv.open_csv` für saubere CP1252/Latin-1/ISO-8859-15-Dateien; in `import_row_iterator_to_ipc` `batch_rows.clear()` sofort nach `_rows_to_columns()` und Spalten nach Arrow-Konvertierung freigeben; Gang-2-Numeric-Overrides vektorisieren; `_read_fast_import_first_row` mit 4-MB-Byte-Limit & `CancelToken` schützen.
+     * `sniffer.py`: Zeichen-für-Zeichen-Python-Loops in `advance_quote_state()` & `_parse_csv_record()` auf C-`str.find()` + Substring-Slices umstellen; `cn_from_bytes(raw[:65_536])`.
   3. **JSON-, XML- & Spreadsheet-Importer (`importers/json_importer.py`, `xml_importer.py`, `spreadsheet.py`):**
-     * `_Utf8Reader` & `_XmlUtf8Reader`: `self._pending[size:]`-Kopier-Amplifikation (`16×`/`3,5×`) durch `memoryview` + Cursor-Offset ersetzen, `256 KB`-Buffer nutzen, `read(-1)`-OOM schließen.
-     * JSON/XML auf Single-Pass-Streaming mit dynamischen Overhang-Sidecars umstellen (für flaches NDJSON optional `pl.scan_ndjson`); in `xml_importer.py` `children = list(elem)` und überflüssige `_format_tag`-Aufrufe vermeiden + `cancel` außerhalb von `is_record_end` prüfen.
-     * `spreadsheet.py`: `_scan_extent`-Zweitpass eliminieren (Single-Pass-Streaming; Doppel-Sheet-Decode & `_preview_cache`-Cap siehe auch Phase 39a).
+     * `_Utf8Reader` & `_XmlUtf8Reader`: `io.BufferedReader(..., buffer_size=256 * 1024)`, `xml_importer._READ_CHUNK = 256 * 1024`, kopierfreies `readinto()` via `memoryview`, und in `json_importer.py` prüfen ob `use_float=False` auf Fließkommazahlen ohne Präzisionsverlust für >`2^53`-Ints vermeidbar ist (z. B. `Decimal` nur bei Bedarf / Single-Pass spart bereits 50 %!).
+     * JSON & XML auf **Single-Pass-Streaming** über die vorhandenen dynamischen Overhang-Sidecars aus `import_row_iterator_to_ipc` umstellen (optionaler `pl.scan_ndjson`-Fast-Path für flaches NDJSON); in `xml_importer.py` `children = list(cur)` durch `if len(cur):` ersetzen, `_format_tag` bei `inside_depth > 0` überspringen/memoisieren und `cancel` alle 4.096 End-Events prüfen.
+     * `spreadsheet.py`: `_scan_extent`-Zweitpass eliminieren (Single-Pass-Streaming über `sheet.iter_rows()`); `_validate_zip_spreadsheet_safety()`-2-MB-Regex-Fallback straffen.
 
-  #### Teilpaket 40c (P0/P1 – Formeln, Calc-Compiler, Datums-/Zahlen-Parser, Mojibake & Rezepte)
-  1. **`FormulaCompiler` & `eval_batch_polars_series` (`formulas.py`):**
-     * Sofort auf `df.lazy().select(...).collect()` umstellen (Polars-CSE: ~7× allein für `=A1+B1`); zusätzlich `precompute`-Staging einführen, damit referenzierte String-Spalten nur **1× pro Batch** geparst werden.
-     * Defekten `"any"`-Guard in `IF`/`IFERROR`/`IFS` reparieren (damit `=IF(A1="x"; B1; "y")` & `=IFERROR(A1/B1; "")` bei `all_as_text=True` vektorisiert bleiben); `COUNTA` und Same-Row-Ranges in `AND`/`OR` vektorisieren.
-     * Row-by-Row-Fallback härten: `@lru_cache` auf `parse_calc_formula`/`tokenize_calc_formula` (`calc_parser.py`), Spalten pro Batch vorab laden statt `_read_single_cell`, `cancel` alle 1.024 Zeilen.
-     * `_aggregate_range()` & Multi-Arg-`_stream_range_values()` (`=SUM(A:A; B:B)`, `=AND(A:A)`) auf O(1)-RAM-Polars-Streaming umstellen; absolute Bereichsaggregate innerhalb `try_compile` memoisieren.
-     * Python-Expressions (`mode="python"`): AST-basierter Projection-Pushdown & Kompilierung ohne 2 Dict-Allokationen pro Zeile; in `mode="polars"` exaktes `root_names()`-Tracking statt Substring-Match (`col_AA` vs. `col_A`; `pl`-Proxy-Härtung siehe Phase 39a).
-  2. **Adaptives Short-Circuit-Datumsparsing & Zahlenkonvertierung (`dates.py`, `_formula_dates.py`, `numbers.py`, `mojibake.py`):**
-     * `dates.py` & `_formula_dates.py`: `formatted` nur 1× materialisieren (`.with_columns`) + adaptives Short-Circuit-Parsing (Format aus vorherigem Batch zuerst testen, nur noch verbleibende Null-Zeilen weiterreichen, Zeit-Regexes/-Formate ohne `:` überspringen).
-     * `numbers.py`: Redundante 5×-Auswertung von `build_parse_float_expr` über `.lazy()`/`.with_columns` beseitigen; bei `keep_text` vektorisiert über `safe_series_to_sidecar_batch()` bleiben statt dauerhaftem `.to_list()`-Fallback.
-     * `mojibake.py`: ASCII-Batches per Polars-Regex `[^\x00-\x7F]` zero-copy überspringen, nur Treffer-Indizes mit Memoisierung reparieren und per `Series.scatter` zurückschreiben.
+  #### Teilpaket 40c (P0/P1, ~1 Tag – Formel-Compiler CSE/Staging, `IF`/`IFERROR`, Short-Circuit-Datum, `numbers.py`, Mojibake, `COUNTIF` & `RecipeRunner`)
+  1. **`FormulaCompiler`, `eval_batch_polars_series` & `calc_parser.py` (`formulas.py`, `calc_parser.py`):**
+     * In `eval_batch_polars_series()` sofort auf `df.lazy().select(...).collect()` umstellen (Polars-CSE) und `CompiledFormula` um `precompute: tuple[pl.Expr, ...]` erweitern, damit jede referenzierte String-Spalte pro Batch nur **1×** numerisch/datumsmäßig geparst wird.
+     * `IF`/`IFERROR`/`IFS`: `"any"` + `"str"` immer direkt als `pl.String` vektorisieren; gemischtes `"num"` + `"str"` (z. B. `=IFERROR(A1/B1; "")`) über `allow_string_coercion: bool = False` (auf `True` in `apply_expression_column_op` & großem Sidecar-`auto_fill`) als `pl.String` kompilieren — kleine Overlay-Zellen bleiben 100 % typ-paritätisch. `COUNTA` & Same-Row-Ranges in `AND`/`OR` vektorisieren.
+     * Row-by-Row-Fallback: `@lru_cache(maxsize=1024)` auf `tokenize_calc_formula()` (Tuple zurückgeben) & `parse_calc_formula()`, Batch-Spalten-Preload statt `_read_single_cell()`, `cancel.raise_if_cancelled()` alle 1.024 Zeilen.
+     * `_aggregate_range()` & `_iter_range_values()` auf vektorisiertes Polars-Streaming (`read_columns_as_polars_frame(..., use_cache=False)`) umstellen; identische absolute Bereichsaggregate in `try_compile` memoisieren.
+     * `only_visible=True` in `apply_expression_column_op()`: Batches mit `not np.any(sub_mask)` zero-copy überspringen, teilgefilterte Batches in Polars (`pl.when(sub_mask)`) statt `.to_list()` mischen; `INSERTED_ROW_BIT`-Scan vektorisieren (`np.flatnonzero`).
+     * `mode="python"`: AST-basierter Projection-Pushdown (nur referenzierte Spalten laden!) & Vermeidung von 2 Dict-Allokationen pro Zeile.
+  2. **Adaptives Short-Circuit-Datumsparsing, `numbers.py` & `mojibake.py` (`dates.py`, `_formula_dates.py`, `numbers.py`, `mojibake.py`):**
+     * `dates.py` & `_formula_dates.py`: Adaptiven Batch-Datumsparser bauen, der das zuletzt erfolgreiche Format zuerst per `str.to_date`/`str.to_datetime` prüft, **nur noch verbleibende Null-Zeilen** (`s.filter(still_null)`) an weitere Formate übergibt, sofort abbricht sobald `remaining == 0`, und bei Batches ohne `:` alle 23 Zeit-Formate + 2 Zeit-Regexes überspringt. *(Ergänzt den bereits erfolgten TZ-Hotfix um weitere ~50–100×!)*
+     * `numbers.py`: `apply_column_type_conversion_op()` (inkl. Phase-39 `oversize_int`/`_has_over53`) über `.lazy()`/`.with_columns` stagen; `keep_text` vektorisiert über `pl.coalesce` + `safe_series_to_sidecar_batch()` statt dauerhaftem `.to_list()`-Fallback; `use_cache=False`; redundante `pc.min_max`-Zweitscans vermeiden.
+     * `mojibake.py`: ASCII-Batches per Polars `~s.str.contains(r"[^\x00-\x7F]")` zero-copy überspringen (`use_cache=False`), nur Treffer-Indizes mit bounded Memoisierung reparieren und via `Series.scatter` zurückschreiben; `_char_stats()` mit Regex-Pre-Filter.
   3. **`COUNTIF`/`SUMIF`/`AVERAGEIF` & `RecipeRunner` (`_formula_agg.py`, `recipe.py`):**
-     * `_formula_agg.py`: High-Cardinality-Aggregation bei Budget-Überschreitung über `TempStore` + Polars OOC `scan_ipc` + Streaming-Left-Join statt `partials`-OOM und 153×/306× `replace_strict`-Rebuilds; dynamische Wildcard-/Operator-Keys isoliert behandeln statt O(N²)-Abbruch; `read_row_ids_slice_numpy` + `CancelToken` durchreichen.
-     * `recipe.py`: Optionale `memory_mode`-Weiterreichung, Undo-History in `RecipeRunner.run()` nach jedem Schritt freigeben (verhindert 5–15 GB tote Temp-Dateien), aufeinanderfolgende `filter`/`sort`-Schritte fusionieren.
+     * `_formula_agg.py`: Bei hoher Kardinalität (wenn `partials` einen Budget-Anteil überschreitet) über `TempStore` + Polars OOC `scan_ipc` + Streaming-Left-Join auswerten statt `partials`-OOM und 153×/306× `replace_strict`-Rebuilds; dynamische Wildcard-/Operator-Keys isoliert auswerten statt die gesamte Spalte in `O(N²)` abzubrechen; `read_row_ids_slice_numpy` & `CancelToken` durchreichen; `eval_conditional_agg_streaming()` auf `.lazy()` umstellen und `SUMIF`-Count sparen.
+     * `recipe.py`: Optionales `memory_mode` / `custom_budget_mb` in `RecipeRunner.run()` akzeptieren, Undo-Stack nach jedem Schritt leeren (`clear_history()` / `enable_undo=False`, verhindert 5–15 GB tote Temp-Dateien), und aufeinanderfolgende `filter`/`sort`-Schritte vor Ausführung fusionieren.
 
-  #### Teilpaket 40d (P0/P1 – Operations, Out-of-Core Sort/Dedup, Editing, Auto-Fill & Jagged Repair)
-  1. **`O(N²)`- & OOM-Fallen in Editing, Auto-Fill & Jagged Repair (`_editing.py`, `_autofill.py`, `jagged_repair.py`):**
-     * `delete_cells_shift_op` & `jagged_repair.collapse`: Bei `> OVERLAY_PROMOTION_THRESHOLD` in **einem** `O(N)`-Stream-Pass in Sidecars schreiben statt alle 2 Batches volle 10M-Zeilen-Rewrites via `promote_oversized_columns()` auszulösen.
-     * `_autofill.py`: Privates mutierbares Scratch-Dict für `refs_self`-`eval_overlay` (`O(1)` statt `O(N²)`); zyklische Muster, gefilterte Serien & `fill_right_columns_op` streamen statt 10M-Dicts im RAM aufzubauen; unberührte Batches zero-copy durchreichen; `build_selection_mask` cachen & vektorisieren.
-     * `delete_visual_rows_op`: `np.bool_`-Maske statt `set[int]` + `153× np.isin` und `O(1)`-Clamp für `step_slices` *(Synergie mit Phase 39c)*.
-     * `jagged_repair.py`: DP-Memoisierung + Step-Cap + `CancelToken` in `_solve_delimiter_excess`; Byte-Cap für `RawCsvPreviewCache`; `overhang_non_empty` wiederverwenden statt redundanter 10M-Scans.
-  2. **Operations & Out-of-Core (`operations.py`, `_out_of_core.py`, `_columns.py`):**
-     * `replace_all_op`, `replace_in_selection_op`, `transform_text_op`, `compute_selection_stats_op`: Batch-Outer-Iteration gruppiert nach `ipc_path`; Lazy-Sidecar-Writer erst bei erstem Treffer + `try/except`-Cleanup bei Cancel; `sel_phys_mask` nach Range cachen.
-     * `compute_selection_stats_op` & `distinct_column_sample_op`: Bei sortierter Ansicht in physischer Batch-Reihenfolge scannen (`np.bool_`-Maske, vermeidet `O(B²)`-Thrashing); `extra_indices` via `resolve_visual_rows` statt Einzel-Seeks.
-     * `find_next_op`: `use_cache=(memory_mode != "eco")`, korrekter `best_r == 0`-Abbruch, Folgespalten auf `s.slice(0, best_r)` kürzen.
-     * `_out_of_core.py`: Bounded-RAM `eco`-Pfad für `deduplicate_key_batches_hybrid` (Hash-Partitionierung auf `TempStore`); `search_sorted`-Binärsuche & Byte-begrenzte Run-Buffer im `run_merge` *(Fan-In-Cap siehe auch Phase 39c)*; `_can_use_run_merge` nicht bei leeren Start-Batches in `eco` deaktivieren.
+  #### Teilpaket 40d (P0/P1, ~1 Tag – `O(N²)`-Eliminierung in Editing/AutoFill/Jagged, Batch-Outer-Operations & Eco-OOC-Dedup)
+  1. **Editing, Auto-Fill & Jagged Repair (`_editing.py`, `_autofill.py`, `jagged_repair.py`):**
+     * `delete_cells_shift_op` (`_editing.py`) & `collapse_cells_and_shift_left_op` (`jagged_repair.py`): Ab `> OVERLAY_PROMOTION_THRESHOLD` in **einem einzigen `O(N)`-Stream-Pass** direkt in neue Sidecars schreiben statt alle ~2 Batches volle 10M-Zeilen-Rewrites via `promote_oversized_columns()` auszulösen (und `affected_cols` nicht stale lassen!).
+     * `_autofill.py`: Privates mutierbares Scratch-Dict für `refs_self`-`eval_overlay` (`O(1)` statt `O(N²)`); zyklische Muster (`len(src_vals) > 1`), gefilterte Serien & `fill_right_columns_op` (inkl. `O(1)`-CoW-Share bei Vollspalten) streamen statt 10M-Dicts im RAM aufzubauen; unberührte Batches in `stream_fill_column_to_sidecar` zero-copy durchreichen; `build_selection_mask` zwischen Spalten cachen & via `read_row_ids_slice_numpy` vektorisieren.
+     * `delete_visual_rows_op` (`_editing.py:722-725`): `O(1)`-Clamp für `step_slices` in `_deleted_mask_for_chunk()`.
+     * `jagged_repair.py`: `CancelToken` in `_solve_delimiter_excess`, Byte-Cap (`32 MB`) für `RawCsvPreviewCache`, `overhang_non_empty` wiederverwenden statt redundanter 10M-Scans, saubere Batches im `is_full_identity`-Pfad zero-copy durchreichen.
+  2. **Operations, Eco-OOC-Dedup & Run-Merge (`operations.py`, `_out_of_core.py`, `_columns.py`):**
+     * `replace_all_op`, `replace_in_selection_op`, `transform_text_op`, `compute_selection_stats_op`: Nach `ipc_path` gruppieren und **batch-outer** iterieren; Lazy-Sidecar-Writer erst beim ersten Treffer anlegen + `try/except BaseException:`-Cleanup bereits geschriebener Sidecars; `sel_phys_mask` nach Zeilen-Range cachen; vorgebuckete `edits_by_batch` direkt nutzen statt Gesamt-Overlay-Rescan.
+     * `compute_selection_stats_op` & `distinct_column_sample_op`: Bei sortierter Ansicht in physischer Batch-Reihenfolge über `np.bool_`-Maske scannen (vermeidet `O(B²)`-Thrashing); `extra_indices` über `resolve_visual_rows` statt Einzel-Seeks; `unique().head(limit + 1)`.
+     * `find_next_op`: `use_cache=(temp_store.memory_mode != "eco")`, sofortiger `best_r == 0`-Abbruch, Folgespalten auf `s.slice(0, best_r)` kürzen.
+     * **`_out_of_core.py` (Eco-Hash-Partition-Dedup & Run-Merge):** Bounded-RAM `eco`-Pfad für `deduplicate_key_batches_hybrid` via **Hash-Partitionierung** (`pl.struct(target_ids).hash() % P` in `<= 24 MB` `TempStore`-Partitionen, pro Partition deduplizieren und über `__seq__` in Originalreihenfolge zusammenführen); im `run_merge` lineare `mask_expr.sum()` durch `search_sorted`-Binärsuche ersetzen, Run-Buffer nach Bytes begrenzen (~1–2 MB/Run), und `_can_use_run_merge` in `eco` bei `< 200` Samples nicht abschalten.
      * `_columns.py`: `sample_non_ascii_values_multi_op` mit einmaliger `live_phys_mask` + Batch-Outer-Polars-Scan.
 
-  #### Teilpaket 40e (P0/P1/P2 – UI-PageCache, Main-Thread-Entlastung, Dialoge & `i18n`)
-  1. **`PageCache` & `DebouncedPageFetcher` (`workers.py`, `table_model.py`, `table_view.py`, `main_window.py`):**
-     * Horizontale Spalten-Projektion für Page-Fetches (+ Frozen Columns + Lookahead) und hartes Byte-Cap auf `_page_cache` (verhindert 1–2 GB UI-Heap bei 200 Spalten).
-     * `DebouncedPageFetcher`: Mehrere fehlende Viewport-Pages unterstützen (behebt Blank-Half-Screen an Seitengrenzen) und eigenen `QThreadPool(maxThreadCount=2)` mit Generation-/Staleness-Guard in `run()` nutzen.
-     * `invalidate_cache()` nicht pauschal auf Page 0, sondern am aktuellen Viewport ausrichten.
-  2. **Main-Thread-Freezes beseitigen (`table_view.py`, `main_window.py`, `table_model.py`, `formulas.py`):**
-     * Disjoint Multi-Range Clear/Fill (`len(ranges) > 1`) streaming & asynchron ab `ASYNC_CELL_THRESHOLD`.
-     * `apply_memory_mode("eco")` bei aktiven RAM-Dateien asynchron ausführen; `refresh_heartbeat()` nicht auf dem Main-Thread.
-     * Row-Index-Rewrites (`insert_rows*`, `delete_selected_rows`, Phantom-Append), `merge_next_unfiltered_row_at`, `open_collapse_overlong_dialog` (`drop_empty_overhang_cols=True`), `_on_find_next` (zellbasiertes Gate), `Ctrl+Arrow` (auf sortierten Tabellen) und `preview_expression_op` (`PythonCalcDialog`) sauber asynchronisieren; Formel-Fehlerdetails in `CsvEngine` cachen statt bei jedem Zellklick die 10M-Formel neu zu berechnen *(siehe auch `copy_selection` in Phase 39c)*.
-  3. **Dialog- & Frame-Rate-Feinschliff (`dialogs/*`, `table_view.py`, `table_model.py`, `formula_bar.py`, `i18n.py`):**
-     * `ImportWizardDialog` (256-KB-Sample cachen, Debounce, `setUpdatesEnabled(False)`, keine 200× `setGeometry` pro Scroll-Pixel), `JaggedRepairDialog` (kein `ResizeToContents` auf 200-Spalten-Widget-Tabelle, inkrementelles Styling), `DateFormatDialog`/`ColumnTypeDialog` (20-Zeilen-Sample cachen + Debounce), `MojibakeRepairDialog` (alte Worker bei Toggle/Close abbrechen).
-     * Frame-Rate: Keine vollen `viewport().update()`- & `setStyleSheet("")`-Calls bei jeder Pfeiltaste; `QFont` in `headerData` cachen; `_FastVerticalHeaderView` für 200+ Spalten; `i18n.t()` ohne 5× `RLock`/unnötigen Fallback-Lookup im Englischen.
+  #### Teilpaket 40e (P0/P1/P2, ~1 Tag – UI-`PageCache`-Projektion/Byte-Cap, Main-Thread-Entlastung, Dialoge & `i18n`)
+  1. **`PageCache` (Horizontale Spalten-Projektion + Byte-Cap) & `DebouncedPageFetcher` (`workers.py`, `table_model.py`, `table_view.py`, `main_window.py`):**
+     * Sichtbares horizontales Spaltenfenster (Viewport-Spalten + Frozen Columns + `±8` Spalten Puffer) aus `SpreadsheetTableView` an `VirtualCsvTableModel` / `DebouncedPageFetcher` melden und gezielt per `col_ids` nachladen (bei horizontalem Scrollen fehlende Spalten in gecachte Pages nachmergen).
+     * Hartes Byte-Cap auf `_page_cache` (`48 MB` in `eco`, `192 MB` in `auto`/`turbo`) zusätzlich zum Page-Limit (verhindert 1–2 GB UI-Heap bei 200 Spalten).
+     * `DebouncedPageFetcher`: Kleines Set fehlender Viewport-Pages statt skalarem `_pending_page` (behebt Blank-Half-Screen an Seitengrenzen & verworfene Nachbar-Fetches nach `setData()`/`_generation`-Bump) und eigenen `QThreadPool(maxThreadCount=2)` mit Generation-/Staleness-Guard am Anfang von `_PageFetchRunnable.run()`.
+     * `invalidate_cache()` am aktuellen Viewport ausrichten statt pauschal Page 0; in `apply_snapshot_with_fill_patch()` `dataChanged` auf den gefüllten Spaltenbereich begrenzen.
+  2. **Main-Thread-Freezes beseitigen (`table_view.py`, `main_window.py`, `table_model.py`, `file_lock.py`, `formulas.py`):**
+     * Disjoint Multi-Range Clear/Fill (`len(ranges) > 1`) streaming & asynchron ab `ASYNC_CELL_THRESHOLD` (analog `selection_blocks`).
+     * `apply_memory_mode("eco")` bei aktiven RAM-Dateien asynchron ausführen; `refresh_heartbeat()` (führt seit 39 `.part` + `os.fsync()` + `os.replace()` aus!) und Lock-Checks vom Main-Thread in einen Hintergrund-Worker auslagern.
+     * Row-Index-Rewrites (`insert_rows_interactive`, `insert_rows_above_selection`, `delete_selected_rows`, Phantom-Append ab `50_000` Zeilen) anhand `max(delta_cells, snap.total_rows)` asynchronisieren; ebenso `merge_next_unfiltered_row_at`, `open_collapse_overlong_dialog` (wenn `drop_empty_overhang_cols=True`), `_on_find_next` (zellbasiertes Gate `visible_rows * target_cols >= 50_000`), `Ctrl+Arrow` (kein synchroner 4k-Main-Thread-Scan auf sortierten/`eco`-Tabellen, redundanten 2-Zeilen-Fetch entfernen) und `PythonCalcDialog` (`preview_expression_op` im 1-Thread-Pool + bei `COUNTIF`-Preview nur auf die `<= 20` Sample-Keys filtern).
+     * Formel-Fehlerdetails in `CsvEngine` neben `_formulas` cachen, sodass `get_cell_formula_error()` in `O(1)` antwortet statt bei jedem Zellklick 10M Zeilen neu zu scannen.
+  3. **Dialog-, Frame-Rate- & `i18n`-Feinschliff (`dialogs/*`, `table_view.py`, `table_model.py`, `formula_bar.py`, `i18n.py`):**
+     * `ImportWizardDialog` (256-KB-Sample cachen, 120-ms-Debounce, `setUpdatesEnabled(False)`, keine 200× `setGeometry` pro Scroll-Pixel), `JaggedRepairDialog` (kein `ResizeToContents` auf 200-Spalten-Widget-Tabelle, inkrementelles Styling), `DateFormatDialog`/`ColumnTypeDialog` (20-Zeilen-Sample cachen + 150-ms-Debounce).
+     * Frame-Rate: Keine vollen `viewport().update()`- & `setStyleSheet("")`-Calls bei jeder Pfeiltaste; `QFont` in `headerData` cachen; `_FastVerticalHeaderView` für 200+ Spalten; `Ctrl+Space`/`Shift+Space` auf reale Daten clampen; `i18n.t()` ohne 5× `RLock`/unnötigen Fallback-Lookup im Englischen & `available_languages()` cachen.
+
+* **Messbare Akzeptanzkriterien (Phase 40 insgesamt):**
+  1. **`TempStore` & I/O-Amplifikation (40a):** `TempStore.get_column_batch()` RAM-Hit `< 50 µs` auf Windows; 30-Spalten-Export in `eco` (2 Batches) verursacht genau `disk_read_count == 2` (nicht `60`); 10 Scroll-Pages innerhalb desselben gespillten `row_ids`-Batches verursachen `<= 1` Disk-Read; breite Tabellen (`> 32` Spalten) erzeugen 16er-Spaltengruppen und lesen beim Filtern einer Spalte nur deren Gruppe.
+  2. **Export & Import (40b):** UTF-8-CSV-Export erreicht im Benchmark `> 150–250 MB/s` bei 100 % byte-/dialekt-treuer Parität inkl. `sanitize_formulas`; `_file_has_strict_eol_mismatch()` respektiert `CancelToken` und scannt Gang-2-Dateien nicht doppelt; CP1252-CSVs laufen über Gang-1-PyArrow-Streaming; JSON/XML/Spreadsheet importieren in einem einzigen Pass.
+  3. **Formeln & Parser (40c):** `FormulaCompiler.try_compile('=IF(A1="x"; B1; "y")')` und `try_compile('=IFERROR(A1/B1; "")', allow_string_coercion=True)` liefern `!= None` auf `pl.String`-Spalten; `=A1+B1` & `=ROUNDUP(...)` nutzen `.lazy()`-CSE + Precompute; `dates.convert_series_date_format` (65k Batch `auto_dmy`) läuft in `< 30 ms`; `COUNTIF($A:$A; A1)` bleibt im `eco`-Modus unter Budget und löst bei einzelnen Wildcards keinen `O(N²)`-Abbruch aus; `RecipeRunner.run()` akkumuliert keine toten Undo-Temp-Dateien.
+  4. **Operations & Out-of-Core (40d):** `delete_cells_shift_op`, `jagged_repair.collapse`, `auto_fill` (`refs_self`, zyklische Muster, `fill_right`), `replace_all_op` & `transform_text_op` laufen strikt in `O(N)` mit `<= 1×` Basis-Read pro Batch und bereinigen Sidecars bei Cancel; `eco`-Deduplizierung über 1M+ hoch-kardinale Keys hält Peak-RSS sicher im `eco`-Zielrahmen (`< 750 MB`).
+  5. **UI & Threading (40e):** `PageCache` lädt bei 200 Spalten nur das sichtbare Spaltenfenster (+ Frozen + Puffer) und hält das Byte-Cap strikt ein; Seitengrenzen zeigen keinen Blank-Half-Screen; Disjoint-Multi-Range-Clear/Fill, `apply_memory_mode("eco")`, `refresh_heartbeat()` und Row-Index-Rewrites blockieren den Qt-Main-Thread nicht.
+  6. **Vertrags- & Architektur-Treue:** Keine bestehenden öffentlichen Klassen/Felder/Methodensignaturen in `types.py` oder `csv_engine.py` umbenannt; `engine/` `PySide6`-frei, `ui/` `pyarrow`-frei, `locales/de.json` und `locales/en.json` 1:1 synchron; `uv run ruff check .`, `uv run mypy` und `uv run pytest` komplett grün.
+
+#### Copy-Paste-Prompt für Phase 40a (TempStore, Lock-Entkopplung, Row-ID-Cache, 16er-Spaltengruppen & Overlay)
+```text
+Kontext: Lies zuerst `AGENTS.md`, `IMPLEMENTATION_PLAN.md` (Abschnitt 5, Phase 40 – Architektur-Entscheidungen & Teilpaket 40a), optional `docs/phase40_performance_audit.md` (Abschnitt `## 40a` für Root-Causes & Messwerte) sowie `src/csv_editor/engine/temp_store.py`, `src/csv_editor/engine/exporter.py`, `src/csv_editor/engine/_arrow_utils.py`, `src/csv_editor/engine/csv_engine.py`, `src/csv_editor/engine/overlay.py`, `src/csv_editor/engine/importer.py`, `src/csv_editor/engine/operations.py`, `src/csv_editor/engine/_autofill.py` und `src/csv_editor/engine/_out_of_core.py`.
+WICHTIG: Benenne KEINE bestehenden öffentlichen Klassen, Felder oder Methodensignaturen in `types.py` oder `csv_engine.py` um! Halte `engine/` `PySide6`-frei und `locales/de.json` + `en.json` 1:1 synchron.
+
+Aufgabe – Implementiere Teilpaket 40a (Speicherschicht- & I/O-Fundament):
+
+1. `TempStore` (`temp_store.py`):
+   - Vermeide wiederholte Win32-`path.resolve()`-Syscalls auf kanonischen `next_path()`-Pfaden über einen gepflegten `_resolved_cache` / Fast-Path (Cache-Bereinigung in `remove_file`, `release_unreferenced`, `close_all`).
+   - Ergänze `get_columns_batch(path, batch_idx, col_names, *, use_cache=True) -> list[pa.Array]`, das pro `(path, batch_idx)` genau einmal liest/LZ4-dekomprimiert (mit sauberer `_io_lock`-Synchronisation), und stelle `exporter.py` (`read_columns_as_polars_frame`, `read_columns_for_physical_ids`) sowie `operations.py`/`_autofill.py` darauf um.
+   - Mache `get_memory_status()` non-blocking, entkopple `_spill_in_memory_file_locked()` zweistufig vom globalen `_lock`, rufe nach Spills/Evictions `pa.default_memory_pool().release_unused()` auf, und ersetze das globale `_active_reader_ops`/5-s-Drain durch per-file Refcounting (ohne Stalling von `CsvEngine._lock` in `_gc_temp_store()` und ohne `RuntimeError` nach `MAX_OPEN_READERS`-Eviction).
+
+2. Row-ID-Caching & NumPy-Indexing (`exporter.py`, `_arrow_utils.py`, `temp_store.py`):
+   - Cache `batch0_rows` lazy auf `ManagedIpcReader`; leite `read_row_ids_slice()` & `read_row_ids_slice_numpy()` über den `TempStore`-Block-Cache (`get_column_batch(..., "row_id")`); stelle `resolve_visual_rows()` auf NumPy-Indexing um.
+
+3. 16-Spalten-Gruppen, koordinierte Budgets & Overlay (`importer.py`, `temp_store.py`, `_out_of_core.py`, `overlay.py`, `_arrow_utils.py`):
+   - Speichere Basis-Tabellen ab `num_cols > 32` in Gang-1 und Gang-2 automatisch in 16-Spalten-Gruppen (bestehender `ColumnRef`-Vertrag bleibt unverändert, inkl. sauberem Abort/Widening nur der betroffenen Gruppe).
+   - Koordiniere `POLARS_OOC_MEMORY_BUDGET_MB` & `compute_ooc_key_budget_bytes` konservativ gegen `TempStore` (Read-Cache vorab evicten).
+   - Ergänze ein globales Gesamt-Overlay-Zelllimit (`200k` eco / `1M` auto+turbo), vektorisiere `promote_overlay_column()` via Polars `Series.scatter` / `pc.cast` statt `to_pylist()`, und stelle `drop_formulas_for_edits()` auf CoW um.
+
+4. Schreibe gezielte Performance-/Regressions-Tests (u. a. `disk_read_count == num_batches` beim 30-Spalten-Eco-Export, `<= 1` Disk-Read für 10 Scroll-Pages im selben `row_ids`-Batch, 16er-Spaltengruppen ab >32 Spalten, RAM-Hit-Latenz, per-file Reader-Refcounting) und führe `ruff check .`, `mypy` und `pytest` grün aus.
+```
+
+#### Copy-Paste-Prompt für Phase 40b (Polars-CSV-Export, Sort-Spill-Export, CSV-Import/CP1252/EOL & JSON/XML/Spreadsheet)
+```text
+Kontext: Lies zuerst `AGENTS.md`, `IMPLEMENTATION_PLAN.md` (Abschnitt 5, Phase 40 – Architektur-Entscheidungen & Teilpaket 40b), optional `docs/phase40_performance_audit.md` (Abschnitt `## 40b` für Root-Causes & Messwerte) sowie `src/csv_editor/engine/exporter.py`, `src/csv_editor/engine/importer.py`, `src/csv_editor/engine/sniffer.py`, `src/csv_editor/engine/importers/json_importer.py`, `src/csv_editor/engine/importers/xml_importer.py` und `src/csv_editor/engine/importers/spreadsheet.py`.
+WICHTIG: Keine bestehenden öffentlichen Signaturen brechen; atomarer Export (`.part` + `fsync` + `os.replace`), Windows-`csv.field_size_limit`, `sanitize_formulas: bool = False` und `errors="replace"` beim CSV-Import strikt beibehalten!
+
+Aufgabe – Implementiere Teilpaket 40b (Export- & Import-Pipelines):
+
+1. CSV-Export (`exporter.py`):
+   - Implementiere den schnellen Polars/Rust-`write_csv()`-Fast-Path (auf Basis von `read_columns_as_polars_frame(..., use_cache=False)` + `read_row_ids_slice_numpy()` + `buffering=4 * 1024 * 1024`, inkl. vektorisiertem `sanitize_formulas=True` und `codecs.getincrementalencoder` für Nicht-UTF-8 unter Erhalt von `ExportEncodingError`).
+   - Optimiere den `quote_char=None`-Fallback (`4 MB` Buffer, `zip(*ordered_cols)`, ohne Python-`_format_csv_cell` wenn `not sanitize_formulas`).
+   - Schütze sortierte/nicht-kontiguierliche Multi-GB-Spill-Exporte gegen `O(B²)`-Batch-Thrashing via gebucketete sequenzielle Passes (bzw. Polars OOC `scan_ipc` + `sink_csv` im Clean-UTF-8-Fall ohne Overlay).
+
+2. CSV-Import & Sniffer (`importer.py`, `sniffer.py`):
+   - Entschärfe `_file_has_strict_eol_mismatch()` (`CancelToken` durchreichen, `str.find()`-Sprünge statt Zeichen-für-Zeichen-Schleife, Ergebnis für Gang-2 cachen ohne doppelten Vollscan).
+   - Gang-1: Überspringe Multiline-Regex-Scans bei `newlines_in_values=False`/`quote_char=None`, sonst SIMD-Precheck + `len_bytes > 100`-Filter; schreibe PyArrow-Backend (`all_as_text=True`, `not trim_whitespace`) direkt ohne Polars-Triple-Copy; bündle `pending_dfs` vor `pl.concat`.
+   - Gang-2 / CP1252: Ergänze einen Streaming-UTF-8-Transcoding-Wrapper (`io.RawIOBase` + `memoryview`-Cursor) vor `pa_csv.open_csv` für saubere CP1252/Latin-1/ISO-8859-15-Dateien; leere `batch_rows` sofort nach `_rows_to_columns()`; vektorisiere Gang-2-Numeric-Overrides; begrenze `_read_fast_import_first_row()` auf 4 MB + `CancelToken`.
+   - `sniffer.py`: Ersetze die Zeichen-für-Zeichen-Loops in `advance_quote_state()` & `_parse_csv_record()` durch `str.find()`; nutze `raw[:65_536]` für `cn_from_bytes`.
+
+3. JSON-, XML- & Spreadsheet-Importer (`importers/*`):
+   - Setze `buffer_size=256 * 1024` auf `io.BufferedReader` (`json_importer.py`, `xml_importer.py`), `_READ_CHUNK = 256 * 1024` in `xml_importer.py` und kopierfreies `readinto()` via `memoryview`; prüfe `Decimal`-Overhead bei `ijson(..., use_float=False)` ohne Präzisionsverlust für >`2^53`-Ints.
+   - Stelle JSON & XML auf Single-Pass-Streaming mit dynamischen Overhang-Sidecars um (optional `pl.scan_ndjson` für flaches NDJSON); entferne `children = list(cur)` und überflüssige `_format_tag`-Aufrufe in `xml_importer.py` und prüfe `cancel` alle 4.096 End-Events.
+   - Entferne den `_scan_extent`-Zweitpass in `spreadsheet.py` (Single-Pass-Streaming) und straffe den 2-MB-Regex-Fallback in `_validate_zip_spreadsheet_safety()`.
+
+4. Schreibe gezielte Paritäts-, Cancel- und Performance-Tests (inkl. UTF-8/CP1252/strict-encoding/sanitize Export-Parität, sortierter Spill-Export, CP1252-Gang-1, JSON/XML/XLSX-Single-Pass) und führe `ruff check .`, `mypy` und `pytest` grün aus.
+```
+
+#### Copy-Paste-Prompt für Phase 40c (Formel-Compiler CSE/Staging, IF/IFERROR, Short-Circuit-Datum, Numbers, Mojibake, COUNTIF & Rezepte)
+```text
+Kontext: Lies zuerst `AGENTS.md`, `IMPLEMENTATION_PLAN.md` (Abschnitt 5, Phase 40 – Architektur-Entscheidungen & Teilpaket 40c), optional `docs/phase40_performance_audit.md` (Abschnitt `## 40c` für Root-Causes & Messwerte) sowie `src/csv_editor/engine/formulas.py`, `src/csv_editor/engine/_formula_agg.py`, `src/csv_editor/engine/_formula_dates.py`, `src/csv_editor/engine/calc_parser.py`, `src/csv_editor/engine/dates.py`, `src/csv_editor/engine/numbers.py`, `src/csv_editor/engine/mojibake.py`, `src/csv_editor/engine/recipe.py` und `src/csv_editor/engine/_autofill.py`.
+WICHTIG: Keine bestehenden öffentlichen Signaturen brechen; 100 % Calc-Formelparität, >53-/64-Bit-ID-Schutz, Sandbox-Sicherheit (Phase 39a) und `engine/` `PySide6`-frei beibehalten!
+
+Aufgabe – Implementiere Teilpaket 40c (Formeln, Parser, Mojibake & Rezepte):
+
+1. `FormulaCompiler`, `eval_batch_polars_series` & `calc_parser.py`:
+   - Stelle `eval_batch_polars_series()` auf `df.lazy().select(...).collect()` um (Polars-CSE) und erweitere `CompiledFormula` um `precompute`-Staging (referenzierte String-Spalten nur 1× pro Batch parsen).
+   - Repariere `IF`/`IFERROR`/`IFS`: `"any"` + `"str"` immer als `pl.String` vektorisieren; gemischtes `"num"` + `"str"` (z. B. `=IFERROR(A1/B1; "")`) via `allow_string_coercion=True` im Bulk-/Sidecar-Modus (`apply_expression_column_op` & großes Sidecar-`auto_fill`) als `pl.String` kompilieren, während kleine Overlay-Einzelzellen exakte gemischte Python-Typen behalten. Vektorisiere `COUNTA` & Same-Row-Ranges in `AND`/`OR`.
+   - Härte den Row-by-Row-Fallback (`@lru_cache(1024)` auf `tokenize_calc_formula`/`parse_calc_formula`, Batch-Spalten-Preload statt `_read_single_cell`, `cancel` alle 1.024 Zeilen); stelle `_aggregate_range()` & `_iter_range_values()` auf vektorisiertes Polars-Streaming um; memoisiere absolute Bereichsaggregate in `try_compile`.
+   - Optimiere `only_visible=True` (leere Batches zero-copy überspringen, `pl.when(sub_mask)` statt `.to_list()`, `np.flatnonzero` für `INSERTED_ROW_BIT`) und `mode="python"` (AST-Projection-Pushdown + keine 2 Dict-Allokationen pro Zeile).
+
+2. Adaptives Short-Circuit-Datumsparsing, `numbers.py` & `mojibake.py`:
+   - Baue in `dates.py` & `_formula_dates.py` adaptives Short-Circuit-Parsing (Format-Cache pro Batch, nur verbleibende Null-Zeilen an Folgekandidaten weiterreichen, Zeit-Formate & Zeit-Regexes ohne `:` überspringen).
+   - Stage `numbers.py` (`apply_column_type_conversion_op`) über `.lazy()`/`.with_columns`, halte `keep_text` vektorisiert via `safe_series_to_sidecar_batch()`, nutze `use_cache=False`, und vermeide redundante `pc.min_max`-Zweitscans.
+   - Überspringe in `mojibake.py` reine ASCII-Batches zero-copy per Polars-Regex (`use_cache=False`), repariere nur Treffer-Indizes mit bounded Memoisierung und schreibe per `Series.scatter` zurück.
+
+3. `COUNTIF`/`SUMIF`/`AVERAGEIF` & `RecipeRunner` (`_formula_agg.py`, `recipe.py`):
+   - Füge in `_formula_agg.py` bei hoher Kardinalität einen OOC-Streaming-Left-Join über `TempStore` + `scan_ipc` ein (verhindert `partials`-OOM & 153×/306× `replace_strict`-Rebuilds), behandle dynamische Wildcard-/Operator-Keys isoliert statt `O(N²)`-Abbruch, nutze `read_row_ids_slice_numpy`, `.lazy()` und `CancelToken`.
+   - Erlaube optionales `memory_mode`/`custom_budget_mb` in `RecipeRunner.run()`, gib die Undo-History nach jedem Schritt frei (`enable_undo=False` / `clear_history()`), und fusioniere aufeinanderfolgende `filter`/`sort`-Schritte.
+
+4. Schreibe gezielte Regressions- & Speed-Tests (inkl. `=IF(A1="x"; B1; "y")` & `=IFERROR(A1/B1; "")` kompiliert `!= None`, kleine Overlay-Typ-Parität, `dates.py` Short-Circuit < 30 ms / 65k Batch, High-Cardinality-`COUNTIF`, Recipe-History-Cleanup) und führe `ruff check .`, `mypy` und `pytest` grün aus.
+```
+
+#### Copy-Paste-Prompt für Phase 40d (O(N²)-Eliminierung in Editing/AutoFill/Jagged, Batch-Outer-Operations & Eco-Hash-Partition-Dedup)
+```text
+Kontext: Lies zuerst `AGENTS.md`, `IMPLEMENTATION_PLAN.md` (Abschnitt 5, Phase 40 – Architektur-Entscheidungen & Teilpaket 40d), optional `docs/phase40_performance_audit.md` (Abschnitt `## 40d` für Root-Causes & Messwerte) sowie `src/csv_editor/engine/_editing.py`, `src/csv_editor/engine/_autofill.py`, `src/csv_editor/engine/jagged_repair.py`, `src/csv_editor/engine/operations.py`, `src/csv_editor/engine/_out_of_core.py` und `src/csv_editor/engine/_columns.py`.
+WICHTIG: Keine bestehenden öffentlichen Signaturen brechen; `engine/` `PySide6`-frei, deterministisches TempStore-Cleanup bei Cancel/Fehler und strikte 8-GB-`eco`-RSS-Sicherheit einhalten!
+
+Aufgabe – Implementiere Teilpaket 40d (O(N²)-Fixes, Batch-Outer-Operations & Eco-OOC):
+
+1. Editing, Auto-Fill & Jagged Repair (`_editing.py`, `_autofill.py`, `jagged_repair.py`):
+   - Stelle `delete_cells_shift_op` (`_editing.py`) und `collapse_cells_and_shift_left_op` (`jagged_repair.py`) ab `> OVERLAY_PROMOTION_THRESHOLD` auf einen einzigen `O(N)`-Sidecar-Stream-Pass um (kein wiederholtes `promote_oversized_columns()` alle 2 Batches; `affected_cols` aktuell halten).
+   - Fixe in `_autofill.py` die `O(N²)`-`eval_overlay.with_edits()`-Kopie bei `refs_self` über ein privates mutierbares Scratch-Dict, streame zyklische Muster (`len(src_vals) > 1`), gefilterte Serien & `fill_right_columns_op` (inkl. `O(1)`-CoW-Share bei Vollspalten), reiche unberührte Batches in `stream_fill_column_to_sidecar` zero-copy durch, und cache + vektorisiere `build_selection_mask`.
+   - Ergänze `O(1)`-Clamp für `step_slices` in `delete_visual_rows_op` (`_editing.py`), `CancelToken` in `_solve_delimiter_excess`, `32 MB` Byte-Cap für `RawCsvPreviewCache`, `overhang_non_empty`-Reuse & zero-copy Pass-Through sauberer Batches in `jagged_repair.py`.
+
+2. Operations & Out-of-Core (`operations.py`, `_out_of_core.py`, `_columns.py`):
+   - Stelle `replace_all_op`, `replace_in_selection_op`, `transform_text_op` und `compute_selection_stats_op` auf Batch-Outer-Iteration gruppiert nach `ipc_path` um; öffne Sidecar-Writer erst beim ersten Treffer + `try/except BaseException:`-Cleanup bei Cancel; cache `sel_phys_mask` nach Zeilen-Range; nutze `edits_by_batch` direkt.
+   - Scanne in `compute_selection_stats_op` und `distinct_column_sample_op` bei sortierter Ansicht in physischer Batch-Reihenfolge (`np.bool_`-Maske), nutze `resolve_visual_rows` für `extra_indices` und `unique().head(limit + 1)`.
+   - Fixe `find_next_op` (`use_cache=(memory_mode != "eco")`, sofortiger `best_r == 0`-Abbruch, `s.slice(0, best_r)` für Folgespalten).
+   - Implementiere in `_out_of_core.py` den bounded-RAM `eco`-Pfad für `deduplicate_key_batches_hybrid` via **Hash-Partitionierung** (`<= 24 MB` `TempStore`-Partitionen mit exaktem `__seq__`-Reihenfolge-Erhalt für `keep="first"/"last"`), ersetze im `run_merge` lineare `mask_expr.sum()` durch `search_sorted`-Binärsuche, begrenze Run-Buffer nach Bytes (~1–2 MB/Run), und deaktiviere `_can_use_run_merge` in `eco` nicht bei `< 200` Samples.
+   - Optimiere `sample_non_ascii_values_multi_op` (`_columns.py`) mit einmaliger `live_phys_mask` + Batch-Outer-Polars-Scan.
+
+3. Schreibe gezielte Regressions-, Cancel-Cleanup- und Skalierungstests (inkl. Eco-Hash-Partition-Dedup mit `first`/`last`-Reihenfolge, `delete_cells_shift` & `refs_self`-AutoFill ohne `O(N²)`, `replace_all` ohne Wegwerf-Sidecars) und führe `ruff check .`, `mypy` und `pytest` grün aus.
+```
+
+#### Copy-Paste-Prompt für Phase 40e (UI-PageCache Spalten-Projektion & Byte-Cap, Main-Thread-Entlastung, Dialoge & i18n)
+```text
+Kontext: Lies zuerst `AGENTS.md`, `IMPLEMENTATION_PLAN.md` (Abschnitt 5, Phase 40 – Architektur-Entscheidungen & Teilpaket 40e), optional `docs/phase40_performance_audit.md` (Abschnitt `## 40e` für Root-Causes & Messwerte) sowie `src/csv_editor/ui/workers.py`, `src/csv_editor/ui/table_model.py`, `src/csv_editor/ui/table_view.py`, `src/csv_editor/ui/main_window.py`, `src/csv_editor/ui/formula_bar.py`, `src/csv_editor/ui/dialogs/`, `src/csv_editor/engine/csv_engine.py`, `src/csv_editor/engine/file_lock.py` und `src/csv_editor/i18n.py`.
+WICHTIG: Keine bestehenden öffentlichen Signaturen brechen; `ui/` bleibt 100 % `pyarrow`-/`polars`-frei; `VirtualCsvTableModel.data()` führt niemals I/O oder blockierende Locks auf dem Main-Thread aus; `locales/de.json` + `en.json` 1:1 synchron halten.
+
+Aufgabe – Implementiere Teilpaket 40e (UI-Performance, PageCache & Main-Thread-Responsiveness):
+
+1. `PageCache` & `DebouncedPageFetcher` (`workers.py`, `table_model.py`, `table_view.py`, `main_window.py`):
+   - Implementiere horizontale Spalten-Projektion für Viewport-Page-Fetches (sichtbare Spalten + Frozen Columns + `±8` Spalten Puffer; beim horizontalen Scrollen fehlende Spalten in gecachte Pages nachmergen) und ein hartes Byte-Cap (`48 MB` `eco` / `192 MB` `auto`/`turbo`) zusätzlich zum Page-Limit.
+   - Erweitere `DebouncedPageFetcher` auf ein Set fehlender Viewport-Pages (behebt Blank-Half-Screen an Seitengrenzen & verworfene Nachbar-Fetches nach `setData()`), nutze einen eigenen `QThreadPool(maxThreadCount=2)` und prüfe Generation/Staleness am Anfang von `_PageFetchRunnable.run()`.
+   - Richte `invalidate_cache()` am aktuellen Viewport aus (nicht pauschal Page 0) und begrenze `dataChanged` in `apply_snapshot_with_fill_patch()` auf den gefüllten Spaltenbereich.
+
+2. Main-Thread-Freezes beseitigen (`table_view.py`, `main_window.py`, `table_model.py`, `file_lock.py`, `csv_engine.py`):
+   - Führe Disjoint-Multi-Range-Clear/Fill (`len(ranges) > 1`) ab `ASYNC_CELL_THRESHOLD` streaming & asynchron aus.
+   - Führe `apply_memory_mode("eco")` bei aktiven RAM-Dateien asynchron aus und lagere `refresh_heartbeat()` (`.part` + `os.fsync()`) sowie Lock-Disk-Checks vom Main-Thread in einen Hintergrund-Worker aus.
+   - Asynchronisiere Row-Index-Rewrites (`insert_rows_interactive`, `insert_rows_above_selection`, `delete_selected_rows`, Phantom-Append ab `50_000` Zeilen) anhand `max(delta_cells, snap.total_rows)`, `merge_next_unfiltered_row_at`, `open_collapse_overlong_dialog` (`drop_empty_overhang_cols=True`), `_on_find_next` (zellbasiert `>= 50_000`), `Ctrl+Arrow` (kein synchroner 4k-Main-Thread-Scan auf sortierten/`eco`-Tabellen, redundanten 2-Zeilen-Fetch entfernen) und `PythonCalcDialog` (`preview_expression_op` im 1-Thread-Pool + bei `COUNTIF`-Preview nur `<= 20` Sample-Keys).
+   - Cache Formel-Fehlerdetails neben `_formulas` in `CsvEngine`, sodass `get_cell_formula_error()` in `O(1)` antwortet.
+
+3. Dialoge, Frame-Rate & `i18n` (`dialogs/*`, `table_view.py`, `table_model.py`, `formula_bar.py`, `i18n.py`):
+   - Optimiere `ImportWizardDialog` (256-KB-Sample cachen, 120-ms-Debounce, `setUpdatesEnabled(False)`, keine 200× `setGeometry` pro Scroll-Pixel), `JaggedRepairDialog` (kein `ResizeToContents` auf 200-Spalten-Widget-Tabelle, inkrementelles Styling), `DateFormatDialog` & `ColumnTypeDialog` (20-Zeilen-Sample cachen + 150-ms-Debounce).
+   - Beseitige volle `viewport().update()`- & `setStyleSheet("")`-Calls bei jeder Pfeiltaste; cache `QFont` in `headerData()`; ergänze `_FastVerticalHeaderView` für 200+ Spalten; clampe `Ctrl+Space`/`Shift+Space` auf reale Daten; optimiere `i18n.t()` (gecachte Kataloge, kein 5× `RLock`/unnötiger Fallback-Lookup im Englischen) und cache `available_languages()`.
+
+4. Schreibe gezielte `pytest-qt`- & Engine-Tests (u. a. PageCache-Spaltenprojektion + Byte-Cap, Seitengrenzen-Fetch ohne Blank-Half-Screen, Disjoint-Multi-Range-Clear async, O(1)-Formelfehler-Cache, `i18n`-Lookup) und führe `ruff check .`, `mypy` und `pytest` grün aus.
+```
+
 

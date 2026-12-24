@@ -1991,6 +1991,14 @@ class SpreadsheetTableView(QTableView):
 
     def copy_selection(self) -> bool:
         """Copy selected cells as RFC-4180 TSV to the system clipboard."""
+        return self._copy_selection_impl(on_copied=None)
+
+    def _copy_selection_impl(
+        self,
+        *,
+        on_copied: Callable[[TableSnapshot], None] | None = None,
+    ) -> bool:
+        """Copy selected cells as RFC-4180 TSV and invoke `on_copied(snap)` after completion."""
         engine = self._get_engine()
         model = self._get_virtual_model()
         if engine is None or model is None or model.snapshot is None:
@@ -2087,26 +2095,37 @@ class SpreadsheetTableView(QTableView):
             if clipboard is not None:
                 clipboard.setText(text)
 
+        def _finish_copy(text: str) -> None:
+            _set_clip(text)
+            if on_copied is not None:
+                on_copied(snap)
+
         if est_cells > 50_000 and self._task_runner is not None:
             self._task_runner(
                 t("table.copy_async_title"),
                 t("table.copy_async_msg", count=row_count),
                 lambda cancel, progress: _build_tsv(cancel=cancel, progress=progress),
-                lambda text: _set_clip(str(text)),
+                lambda text: _finish_copy(str(text)),
             )
             return True
 
-        _set_clip(_build_tsv())
+        _finish_copy(_build_tsv())
         return True
 
     def cut_selection(self) -> bool:
-        """Copy selection as RFC-4180 TSV and clear the selected cells."""
+        """Copy selection as RFC-4180 TSV and clear the selected cells after copy completes."""
         if self._is_read_only():
             return False
-        if not self.copy_selection():
-            return False
-        self.clear_selection()
-        return True
+
+        def _clear_if_unchanged(copied_snap: TableSnapshot) -> None:
+            if self._is_read_only():
+                return
+            cur_model = self._get_virtual_model()
+            if cur_model is None or cur_model.snapshot is not copied_snap:
+                return
+            self.clear_selection()
+
+        return self._copy_selection_impl(on_copied=_clear_if_unchanged)
 
     def paste_from_clipboard(self) -> bool:
         """Paste RFC-4180 TSV text from clipboard starting at the current cell."""

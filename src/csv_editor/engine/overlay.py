@@ -16,6 +16,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import polars as pl
 import pyarrow as pa
 import pyarrow.compute as pc
 
@@ -33,10 +34,20 @@ from csv_editor.engine.types import (
     OVERLAY_PROMOTION_THRESHOLD,
     CancelToken,
     ColumnRef,
+    MemoryMode,
     ProgressCallback,
     noop_progress,
 )
 from csv_editor.i18n import t
+
+# Global total dirty-cell cap across ALL columns to bound RAM on wide (50-200 col) tables.
+GLOBAL_OVERLAY_LIMIT_ECO: int = 200_000
+GLOBAL_OVERLAY_LIMIT_AUTO: int = 1_000_000
+
+
+def global_overlay_limit_for_mode(memory_mode: MemoryMode) -> int:
+    """Return the global total overlay cell limit for the active memory profile."""
+    return GLOBAL_OVERLAY_LIMIT_ECO if memory_mode == "eco" else GLOBAL_OVERLAY_LIMIT_AUTO
 
 
 class EditOverlay(Mapping[str, Mapping[int, Any]]):
@@ -108,15 +119,40 @@ class EditOverlay(Mapping[str, Mapping[int, Any]]):
         self,
         threshold: int = OVERLAY_PROMOTION_THRESHOLD,
         physical_row_count: int | None = None,
+        *,
+        global_threshold: int | None = None,
     ) -> list[str]:
-        """Return `col_id`s whose promotable overlay entry count exceeds `threshold`."""
+        """Return `col_id`s exceeding per-column `threshold` or global `global_threshold`."""
         result: list[str] = []
+        remaining_promotable: list[tuple[int, str]] = []
+        remaining_total = 0
+
         for col_id, col_map in self._data.items():
-            if physical_row_count is not None:
-                if self.physical_edit_count(col_id, physical_row_count) > threshold:
-                    result.append(col_id)
-            elif len(col_map) > threshold:
+            promotable = (
+                self.physical_edit_count(col_id, physical_row_count)
+                if physical_row_count is not None
+                else len(col_map)
+            )
+            if promotable > threshold:
                 result.append(col_id)
+                remaining_total += len(col_map) - promotable
+            else:
+                remaining_total += len(col_map)
+                if promotable > 0:
+                    remaining_promotable.append((promotable, col_id))
+
+        if (
+            global_threshold is not None
+            and remaining_total > global_threshold
+            and remaining_promotable
+        ):
+            remaining_promotable.sort(key=lambda pair: pair[0], reverse=True)
+            for promotable, col_id in remaining_promotable:
+                if remaining_total <= global_threshold:
+                    break
+                result.append(col_id)
+                remaining_total -= promotable
+
         return result
 
     def with_edits(self, edits_by_col: Mapping[str, Mapping[int, Any]]) -> EditOverlay:
@@ -176,6 +212,75 @@ _resolve_target_arrow_type = resolve_target_arrow_type
 _coerce_for_arrow = coerce_for_arrow
 
 
+def _cast_arrow_array_for_promotion(
+    src_col: pa.Array,
+    target_arrow_type: pa.DataType,
+) -> pa.Array:
+    """Vectorized Arrow/Polars cast preserving exact Python string parity (`True`/`2.0`)."""
+    if src_col.type == target_arrow_type:
+        return src_col
+    if pa.types.is_large_string(target_arrow_type) or pa.types.is_string(target_arrow_type):
+        if pa.types.is_boolean(src_col.type):
+            return pc.if_else(
+                src_col,
+                pa.scalar("True", type=target_arrow_type),
+                pa.scalar("False", type=target_arrow_type),
+            )
+        if pa.types.is_floating(src_col.type):
+            s_flt = pl.from_arrow(src_col)
+            if isinstance(s_flt, pl.Series):
+                casted = s_flt.cast(pl.String, strict=False).to_arrow()
+                if isinstance(casted, pa.ChunkedArray):
+                    casted = casted.combine_chunks()
+                if casted.type != target_arrow_type:
+                    casted = pc.cast(casted, target_arrow_type)
+                return casted
+        return pc.cast(src_col, target_arrow_type)
+    return pc.cast(src_col, target_arrow_type)
+
+
+def _scatter_batch_edits(
+    base_arr: pa.Array | None,
+    expected_rows: int,
+    batch_edits: list[tuple[int, Any]] | None,
+    physical_name: str,
+    target_arrow_type: pa.DataType,
+    target_pl_dtype: pl.DataType,
+) -> pa.Array:
+    """Apply sparse batch edits to an Arrow array via Polars `Series.scatter` (no `to_pylist`)."""
+    valid_offs: list[int] = []
+    valid_vals: list[Any] = []
+    if batch_edits:
+        for off, val in batch_edits:
+            if 0 <= off < expected_rows:
+                valid_offs.append(off)
+                valid_vals.append(_coerce_for_arrow(val, target_arrow_type))
+
+    if not valid_offs:
+        if base_arr is not None:
+            return base_arr
+        return pa.nulls(expected_rows, type=target_arrow_type)
+
+    if base_arr is not None:
+        base_s = pl.from_arrow(base_arr)
+        if not isinstance(base_s, pl.Series):
+            base_s = pl.repeat(None, expected_rows, dtype=target_pl_dtype, eager=True)
+        elif base_s.dtype != target_pl_dtype:
+            base_s = base_s.cast(target_pl_dtype, strict=False)
+        target_s = base_s.clone()
+    else:
+        target_s = pl.repeat(None, expected_rows, dtype=target_pl_dtype, eager=True)
+
+    patch = pl.Series(physical_name, valid_vals, dtype=target_pl_dtype)
+    scattered = target_s.scatter(valid_offs, patch)
+    arr = scattered.to_arrow()
+    if isinstance(arr, pa.ChunkedArray):
+        arr = arr.combine_chunks()
+    if arr.type != target_arrow_type:
+        arr = pc.cast(arr, target_arrow_type)
+    return arr
+
+
 def promote_overlay_column(
     col_ref: ColumnRef,
     physical_row_count: int,
@@ -187,8 +292,8 @@ def promote_overlay_column(
 ) -> tuple[ColumnRef, EditOverlay]:
     """Materialize a column's physical-row overlay edits into a new Arrow IPC sidecar file.
 
-    Streams in fixed `batch_size` (65,536) RecordBatches with bounded memory and clears
-    all promoted physical-row entries from the returned `EditOverlay`.
+    Streams in fixed `batch_size` (65,536) RecordBatches with bounded memory using vectorized
+    `pc.cast` and Polars `Series.scatter`, clearing all promoted physical-row entries.
     """
     col_edits = overlay.get(col_ref.col_id)
     if not col_edits or physical_row_count <= 0:
@@ -215,6 +320,8 @@ def promote_overlay_column(
         (val for bucket in edits_by_batch.values() for _, val in bucket),
     )
 
+    use_batch_cache = temp_store.memory_mode != "eco"
+
     # Guard against Int64 -> Float64 precision loss for existing >53-bit IDs in IPC column
     if (
         pa.types.is_int64(base_arrow_type)
@@ -226,7 +333,7 @@ def promote_overlay_column(
             if cancel is not None:
                 cancel.raise_if_cancelled()
             p_arr = temp_store.get_column_batch(
-                col_ref.ipc_path, pb_idx, col_ref.physical_name
+                col_ref.ipc_path, pb_idx, col_ref.physical_name, use_cache=use_batch_cache
             )
             if pa.types.is_int64(p_arr.type) and len(p_arr) > 0:
                 mm = pc.min_max(p_arr).as_py()
@@ -242,6 +349,7 @@ def promote_overlay_column(
     if pa.types.is_string(target_arrow_type):
         target_arrow_type = pa.large_string()
 
+    target_pl_dtype = _arrow_to_polars_type(target_arrow_type)
     physical_name = col_ref.physical_name or col_ref.col_id
     schema = pa.schema([pa.field(physical_name, target_arrow_type)])
     sidecar_path: Path = temp_store.next_path(prefix="sidecar", suffix=".arrow")
@@ -273,45 +381,32 @@ def promote_overlay_column(
                 and b_idx < src_reader.num_record_batches
             ):
                 src_col = temp_store.get_column_batch(
-                    col_ref.ipc_path, b_idx, col_ref.physical_name
+                    col_ref.ipc_path, b_idx, col_ref.physical_name, use_cache=use_batch_cache
                 )
                 if len(src_col) > expected_rows:
                     src_col = src_col.slice(0, expected_rows)
-                if (
-                    not batch_edits
-                    and (
-                        src_col.type == target_arrow_type
-                        or (
-                            pa.types.is_large_string(target_arrow_type)
-                            and pa.types.is_string(src_col.type)
-                        )
+                elif len(src_col) < expected_rows:
+                    src_col = pa.concat_arrays(
+                        [src_col, pa.nulls(expected_rows - len(src_col), type=src_col.type)]
                     )
-                    and len(src_col) == expected_rows
-                ):
-                    arr = (
-                        pc.cast(src_col, pa.large_string())
-                        if pa.types.is_large_string(target_arrow_type)
-                        and pa.types.is_string(src_col.type)
-                        else src_col
-                    )
-                else:
-                    values = src_col.to_pylist()
-                    if len(values) < expected_rows:
-                        values.extend([None] * (expected_rows - len(values)))
-                    if src_col.type != target_arrow_type:
-                        values = [_coerce_for_arrow(v, target_arrow_type) for v in values]
-                    if batch_edits:
-                        for off, val in batch_edits:
-                            if 0 <= off < expected_rows:
-                                values[off] = _coerce_for_arrow(val, target_arrow_type)
-                    arr = pa.array(values, type=target_arrow_type)
+                casted = _cast_arrow_array_for_promotion(src_col, target_arrow_type)
+                arr = _scatter_batch_edits(
+                    casted,
+                    expected_rows,
+                    batch_edits,
+                    physical_name,
+                    target_arrow_type,
+                    target_pl_dtype,
+                )
             else:
-                values = [None] * expected_rows
-                if batch_edits:
-                    for off, val in batch_edits:
-                        if 0 <= off < expected_rows:
-                            values[off] = _coerce_for_arrow(val, target_arrow_type)
-                arr = pa.array(values, type=target_arrow_type)
+                arr = _scatter_batch_edits(
+                    None,
+                    expected_rows,
+                    batch_edits,
+                    physical_name,
+                    target_arrow_type,
+                    target_pl_dtype,
+                )
 
             writer.write_batch(pa.RecordBatch.from_arrays([arr], schema=schema))
             pct = min(99, int(((b_idx + 1) * 100) // max(num_batches, 1)))
@@ -321,7 +416,7 @@ def promote_overlay_column(
         col_ref,
         ipc_path=sidecar_path,
         physical_name=physical_name,
-        dtype=_arrow_to_polars_type(target_arrow_type),
+        dtype=target_pl_dtype,
     )
     new_overlay = overlay.without_physical_edits(col_ref.col_id, physical_row_count)
     return new_col_ref, new_overlay
@@ -335,9 +430,22 @@ def promote_oversized_columns(
     threshold: int = OVERLAY_PROMOTION_THRESHOLD,
     cancel: CancelToken | None = None,
     progress: ProgressCallback = noop_progress,
+    *,
+    global_threshold: int | None = None,
 ) -> tuple[tuple[ColumnRef, ...], EditOverlay]:
-    """Promote every column in `overlay` exceeding `threshold` entries into a sidecar IPC file."""
-    oversized = set(overlay.columns_exceeding(threshold, physical_row_count=physical_row_count))
+    """Promote columns exceeding per-column `threshold` or global overlay cap into sidecars."""
+    eff_global = (
+        global_threshold
+        if global_threshold is not None
+        else global_overlay_limit_for_mode(temp_store.memory_mode)
+    )
+    oversized = set(
+        overlay.columns_exceeding(
+            threshold,
+            physical_row_count=physical_row_count,
+            global_threshold=eff_global,
+        )
+    )
     if not oversized:
         return columns, overlay
 

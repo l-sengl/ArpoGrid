@@ -66,16 +66,20 @@ def compute_ooc_key_budget_bytes(
     temp_store: TempStore,
     override_bytes: int | None = None,
 ) -> int:
-    """Compute the in-RAM key accumulation threshold before spilling to Out-of-Core IPC."""
+    """Compute the in-RAM key accumulation threshold conservatively coordinated with TempStore."""
     if override_bytes is not None:
         return max(0, int(override_bytes))
     budget = temp_store.cache_budget_bytes
+    headroom = max(0, budget - temp_store.in_memory_bytes)
+    headroom_cap = max(min(MIN_OOC_KEY_BUDGET_BYTES, budget // 2), headroom // 2)
     if temp_store.memory_mode == "eco":
-        return max(
+        base = max(
             min(MIN_OOC_KEY_BUDGET_BYTES, budget // 2),
             min(budget // 2, ECO_OOC_KEY_BUDGET_CAP_BYTES),
         )
-    return max(min(MIN_OOC_KEY_BUDGET_BYTES, budget // 2), budget // 4)
+        return min(base, headroom_cap)
+    base = max(min(MIN_OOC_KEY_BUDGET_BYTES, budget // 2), budget // 4)
+    return min(base, headroom_cap)
 
 
 def predict_unified_key_schema(
@@ -634,6 +638,8 @@ def sort_key_batches_hybrid(
 
     Returns `(view_row_ids_path, visible_count, used_out_of_core)`.
     """
+    if temp_store.memory_mode == "eco":
+        temp_store.evict_read_cache()
     spill_threshold = compute_ooc_key_budget_bytes(temp_store, override_bytes=ooc_threshold_bytes)
     unified_schema = predict_unified_key_schema(sort_col_ids, col_map, overlay)
 
@@ -707,6 +713,7 @@ def sort_key_batches_hybrid(
 
             if spill_mode == "none":
                 if ram_bytes + batch_bytes > spill_threshold:
+                    temp_store.evict_read_cache()
                     if _can_use_run_merge():
                         spill_mode = "run_merge"
                         run_sort_exprs, run_desc_flags, run_nl_flags = _build_sort_expressions(
@@ -890,6 +897,8 @@ def deduplicate_key_batches_hybrid(
     Returns `(new_base_row_ids_path_or_None, surviving_count, used_out_of_core)`.
     When zero duplicates are removed, returns `(None, total_base, used_out_of_core)`.
     """
+    if temp_store.memory_mode == "eco":
+        temp_store.evict_read_cache()
     spill_threshold = compute_ooc_key_budget_bytes(temp_store, override_bytes=ooc_threshold_bytes)
     unified_schema = predict_unified_key_schema(target_ids, col_map, overlay)
 
@@ -909,6 +918,7 @@ def deduplicate_key_batches_hybrid(
             if spill_writer is None:
                 batch_bytes = int(key_df.estimated_size())
                 if ram_bytes + batch_bytes > spill_threshold:
+                    temp_store.evict_read_cache()
                     spill_writer = _KeyIpcSpillWriter(
                         temp_store=temp_store,
                         prefix="dedup_keys",

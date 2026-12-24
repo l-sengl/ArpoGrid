@@ -53,6 +53,8 @@ def read_row_ids_slice(
     start: int,
     count: int,
     temp_store: TempStore,
+    *,
+    use_cache: bool = True,
 ) -> list[int]:
     """Read a slice `[start, start + count)` of UInt32 physical row IDs from an Arrow IPC file."""
     if count <= 0:
@@ -62,6 +64,7 @@ def read_row_ids_slice(
     num_batches = reader.num_record_batches
     if num_batches == 0:
         return []
+    col_name = reader.schema.field(0).name
 
     out: list[int] = []
     remaining = count
@@ -72,17 +75,30 @@ def read_row_ids_slice(
     offset = pos % BATCH_SIZE
 
     if batch_idx < num_batches:
-        batch0_rows = reader.get_batch(0).num_rows
+        prefetched_b0: pa.Array | None = None
+        if batch_idx == 0:
+            prefetched_b0 = temp_store.get_column_batch(
+                row_ids_path, 0, col_name, use_cache=use_cache
+            )
+            batch0_rows = len(prefetched_b0)
+        else:
+            batch0_rows = reader.batch0_rows
         if num_batches == 1 or batch0_rows == BATCH_SIZE:
             cur_idx = batch_idx
             cur_off = offset
             while remaining > 0 and cur_idx < num_batches:
-                batch = reader.get_batch(cur_idx)
-                avail = batch.num_rows - cur_off
+                col = (
+                    prefetched_b0
+                    if (cur_idx == 0 and prefetched_b0 is not None)
+                    else temp_store.get_column_batch(
+                        row_ids_path, cur_idx, col_name, use_cache=use_cache
+                    )
+                )
+                avail = len(col) - cur_off
                 if avail <= 0:
                     break
                 take = min(remaining, avail)
-                out.extend(batch.column(0).slice(cur_off, take).to_pylist())
+                out.extend(col.slice(cur_off, take).to_pylist())
                 remaining -= take
                 cur_idx += 1
                 cur_off = 0
@@ -90,14 +106,14 @@ def read_row_ids_slice(
     # General fallback for arbitrary non-uniform batch sizes
     skipped = 0
     for idx in range(num_batches):
-        batch = reader.get_batch(idx)
-        n = batch.num_rows
+        col = temp_store.get_column_batch(row_ids_path, idx, col_name, use_cache=use_cache)
+        n = len(col)
         if skipped + n <= start:
             skipped += n
             continue
         cur_off = max(0, start - skipped)
         take = min(remaining, n - cur_off)
-        out.extend(batch.column(0).slice(cur_off, take).to_pylist())
+        out.extend(col.slice(cur_off, take).to_pylist())
         remaining -= take
         skipped += n
         if remaining <= 0:
@@ -111,6 +127,8 @@ def read_row_ids_slice_numpy(
     start: int,
     count: int,
     temp_store: TempStore,
+    *,
+    use_cache: bool = True,
 ) -> np.ndarray:
     """Read a slice `[start, start + count)` of UInt32 physical row IDs as a NumPy array."""
     if count <= 0:
@@ -120,6 +138,7 @@ def read_row_ids_slice_numpy(
     num_batches = reader.num_record_batches
     if num_batches == 0:
         return np.empty(0, dtype=np.uint32)
+    col_name = reader.schema.field(0).name
 
     chunks: list[np.ndarray] = []
     remaining = count
@@ -129,17 +148,30 @@ def read_row_ids_slice_numpy(
     offset = pos % BATCH_SIZE
 
     if batch_idx < num_batches:
-        batch0_rows = reader.get_batch(0).num_rows
+        prefetched_b0: pa.Array | None = None
+        if batch_idx == 0:
+            prefetched_b0 = temp_store.get_column_batch(
+                row_ids_path, 0, col_name, use_cache=use_cache
+            )
+            batch0_rows = len(prefetched_b0)
+        else:
+            batch0_rows = reader.batch0_rows
         if num_batches == 1 or batch0_rows == BATCH_SIZE:
             cur_idx = batch_idx
             cur_off = offset
             while remaining > 0 and cur_idx < num_batches:
-                batch = reader.get_batch(cur_idx)
-                avail = batch.num_rows - cur_off
+                col = (
+                    prefetched_b0
+                    if (cur_idx == 0 and prefetched_b0 is not None)
+                    else temp_store.get_column_batch(
+                        row_ids_path, cur_idx, col_name, use_cache=use_cache
+                    )
+                )
+                avail = len(col) - cur_off
                 if avail <= 0:
                     break
                 take = min(remaining, avail)
-                arr = batch.column(0).slice(cur_off, take).to_numpy(zero_copy_only=False)
+                arr = col.slice(cur_off, take).to_numpy(zero_copy_only=False)
                 if arr.dtype != np.uint32:
                     arr = arr.astype(np.uint32, copy=False)
                 chunks.append(arr)
@@ -152,14 +184,14 @@ def read_row_ids_slice_numpy(
 
     skipped = 0
     for idx in range(num_batches):
-        batch = reader.get_batch(idx)
-        n = batch.num_rows
+        col = temp_store.get_column_batch(row_ids_path, idx, col_name, use_cache=use_cache)
+        n = len(col)
         if skipped + n <= start:
             skipped += n
             continue
         cur_off = max(0, start - skipped)
         take = min(remaining, n - cur_off)
-        arr = batch.column(0).slice(cur_off, take).to_numpy(zero_copy_only=False)
+        arr = col.slice(cur_off, take).to_numpy(zero_copy_only=False)
         if arr.dtype != np.uint32:
             arr = arr.astype(np.uint32, copy=False)
         chunks.append(arr)
@@ -390,40 +422,33 @@ def read_columns_as_polars_frame(
                 num_batches = reader.num_record_batches
                 schema = reader.schema
                 col_indices = [schema.get_field_index(c.physical_name) for c in file_cols]
-                first_valid_pos = next((i for i, idx in enumerate(col_indices) if idx >= 0), -1)
-                if first_valid_pos < 0 or num_batches == 0:
+                valid_pairs = [
+                    (local_i, col)
+                    for local_i, (col, idx) in enumerate(zip(file_cols, col_indices, strict=True))
+                    if idx >= 0
+                ]
+                if not valid_pairs or num_batches == 0:
                     for col in file_cols:
                         series_by_id[col.col_id] = _null_polars_series(
                             col.col_id, n_rows, col.dtype
                         )
                     continue
 
-                first_col = file_cols[first_valid_pos]
+                valid_names = [col.physical_name for _, col in valid_pairs]
                 col_chunks: list[list[pa.Array]] = [[] for _ in file_cols]
                 remaining = n_rows
                 cur_batch_idx = start_id // BATCH_SIZE
                 cur_offset = start_id % BATCH_SIZE
 
                 while remaining > 0 and cur_batch_idx < num_batches:
-                    first_arr = temp_store.get_column_batch(
-                        ipc_path, cur_batch_idx, first_col.physical_name, use_cache=use_cache
+                    batch_arrays = temp_store.get_columns_batch(
+                        ipc_path, cur_batch_idx, valid_names, use_cache=use_cache
                     )
-                    avail = len(first_arr) - cur_offset
+                    avail = len(batch_arrays[0]) - cur_offset
                     if avail <= 0:
                         break
                     take = min(remaining, avail)
-                    for local_i, (col, arrow_col_idx) in enumerate(
-                        zip(file_cols, col_indices, strict=True)
-                    ):
-                        if arrow_col_idx < 0:
-                            continue
-                        col_arr = (
-                            first_arr
-                            if col is first_col
-                            else temp_store.get_column_batch(
-                                ipc_path, cur_batch_idx, col.physical_name, use_cache=use_cache
-                            )
-                        )
+                    for (local_i, _col), col_arr in zip(valid_pairs, batch_arrays, strict=True):
                         sliced = (
                             col_arr
                             if (cur_offset == 0 and take == len(col_arr))
@@ -500,28 +525,24 @@ def read_columns_as_polars_frame(
                                     col.col_id, n_rows, col.dtype
                                 )
                             continue
-                        first_arr = temp_store.get_column_batch(
-                            ipc_path, first_b, valid_cols[0].physical_name, use_cache=use_cache
+                        valid_names = [col.physical_name for col in valid_cols]
+                        batch_arrays = temp_store.get_columns_batch(
+                            ipc_path, first_b, valid_names, use_cache=use_cache
                         )
-                        batch_len = len(first_arr)
+                        batch_len = len(batch_arrays[0])
                         oob_mask = local_offs >= batch_len
                         if np.any(oob_mask):
                             idx_arr = pa.array(local_offs, mask=oob_mask, type=pa.int32())
                         else:
                             idx_arr = pa.array(local_offs, type=pa.int32())
+                        valid_arr_iter = iter(batch_arrays)
                         for col, arrow_idx in zip(file_cols, col_indices, strict=True):
                             if arrow_idx < 0:
                                 series_by_id[col.col_id] = _null_polars_series(
                                     col.col_id, n_rows, col.dtype
                                 )
                             else:
-                                col_arr = (
-                                    first_arr
-                                    if col is valid_cols[0]
-                                    else temp_store.get_column_batch(
-                                        ipc_path, first_b, col.physical_name, use_cache=use_cache
-                                    )
-                                )
+                                col_arr = next(valid_arr_iter)
                                 taken = pc.take(col_arr, idx_arr)
                                 series_by_id[col.col_id] = _arrow_col_to_polars_series(
                                     col.col_id, taken, col.dtype
@@ -577,6 +598,7 @@ def read_columns_as_polars_frame(
                                 )
                             continue
 
+                        valid_names = [col.physical_name for _local_i, col in valid_pairs]
                         col_taken: list[list[pa.Array]] = [[] for _ in valid_pairs]
                         valid_group_positions: list[np.ndarray] = []
                         all_groups_in_file = True
@@ -585,26 +607,19 @@ def read_columns_as_polars_frame(
                             if b_idx >= num_batches:
                                 all_groups_in_file = False
                                 continue
-                            first_arr = temp_store.get_column_batch(
+                            batch_arrays = temp_store.get_columns_batch(
                                 ipc_path,
                                 b_idx,
-                                valid_pairs[0][1].physical_name,
+                                valid_names,
                                 use_cache=use_cache,
                             )
-                            batch_len = len(first_arr)
+                            batch_len = len(batch_arrays[0])
                             oob_mask = g_offs >= batch_len
                             if np.any(oob_mask):
                                 idx_arr = pa.array(g_offs, mask=oob_mask, type=pa.int32())
                             else:
                                 idx_arr = pa.array(g_offs, type=pa.int32())
-                            for vp_idx, (_local_i, col) in enumerate(valid_pairs):
-                                col_arr = (
-                                    first_arr
-                                    if vp_idx == 0
-                                    else temp_store.get_column_batch(
-                                        ipc_path, b_idx, col.physical_name, use_cache=use_cache
-                                    )
-                                )
+                            for vp_idx, col_arr in enumerate(batch_arrays):
                                 col_taken[vp_idx].append(pc.take(col_arr, idx_arr))
                             valid_group_positions.append(g_pos)
 
@@ -733,44 +748,40 @@ def read_columns_for_physical_ids(
             schema = reader.schema
             col_indices = [schema.get_field_index(c.physical_name) for c in file_cols]
 
+            valid_pairs = [
+                (local_i, col)
+                for local_i, (col, idx) in enumerate(zip(file_cols, col_indices, strict=True))
+                if idx >= 0
+            ]
+            valid_names = [col.physical_name for _, col in valid_pairs]
+            missing_indices = [
+                local_i for local_i, idx in enumerate(col_indices) if idx < 0
+            ]
+
             col_lists: list[list[Any]] = [[] for _ in file_cols]
             remaining = n_rows
             cur_batch_idx = start_id // BATCH_SIZE
             cur_offset = start_id % BATCH_SIZE
 
             while remaining > 0 and cur_batch_idx < num_batches:
-                first_valid_idx = next((idx for idx in col_indices if idx >= 0), -1)
-                if first_valid_idx < 0:
+                if not valid_pairs:
                     for local_i in range(len(file_cols)):
                         col_lists[local_i].extend([None] * remaining)
                     remaining = 0
                     break
-                first_col = file_cols[
-                    next(i for i, idx in enumerate(col_indices) if idx >= 0)
-                ]
-                first_arr = temp_store.get_column_batch(
-                    ipc_path, cur_batch_idx, first_col.physical_name, use_cache=use_cache
+                batch_arrays = temp_store.get_columns_batch(
+                    ipc_path, cur_batch_idx, valid_names, use_cache=use_cache
                 )
-                avail = len(first_arr) - cur_offset
+                avail = len(batch_arrays[0]) - cur_offset
                 if avail <= 0:
                     break
                 take = min(remaining, avail)
-                for local_i, (col, arrow_col_idx) in enumerate(
-                    zip(file_cols, col_indices, strict=True)
-                ):
-                    if arrow_col_idx < 0:
-                        col_lists[local_i].extend([None] * take)
-                    else:
-                        col_arr = (
-                            first_arr
-                            if col is first_col
-                            else temp_store.get_column_batch(
-                                ipc_path, cur_batch_idx, col.physical_name, use_cache=use_cache
-                            )
-                        )
-                        col_lists[local_i].extend(
-                            col_arr.slice(cur_offset, take).to_pylist()
-                        )
+                for local_i in missing_indices:
+                    col_lists[local_i].extend([None] * take)
+                for (local_i, _col), col_arr in zip(valid_pairs, batch_arrays, strict=True):
+                    col_lists[local_i].extend(
+                        col_arr.slice(cur_offset, take).to_pylist()
+                    )
                 remaining -= take
                 cur_batch_idx += 1
                 cur_offset = 0
@@ -817,14 +828,13 @@ def read_columns_for_physical_ids(
                 ]
                 if not valid_pairs:
                     continue
+                valid_names = [col.physical_name for _local_i, col in valid_pairs]
+                batch_arrays = temp_store.get_columns_batch(
+                    ipc_path, b_idx, valid_names, use_cache=use_cache
+                )
                 cached_arrays = [
-                    (
-                        local_i,
-                        temp_store.get_column_batch(
-                            ipc_path, b_idx, col.physical_name, use_cache=use_cache
-                        ),
-                    )
-                    for local_i, col in valid_pairs
+                    (local_i, col_arr)
+                    for (local_i, _col), col_arr in zip(valid_pairs, batch_arrays, strict=True)
                 ]
                 batch_len = len(cached_arrays[0][1])
                 # Clamp/filter valid offsets within this batch

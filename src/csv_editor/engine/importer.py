@@ -14,7 +14,7 @@ import math
 import re
 import sys
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -407,15 +407,21 @@ def _convert_column_values(
     return pa.array(values, type=pa.string()), pa.string()
 
 
+WIDE_TABLE_COL_THRESHOLD: int = 32
+COLUMN_GROUP_SIZE: int = 16
+
+
 def _widen_existing_ipc_file(
     old_path: Path,
     new_schema: pa.Schema,
     temp_store: TempStore,
     cancel: CancelToken | None,
     text_overrides: dict[int, dict[int, str]] | None = None,
+    *,
+    prefix: str = "base",
 ) -> tuple[Path, ManagedIpcWriter]:
     """Stream-rewrite previously written batches to a widened schema via TempStore."""
-    new_path = temp_store.next_path("base")
+    new_path = temp_store.next_path(prefix)
     writer = temp_store.create_writer(new_path, new_schema)
 
     try:
@@ -451,6 +457,163 @@ def _widen_existing_ipc_file(
 
     temp_store.remove_file(old_path)
     return new_path, writer
+
+
+@dataclass(slots=True)
+class _ColumnGroupSlot:
+    """Single Arrow IPC writer group holding up to `COLUMN_GROUP_SIZE` base columns."""
+
+    start_idx: int
+    end_idx: int
+    prefix: str
+    schema: pa.Schema
+    ipc_path: Path
+    writer: ManagedIpcWriter | None
+
+
+class _ColumnGroupWriterSet:
+    """Writes base columns into 1 IPC file (<= 32 cols) or 16-column groups (> 32 cols).
+
+    Schema widening, >53-bit probes, and abort cleanup operate per-group so widening one
+    column in a 200-column CSV only rewrites its 16-column group.
+    """
+
+    def __init__(
+        self,
+        physical_names: Sequence[str],
+        col_types: Sequence[pa.DataType],
+        temp_store: TempStore,
+    ) -> None:
+        self._temp_store = temp_store
+        self._physical_names = list(physical_names)
+        self._col_types = list(col_types)
+        self._groups: list[_ColumnGroupSlot] = []
+        self._col_to_group: list[int] = []
+
+        num_cols = len(self._physical_names)
+        if num_cols <= WIDE_TABLE_COL_THRESHOLD:
+            ranges = [(0, num_cols, "base")]
+        else:
+            ranges = [
+                (start, min(start + COLUMN_GROUP_SIZE, num_cols), f"base_g{g_idx}")
+                for g_idx, start in enumerate(range(0, num_cols, COLUMN_GROUP_SIZE))
+            ]
+
+        try:
+            for g_idx, (start, end, prefix) in enumerate(ranges):
+                schema = pa.schema(
+                    [
+                        pa.field(self._physical_names[i], self._col_types[i])
+                        for i in range(start, end)
+                    ]
+                )
+                ipc_path = temp_store.next_path(prefix)
+                writer = temp_store.create_writer(ipc_path, schema)
+                self._groups.append(
+                    _ColumnGroupSlot(
+                        start_idx=start,
+                        end_idx=end,
+                        prefix=prefix,
+                        schema=schema,
+                        ipc_path=ipc_path,
+                        writer=writer,
+                    )
+                )
+                self._col_to_group.extend([g_idx] * (end - start))
+        except BaseException:
+            self.abort_all()
+            raise
+
+    def write_batch(self, arrays: Sequence[pa.Array]) -> None:
+        for grp in self._groups:
+            assert grp.writer is not None
+            grp_arrays = list(arrays[grp.start_idx : grp.end_idx])
+            grp.writer.write_batch(pa.RecordBatch.from_arrays(grp_arrays, schema=grp.schema))
+
+    def column_schema_type(self, col_idx: int) -> pa.DataType:
+        grp = self._groups[self._col_to_group[col_idx]]
+        return grp.schema.field(col_idx - grp.start_idx).type
+
+    def column_has_over_53bit_int(self, col_idx: int) -> bool:
+        grp = self._groups[self._col_to_group[col_idx]]
+        if grp.writer is not None:
+            grp.writer.close()
+            grp.writer = None
+        return _ipc_column_has_over_53bit_int(
+            grp.ipc_path, col_idx - grp.start_idx, self._temp_store
+        )
+
+    def widen_to_types(
+        self,
+        new_col_types: Sequence[pa.DataType],
+        total_rows: int,
+        cancel: CancelToken | None,
+        text_overrides: dict[int, dict[int, str]] | None = None,
+    ) -> None:
+        for grp in self._groups:
+            changed = grp.writer is None or any(
+                new_col_types[i] != self._col_types[i]
+                for i in range(grp.start_idx, grp.end_idx)
+            )
+            if not changed:
+                continue
+            new_schema = pa.schema(
+                [
+                    pa.field(self._physical_names[i], new_col_types[i])
+                    for i in range(grp.start_idx, grp.end_idx)
+                ]
+            )
+            if total_rows == 0:
+                if grp.writer is not None:
+                    grp.writer.abort()
+                    grp.writer = None
+                else:
+                    self._temp_store.remove_file(grp.ipc_path)
+                grp.ipc_path = self._temp_store.next_path(grp.prefix)
+                grp.schema = new_schema
+                grp.writer = self._temp_store.create_writer(grp.ipc_path, new_schema)
+            else:
+                if grp.writer is not None:
+                    grp.writer.close()
+                    grp.writer = None
+                local_ov = (
+                    {
+                        i - grp.start_idx: text_overrides[i]
+                        for i in range(grp.start_idx, grp.end_idx)
+                        if i in text_overrides
+                    }
+                    if text_overrides
+                    else None
+                )
+                grp.ipc_path, grp.writer = _widen_existing_ipc_file(
+                    grp.ipc_path,
+                    new_schema,
+                    self._temp_store,
+                    cancel,
+                    text_overrides=local_ov or None,
+                    prefix=grp.prefix,
+                )
+                grp.schema = new_schema
+            self._col_types[grp.start_idx : grp.end_idx] = new_col_types[
+                grp.start_idx : grp.end_idx
+            ]
+
+    def path_for_column(self, col_idx: int) -> Path:
+        return self._groups[self._col_to_group[col_idx]].ipc_path
+
+    def close_all(self) -> None:
+        for grp in self._groups:
+            if grp.writer is not None:
+                grp.writer.close()
+                grp.writer = None
+
+    def abort_all(self) -> None:
+        for grp in self._groups:
+            if grp.writer is not None:
+                grp.writer.abort()
+                grp.writer = None
+            else:
+                self._temp_store.remove_file(grp.ipc_path)
 
 
 def _rows_to_columns(
@@ -1264,12 +1427,7 @@ def _try_polars_fast_import(
             if cfg.trim_whitespace and col_override == "auto":
                 auto_infer_trimmed_indices.add(idx)
 
-    schema = pa.schema(
-        [pa.field(p_name, dtype) for p_name, dtype in zip(physical_names, col_types, strict=True)]
-    )
-
-    ipc_path = temp_store.next_path("base")
-    writer = temp_store.create_writer(ipc_path, schema)
+    group_writers = _ColumnGroupWriterSet(physical_names, col_types, temp_store)
     total_rows = 0
     suspicious_multiline_count = 0
     nul_byte_count = header_nul_count
@@ -1277,7 +1435,7 @@ def _try_polars_fast_import(
     est_rows = max(batch_size, total_bytes // 48)
 
     def _write_df_chunk(chunk_df: pl.DataFrame) -> None:
-        nonlocal total_rows, suspicious_multiline_count, nul_byte_count, ipc_path, writer, schema
+        nonlocal total_rows, suspicious_multiline_count, nul_byte_count
         chunk_start = total_rows
         widen_needed = False
         widen_text_overrides: dict[int, dict[int, str]] = {}
@@ -1352,15 +1510,7 @@ def _try_polars_fast_import(
                 if has_frac:
                     has_over53 = bool((s_int.drop_nulls().abs() > _MAX_EXACT_FLOAT_INT).any())
                     if not has_over53 and total_rows > 0:
-                        writer.close()
-                        has_over53 = _ipc_column_has_over_53bit_int(ipc_path, c_idx, temp_store)
-                        # Re-open/widen will happen right below since widen_needed=True
-                        writer = temp_store.create_writer(
-                            temp_store.next_path("base_tmp"), schema
-                        )
-                        writer.abort()
-                        # Keep writer closed only until widen_existing_ipc_file below
-                        writer = None  # type: ignore[assignment]
+                        has_over53 = group_writers.column_has_over_53bit_int(c_idx)
                     if has_over53:
                         widened_to_text_cols.add(c_idx)
                         col_types[c_idx] = pa.string()
@@ -1403,42 +1553,21 @@ def _try_polars_fast_import(
 
         if widen_needed:
             if total_rows > 0:
-                if writer is not None:
-                    writer.close()
                 # Guard any Int64 -> Float64 widening against previously written |v| > 2^53 IDs
-                old_reader = temp_store.open_reader(ipc_path)
-                old_schema = old_reader.schema
                 for c_idx, new_t in enumerate(col_types):
-                    old_t = old_schema.field(c_idx).type
+                    old_t = group_writers.column_schema_type(c_idx)
                     if pa.types.is_float64(new_t) and pa.types.is_int64(old_t):
-                        if _ipc_column_has_over_53bit_int(ipc_path, c_idx, temp_store):
+                        if group_writers.column_has_over_53bit_int(c_idx):
                             col_types[c_idx] = pa.string()
                             if c_idx in numeric_override_indices:
                                 widened_to_text_cols.add(c_idx)
                             auto_infer_trimmed_indices.discard(c_idx)
-                schema = pa.schema(
-                    [
-                        pa.field(p_name, dtype)
-                        for p_name, dtype in zip(physical_names, col_types, strict=True)
-                    ]
-                )
-                ipc_path, writer = _widen_existing_ipc_file(
-                    ipc_path,
-                    schema,
-                    temp_store,
-                    cancel,
-                    text_overrides=widen_text_overrides or None,
-                )
-            else:
-                schema = pa.schema(
-                    [
-                        pa.field(p_name, dtype)
-                        for p_name, dtype in zip(physical_names, col_types, strict=True)
-                    ]
-                )
-                writer.abort()
-                ipc_path = temp_store.next_path("base")
-                writer = temp_store.create_writer(ipc_path, schema)
+            group_writers.widen_to_types(
+                col_types,
+                total_rows,
+                cancel,
+                text_overrides=widen_text_overrides or None,
+            )
 
         arrays: list[pa.Array] = []
         for idx_c, (p_name, pa_type) in enumerate(zip(physical_names, col_types, strict=True)):
@@ -1540,7 +1669,7 @@ def _try_polars_fast_import(
                     if susp_cnt > 0:
                         suspicious_multiline_count += susp_cnt
             arrays.append(arr)
-        writer.write_batch(pa.RecordBatch.from_arrays(arrays, schema=schema))
+        group_writers.write_batch(arrays)
         total_rows += chunk_df.height
 
     def _iter_morsels() -> Iterator[pl.DataFrame]:
@@ -1595,12 +1724,12 @@ def _try_polars_fast_import(
             _write_df_chunk(pending_df)
             pending_df = None
 
-        writer.close()
+        group_writers.close_all()
     except (pl.exceptions.PolarsError, pa.ArrowException, OSError, ValueError):
-        writer.abort()
+        group_writers.abort_all()
         return None
     except BaseException:
-        writer.abort()
+        group_writers.abort_all()
         raise
     finally:
         if pa_reader is not None:
@@ -1621,7 +1750,7 @@ def _try_polars_fast_import(
         ColumnRef(
             col_id=p_name,
             name=name,
-            ipc_path=ipc_path,
+            ipc_path=group_writers.path_for_column(idx),
             physical_name=p_name,
             dtype=_pa_type_to_polars(dtype),
             is_date=(
@@ -1843,13 +1972,11 @@ def import_row_iterator_to_ipc(
         raise ValueError(f"batch_size must be > 0, got {batch_size}")
 
     file_path = Path(cfg.path)
-    ipc_path: Path | None = None
-    writer: ManagedIpcWriter | None = None
+    group_writers: _ColumnGroupWriterSet | None = None
 
     headers: list[str] = list(initial_headers) if initial_headers is not None else []
     physical_names: list[str] = []
     col_types: list[pa.DataType] = []
-    schema: pa.Schema | None = None
     base_num_cols: int = 0
     written_batch_row_counts: list[int] = []
     overhang_paths: dict[int, Path] = {}
@@ -1867,23 +1994,16 @@ def import_row_iterator_to_ipc(
     col_unparsable: dict[int, dict[int, str]] = {}
     widened_to_text_cols: set[int] = set()
 
-    def _close_base_writer() -> None:
-        nonlocal writer
-        if writer is not None:
-            writer.close()
-            writer = None
-
     def _close_all_writers() -> None:
-        _close_base_writer()
+        if group_writers is not None:
+            group_writers.close_all()
         for c_idx in list(overhang_writers):
             w = overhang_writers.pop(c_idx)
             w.close()
 
     def _abort_all_writers() -> None:
-        nonlocal writer
-        if writer is not None:
-            writer.abort()
-            writer = None
+        if group_writers is not None:
+            group_writers.abort_all()
         for c_idx in list(overhang_writers):
             w = overhang_writers.pop(c_idx)
             w.abort()
@@ -2034,7 +2154,7 @@ def import_row_iterator_to_ipc(
         return arr, cur_type, True
 
     def _flush_batch(batch_rows: list[list[str]]) -> None:
-        nonlocal ipc_path, writer, schema, col_types, physical_names
+        nonlocal group_writers, col_types, physical_names
         nonlocal headers, total_rows, base_num_cols
 
         if cancel is not None:
@@ -2043,7 +2163,7 @@ def import_row_iterator_to_ipc(
         batch_start_row = total_rows
         pending_text_overrides: dict[int, dict[int, str]] = {}
 
-        if schema is None:
+        if group_writers is None:
             # Batch 0: allow header width to expand if any row in Batch 0 is wider
             max_width = max([len(headers), *(len(r) for r in batch_rows)], default=0)
             col_prefix = t("common.column_prefix")
@@ -2079,17 +2199,10 @@ def import_row_iterator_to_ipc(
                 col_types[c_idx] = eff_type
                 arrays.append(arr)
 
-            schema = pa.schema(
-                [
-                    pa.field(p_name, dtype)
-                    for p_name, dtype in zip(physical_names, col_types, strict=True)
-                ]
-            )
-            ipc_path = temp_store.next_path("base")
-            writer = temp_store.create_writer(ipc_path, schema)
+            group_writers = _ColumnGroupWriterSet(physical_names, col_types, temp_store)
 
             if batch_rows:
-                writer.write_batch(pa.RecordBatch.from_arrays(arrays, schema=schema))
+                group_writers.write_batch(arrays)
                 written_batch_row_counts.append(len(batch_rows))
                 total_rows += len(batch_rows)
             return
@@ -2132,14 +2245,12 @@ def import_row_iterator_to_ipc(
             base_arrays.append(arr)
 
         if base_needs_widening:
-            assert ipc_path is not None
-            _close_base_writer()
             # Guard any Int64 -> Float64 widening against previously written |v| > 2^53 IDs
             for idx in range(base_num_cols):
                 if (
                     pa.types.is_int64(col_types[idx])
                     and pa.types.is_float64(new_base_types[idx])
-                    and _ipc_column_has_over_53bit_int(ipc_path, idx, temp_store)
+                    and group_writers.column_has_over_53bit_int(idx)
                 ):
                     new_base_types[idx] = pa.string()
                     if cfg.column_types.get(idx, "auto") in ("integer", "float", "number"):
@@ -2150,27 +2261,17 @@ def import_row_iterator_to_ipc(
                         idx, col_lists[idx], pa.string(), batch_start_row, pending_text_overrides
                     )
             col_types[:base_num_cols] = new_base_types
-            schema = pa.schema(
-                [
-                    pa.field(p_name, dtype)
-                    for p_name, dtype in zip(
-                        physical_names[:base_num_cols], new_base_types, strict=True
-                    )
-                ]
-            )
             base_text_ov = {
                 k: v for k, v in pending_text_overrides.items() if k < base_num_cols
             }
-            ipc_path, writer = _widen_existing_ipc_file(
-                ipc_path,
-                schema,
-                temp_store,
+            group_writers.widen_to_types(
+                new_base_types,
+                total_rows,
                 cancel,
                 text_overrides=base_text_ov or None,
             )
 
-        assert writer is not None
-        writer.write_batch(pa.RecordBatch.from_arrays(base_arrays, schema=schema))
+        group_writers.write_batch(base_arrays)
 
         # 2. Convert & write existing overhang sidecars (base_num_cols .. prev_num_cols - 1)
         for c_idx in range(base_num_cols, prev_num_cols):
@@ -2274,7 +2375,7 @@ def import_row_iterator_to_ipc(
         if batch_rows:
             _flush_batch(batch_rows)
             batch_rows.clear()
-        elif schema is None:
+        elif group_writers is None:
             # Header-only or completely empty CSV file
             _flush_batch([])
 
@@ -2283,8 +2384,6 @@ def import_row_iterator_to_ipc(
 
     except BaseException:
         _abort_all_writers()
-        if ipc_path is not None:
-            temp_store.remove_file(ipc_path)
         for oh_p in overhang_paths.values():
             temp_store.remove_file(oh_p)
         raise
@@ -2316,12 +2415,14 @@ def import_row_iterator_to_ipc(
             )
         )
 
-    assert ipc_path is not None
+    assert group_writers is not None
     column_refs = tuple(
         ColumnRef(
             col_id=p_name,
             name=name,
-            ipc_path=(ipc_path if idx < base_num_cols else overhang_paths[idx]),
+            ipc_path=(
+                group_writers.path_for_column(idx) if idx < base_num_cols else overhang_paths[idx]
+            ),
             physical_name=p_name,
             dtype=_pa_type_to_polars(dtype),
             is_date=(

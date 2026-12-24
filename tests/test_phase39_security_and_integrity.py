@@ -672,3 +672,106 @@ def test_phase39_ci_sha_pinning_frozen_sync_and_packaging_hygiene() -> None:
     assert b"\r\n" not in (REPO_ROOT / "run.sh").read_bytes()
     assert not (REPO_ROOT / "src" / "csv_editor.zip").exists()
     assert "src/csv_editor.zip" in (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
+
+
+def test_phase39_cut_selection_async_waits_for_copy_before_clearing(
+    qtbot, tmp_path: Path, monkeypatch
+) -> None:
+    """Async cut_selection (>50k cells) must never clear cells before copy finishes or on cancel."""
+    from PySide6.QtCore import QItemSelection, QItemSelectionModel
+    from PySide6.QtWidgets import QApplication
+
+    from csv_editor.engine.types import CancelToken
+    from csv_editor.ui.table_model import VirtualCsvTableModel
+    from csv_editor.ui.table_view import SpreadsheetTableView
+
+    p = tmp_path / "cut_async.csv"
+    n_rows = 50_005
+    with open(p, "w", encoding="utf-8", newline="") as fh:
+        fh.write("A\n")
+        fh.write("val\n" * n_rows)
+
+    with CsvEngine(temp_root=tmp_path / "t", memory_mode="auto") as engine:
+        snap = engine.load_csv(CsvImportConfig(path=p, delimiter=",", all_as_text=True))
+        model = VirtualCsvTableModel(engine, debounce_ms=0)
+        model.set_snapshot(snap)
+        view = SpreadsheetTableView()
+        qtbot.addWidget(view)
+        view.setModel(model)
+
+        queued: list[tuple[object, object]] = []
+
+        def fake_runner(_title, _msg, fn, on_finished):
+            queued.append((fn, on_finished))
+
+        view.set_task_runner(fake_runner)
+
+        cleared_calls: list[int] = []
+        monkeypatch.setattr(view, "clear_selection", lambda: cleared_calls.append(1))
+
+        sel = QItemSelection(model.index(0, 0), model.index(n_rows - 1, 0))
+        view.selectionModel().select(sel, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+
+        assert view.cut_selection() is True
+        # Must NOT clear synchronously while async copy is still in flight
+        assert len(queued) == 1
+        assert cleared_calls == []
+
+        # Complete the async copy -> clipboard receives data FIRST, then clear_selection runs
+        fn, on_finished = queued[0]
+        tsv_text = fn(CancelToken(), lambda _p, _m: None)
+        on_finished(tsv_text)
+        clip = QApplication.clipboard()
+        assert clip is not None
+        assert clip.text().startswith("val\nval\n")
+        assert cleared_calls == [1]
+
+        # Simulate cancel (on_finished never invoked) -> cells must remain untouched
+        queued.clear()
+        cleared_calls.clear()
+        assert view.cut_selection() is True
+        assert len(queued) == 1
+        assert cleared_calls == []
+
+
+def test_phase39_dates_tz_utc_and_fast_naive_conversion() -> None:
+    """UTC timezone normalization and naive date fast-path stay exact without 3x coalesce blowup."""
+    s_tz = pl.Series(
+        "d",
+        [
+            "2024-05-15T14:30:00+02:00",
+            "2024-05-15T14:30:00-0500",
+            "2024-05-15T14:30:00Z",
+            "15.05.2024",
+            "not-a-date",
+            None,
+        ],
+        dtype=pl.String,
+    )
+    out_tz, changed_tz = dates.convert_series_date_format(
+        s_tz,
+        source_mode="auto_dmy",
+        target_format="YYYY-MM-DD HH:MM:SS",
+        locale="de",
+        keep_unparsed=True,
+    )
+    assert out_tz.to_list() == [
+        "2024-05-15 12:30:00",
+        "2024-05-15 19:30:00",
+        "2024-05-15 14:30:00",
+        "2024-05-15 00:00:00",
+        "not-a-date",
+        None,
+    ]
+    assert changed_tz == 4
+
+    s_naive = pl.Series("d", ["15.05.2024", "01.12.2025", "", None], dtype=pl.String)
+    out_n, changed_n = dates.convert_series_date_format(
+        s_naive,
+        source_mode="auto_dmy",
+        target_format="YYYY-MM-DD",
+        locale="de",
+        keep_unparsed=True,
+    )
+    assert out_n.to_list() == ["2024-05-15", "2025-12-01", "", None]
+    assert changed_n == 2

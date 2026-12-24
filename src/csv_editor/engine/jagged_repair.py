@@ -47,7 +47,11 @@ from csv_editor.engine.importer import (
     open_raw_csv_rows,
 )
 from csv_editor.engine.operations import reconcile_view_after_column_drop
-from csv_editor.engine.overlay import EditOverlay, promote_oversized_columns
+from csv_editor.engine.overlay import (
+    EditOverlay,
+    global_overlay_limit_for_mode,
+    promote_oversized_columns,
+)
 from csv_editor.engine.temp_store import TempStore
 from csv_editor.engine.types import (
     BATCH_SIZE,
@@ -2005,6 +2009,7 @@ def collapse_cells_and_shift_left_op(
                         if working_overlay.columns_exceeding(
                             OVERLAY_PROMOTION_THRESHOLD,
                             physical_row_count=snapshot.physical_row_count,
+                            global_threshold=global_overlay_limit_for_mode(temp_store.memory_mode),
                         ):
                             pre_p = {c.ipc_path for c in new_cols_tuple if c.ipc_path is not None}
                             new_cols_tuple, working_overlay = promote_oversized_columns(
@@ -2338,6 +2343,7 @@ def merge_next_unfiltered_row_op(
         if new_overlay.columns_exceeding(
             OVERLAY_PROMOTION_THRESHOLD,
             physical_row_count=snapshot.physical_row_count,
+            global_threshold=global_overlay_limit_for_mode(temp_store.memory_mode),
         ):
             pre_p = {c.ipc_path for c in new_cols_tuple if c.ipc_path is not None}
             new_cols_tuple, new_overlay = promote_oversized_columns(

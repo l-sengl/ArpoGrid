@@ -1880,15 +1880,48 @@ def compute_selection_stats_op(
 
     # Fast vectorized Polars path when rows are identity-mapped (no active filter/sort/deletes)
     if row_ids_path is None:
+        use_batch_cache = temp_store.memory_mode != "eco"
+        null_cols: list[ColumnRef] = []
+        by_ipc_path: dict[Path, list[ColumnRef]] = {}
         for col in target_cols:
-            dirty_batches = dirty_batches_by_col.get(col.col_id)
-            reader = temp_store.open_reader(col.ipc_path) if col.ipc_path is not None else None
-            arrow_idx = (
-                reader.schema.get_field_index(col.physical_name)
-                if reader is not None
-                else -1
-            )
-            num_batches = reader.num_record_batches if reader is not None else 0
+            if col.ipc_path is None:
+                null_cols.append(col)
+            else:
+                by_ipc_path.setdefault(col.ipc_path, []).append(col)
+
+        if null_cols:
+            for start, stop in merged_intervals:
+                span = stop - start
+                for col in null_cols:
+                    if dirty_batches_by_col.get(col.col_id):
+                        pos = start
+                        while pos < stop:
+                            if cancel is not None:
+                                cancel.raise_if_cancelled()
+                            take = min(BATCH_SIZE, stop - pos)
+                            _accumulate_frame([col], range(pos, pos + take))
+                            pos += take
+                            done_cells += take
+                            pct = min(99, int((done_cells * 100) // total_cell_work))
+                            progress(pct, t("engine.operations.stats_progress", pct=pct))
+                    else:
+                        cell_count += span
+                        done_cells += span
+                        pct = min(99, int((done_cells * 100) // total_cell_work))
+                        progress(pct, t("engine.operations.stats_progress", pct=pct))
+
+        for ipc_path, file_cols in by_ipc_path.items():
+            reader = temp_store.open_reader(ipc_path)
+            num_batches = reader.num_record_batches
+            schema = reader.schema
+            col_meta = [
+                (
+                    col,
+                    schema.get_field_index(col.physical_name),
+                    dirty_batches_by_col.get(col.col_id),
+                )
+                for col in file_cols
+            ]
 
             for start, stop in merged_intervals:
                 pos = start
@@ -1899,29 +1932,37 @@ def compute_selection_stats_op(
                     b_off = pos % BATCH_SIZE
                     take = min(BATCH_SIZE - b_off, stop - pos)
 
-                    if (
-                        col.ipc_path is not None
-                        and arrow_idx >= 0
-                        and b_idx < num_batches
-                        and (dirty_batches is None or b_idx not in dirty_batches)
-                    ):
-                        arr = temp_store.get_column_batch(
-                            col.ipc_path,
+                    clean_cols: list[ColumnRef] = []
+                    fallback_cols: list[ColumnRef] = []
+                    for col, arrow_idx, dirty_batches in col_meta:
+                        if (
+                            arrow_idx >= 0
+                            and b_idx < num_batches
+                            and (dirty_batches is None or b_idx not in dirty_batches)
+                        ):
+                            clean_cols.append(col)
+                        else:
+                            fallback_cols.append(col)
+
+                    if clean_cols:
+                        batch_arrays = temp_store.get_columns_batch(
+                            ipc_path,
                             b_idx,
-                            col.physical_name,
-                            use_cache=(temp_store.memory_mode != "eco"),
+                            [c.physical_name for c in clean_cols],
+                            use_cache=use_batch_cache,
                         )
-                        if b_off > 0 or take < len(arr):
-                            arr = arr.slice(b_off, min(take, max(0, len(arr) - b_off)))
-                        _merge_partial(*_polars_accumulate_arrow_array(arr))
-                        # Pad if interval extended beyond physical batch length
-                        if len(arr) < take:
-                            cell_count += take - len(arr)
-                    else:
-                        _accumulate_frame([col], range(pos, pos + take))
+                        for arr in batch_arrays:
+                            if b_off > 0 or take < len(arr):
+                                arr = arr.slice(b_off, min(take, max(0, len(arr) - b_off)))
+                            _merge_partial(*_polars_accumulate_arrow_array(arr))
+                            if len(arr) < take:
+                                cell_count += take - len(arr)
+
+                    if fallback_cols:
+                        _accumulate_frame(fallback_cols, range(pos, pos + take))
 
                     pos += take
-                    done_cells += take
+                    done_cells += take * len(file_cols)
                     pct = min(99, int((done_cells * 100) // total_cell_work))
                     progress(pct, t("engine.operations.stats_progress", pct=pct))
     else:
