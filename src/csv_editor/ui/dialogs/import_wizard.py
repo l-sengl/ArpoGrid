@@ -44,6 +44,7 @@ from csv_editor.engine.types import (
 )
 from csv_editor.engine.user_config import UserConfig, load_user_config, save_user_config
 from csv_editor.i18n import t
+from csv_editor.ui._text_safety import escape_html
 from csv_editor.ui.dialogs.jagged_repair_dialog import JaggedRepairDialog
 
 _COMMON_ENCODINGS: tuple[str, ...] = (
@@ -154,7 +155,10 @@ class ImportWizardDialog(QDialog):
         root = QVBoxLayout(self)
         root.setSpacing(10)
 
-        header_info = QLabel(t("dialogs.import_wizard.file_label", path=self._file_path), self)
+        header_info = QLabel(
+            t("dialogs.import_wizard.file_label", path=escape_html(self._file_path)), self
+        )
+        header_info.setTextFormat(Qt.TextFormat.RichText)
         header_info.setWordWrap(True)
         root.addWidget(header_info)
 

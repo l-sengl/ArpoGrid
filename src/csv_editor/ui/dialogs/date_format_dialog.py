@@ -41,6 +41,7 @@ from csv_editor.engine.types import (
 )
 from csv_editor.engine.user_config import UserConfig, load_user_config
 from csv_editor.i18n import t
+from csv_editor.ui._text_safety import escape_html
 
 
 class _NoSnapBackScrollBar(QScrollBar):
@@ -341,7 +342,10 @@ class DateFormatDialog(QDialog):
         try:
             pairs = self._engine.preview_date_conversion(cfg, max_samples=20)
         except Exception as exc:  # noqa: BLE001
-            self.preview_info_label.setText(t("dialogs.date_format.preview_error", error=exc))
+            self.preview_info_label.setTextFormat(Qt.TextFormat.RichText)
+            self.preview_info_label.setText(
+                t("dialogs.date_format.preview_error", error=escape_html(exc))
+            )
             self.preview_table.setRowCount(0)
             return
 

@@ -1,4 +1,4 @@
-"""Lightweight, Qt-free internationalization (i18n) module for PolarsGrid.
+"""Lightweight, Qt-free internationalization (i18n) module for ArpoGrid.
 
 Design goals:
 - ZERO PySide6 / Qt imports (100% usable in headless CLI `csv-editor run`, engine, and pytest).

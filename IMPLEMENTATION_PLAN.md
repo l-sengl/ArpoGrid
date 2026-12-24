@@ -1528,7 +1528,7 @@ Aufgabe – Implementiere Phase 22 („Datei → Neue CSV“):
 ### Phase 23 (UX-Upgrade, ~2,5–3 h): LibreOffice-Calc-Auto-Fill-Reihen für Einzelzahlen, Datumsreihen & `Strg`-Kopieren
 
 * **Motivation & Ausgangslage:**
-  * Aktuell kopiert `CsvEngine.auto_fill()` ([csv_engine.py](file:///c:/Users/luiss/Desktop/Antigrav%20Projekte/PolarsGrid/src/csv_editor/engine/csv_engine.py#L1203-L1437)) eine einzelne markierte Zahl beim Herunterziehen (`1` → `1, 1, 1, …`, Excel-Stil) und erkennt lineare Reihen erst ab 2 markierten Zellen (`1, 2` → `3, 4, 5`).
+  * Aktuell kopiert `CsvEngine.auto_fill()` ([csv_engine.py](file:///c:/Users/luiss/Desktop/Antigrav%20Projekte/ArpoGrid/src/csv_editor/engine/csv_engine.py#L1203-L1437)) eine einzelne markierte Zahl beim Herunterziehen (`1` → `1, 1, 1, …`, Excel-Stil) und erkennt lineare Reihen erst ab 2 markierten Zellen (`1, 2` → `3, 4, 5`).
   * Für **Datumswerte** existiert bisher noch gar keine Serienlogik — sowohl ein einzelnes Datum (`01.01.2026`) als auch zwei Daten (`01.01.2026`, `08.01.2026`) werden beim Ziehen lediglich kopiert bzw. abwechselnd wiederholt.
   * Nutzer aus LibreOffice Calc erwarten beim Ziehen am Ausfüllkästchen standardmäßig **fortlaufendes Ausfüllen** (`1` → `2, 3, 4`; `01.01.2026` → `02.01.2026, 03.01.2026`) und gezieltes **Kopieren bei gedrückter `Strg`-Taste**.
 
@@ -1723,7 +1723,7 @@ Aufgabe – Implementiere Phase 25 (Option „Leerzeichen trimmen“ beim CSV-Im
 
 * **Lösungsdesign & Teilpakete:**
   1. **Qt-freies Konfigurationsmodul (`src/csv_editor/engine/user_config.py`):**
-     * Dataclass `UserConfig` mit klaren, stabilen Standardwerten, geladen/gespeichert als menschenlesbare JSON-Datei im Plattform-Config-Ordner (`%APPDATA%\PolarsGrid\config.json` unter Windows, `$XDG_CONFIG_HOME/PolarsGrid/config.json` bzw. `~/.config/PolarsGrid/config.json` unter Linux; in Tests über optionalen `path`-Parameter isolierbar).
+     * Dataclass `UserConfig` mit klaren, stabilen Standardwerten, geladen/gespeichert als menschenlesbare JSON-Datei im Plattform-Config-Ordner (`%APPDATA%\ArpoGrid\config.json` unter Windows, `$XDG_CONFIG_HOME/ArpoGrid/config.json` bzw. `~/.config/ArpoGrid/config.json` unter Linux; in Tests über optionalen `path`-Parameter isolierbar).
      * Atomares Speichern (`.part` + `os.replace()`) und fehlertolerantes Laden (unbekannte Keys ignorieren, fehlende oder ungültige Werte sicher auf Defaults zurücksetzen — niemals Absturz bei defekter `config.json`).
      * **Enthaltene Einstellungen (bewusst kuratiert):**
        * **Import-Präferenzen (dateiunabhängig — KEIN `delimiter`, KEIN `encoding`, KEIN `quote_char`, KEIN `line_terminator`, KEIN `skip_rows`):**
@@ -1816,7 +1816,7 @@ Aufgabe – Implementiere Phase 27 (Regex-Filter wie LibreOffice Calc „Regulä
 
 * **Motivation & Ausgangslage:**
   * Aktuell sind sämtliche UI-Texte (Menüs, Werkzeugleiste, Kontextmenüs, alle Dialoge, Statusleiste) sowie Engine-Meldungen (Fortschrittstexte, Fehlermeldungen, Undo-Beschreibungen, Rezept-Labels, Dropdown-Optionen) direkt als deutsche Strings im Code hinterlegt.
-  * Damit PolarsGrid international einsetzbar wird (zuerst **Deutsch + Englisch**, später beliebig viele weitere Sprachen mit minimalem Aufwand), sollen alle sichtbaren Texte zentral über ein schlankes, Qt-freies Übersetzungssystem bezogen werden.
+  * Damit ArpoGrid international einsetzbar wird (zuerst **Deutsch + Englisch**, später beliebig viele weitere Sprachen mit minimalem Aufwand), sollen alle sichtbaren Texte zentral über ein schlankes, Qt-freies Übersetzungssystem bezogen werden.
   * **Leichte Pflege für Sprach-Ergänzungen & spätere UI-Änderungen (Design-Priorität):** Die Umsetzung soll von Anfang an so klar strukturiert und entkoppelt sein, dass sich später sowohl **weitere Sprachen bzw. Sprach-Ergänzungen** (z. B. durch einfaches Ablegen oder Ergänzen einer `<lang>.json`-Datei inkl. automatischer Erkennung) als auch **spätere UI-Änderungen** (neue, geänderte oder entfernte Dialoge, Buttons, Menüs und Texte) unkompliziert und nachvollziehbar nachtragen lassen — durch eine eindeutige, nach UI-Bereichen gegliederte Schlüssel-Konvention, sicheren Fallback auf die Standardsprache bei noch fehlenden Einträgen sowie automatisierte Prüfungen auf fehlende/verwaiste Schlüssel und Platzhalter.
   * **Bewusste Architektur-Entscheidung (Neustart bei Sprachwechsel):** Eine Änderung der Sprache **erzwingt einen sauberen Neustart der Anwendung** (kein komplexes Live-`retranslate_ui()` über alle offenen Widgets/Menüs nötig). Das hält die UI-Schicht schlank und fehlerfrei.
 
@@ -2037,7 +2037,7 @@ Aufgabe – Implementiere Phase 31 (Benchmark-Suite + Rezept-/Python-Sicherheit)
   * **Engpass A – Unnötige Arrow → Python-Liste → Polars-Roundtrips:** Interne Engine-Operationen in `src/csv_editor/engine/operations.py` und `formulas.py` nutzen aktuell `read_columns_for_physical_ids()` aus `exporter.py`, das für die UI reine Python-Listen erzeugt, und wandeln diese Listen per `_make_polars_series()` direkt wieder in Polars-Series um. Bei 10M Zeilen verursacht das unnötig hohe CPU-Zeit und GC-Druck.
   * **Engpass B – In-Memory-Key-Sammlung bei Sortierung & Dedup:** `apply_filters_and_sort_op()` und `deduplicate_op()` in `src/csv_editor/engine/operations.py` sammeln aktuell sämtliche Sortier-/Dedup-Schlüssel in `key_frames: list[pl.DataFrame]` und führen `pl.concat(...)` + `.sort()`/`.unique()` komplett im Arbeitsspeicher aus. Bei 10M Zeilen mit mehreren längeren Textspalten kann das knappe 8-GB-Rechner ins Swap-Thrashing / OOM treiben.
   * **Pragmatische Nutzung von Polars 2.2 (bereits in `uv.lock` installiert!):** Polars 2.2 bringt natives **Streaming-by-Default** und **Out-of-Core (Spill-to-Disk)** für `LazyFrame.sort()` und `.unique()` direkt in multithreaded Rust mit. Statt einen komplexen eigenen Python-k-Way-Merge-Sort von Grund auf zu pflegen, delegieren wir den Out-of-Core-Pfad an Polars 2.2 (`pl.scan_ipc(..., memory_map=False)`), bewahren aber den **RAM-First-Fast-Path** für kleine/mittlere Sortierungen innerhalb des Budgets.
-  * **Dynamisches RAM-Budget statt starrem 750-MB-Dogma + Linux-`tmpfs`-Schutz:** Das Speicherbudget richtet sich nach dem aktuell **verfügbaren** RAM (`psutil.virtual_memory().available` abzüglich mindestens `512 MB` OS-Reserve – niemals `%` vom *Gesamt*-RAM!). Auf Linux weicht `TempStore` / `POLARS_TEMP_DIR` automatisch von `/tmp` auf echte Disk (`/var/tmp` bzw. `~/.cache/PolarsGrid/tmp`) aus, falls `/tmp` als RAM-basiertes `tmpfs` gemountet ist.
+  * **Dynamisches RAM-Budget statt starrem 750-MB-Dogma + Linux-`tmpfs`-Schutz:** Das Speicherbudget richtet sich nach dem aktuell **verfügbaren** RAM (`psutil.virtual_memory().available` abzüglich mindestens `512 MB` OS-Reserve – niemals `%` vom *Gesamt*-RAM!). Auf Linux weicht `TempStore` / `POLARS_TEMP_DIR` automatisch von `/tmp` auf echte Disk (`/var/tmp` bzw. `~/.cache/ArpoGrid/tmp`) aus, falls `/tmp` als RAM-basiertes `tmpfs` gemountet ist.
   * **Bewusste Architektur-Entscheidung gegen ein voreiliges eigenes Rust-Crate (`PyO3`/`Maturin`):** Da Polars 2.2 (Rust) und PyArrow (C++) bereits die Hauptlast tragen, wird ein eigenes `rust_core`-Modul bewusst **nicht** prophylaktisch gebaut, sondern höchstens dann erwogen, wenn Benchmarks *nach* Phase 32 noch einen messbaren Python-Hotspot nachweisen.
 
 * **Lösungsdesign & Teilpakete:**
@@ -2049,7 +2049,7 @@ Aufgabe – Implementiere Phase 31 (Benchmark-Suite + Rezept-/Python-Sicherheit)
   2. **Dynamisches `available`-RAM-Budget, Linux-`tmpfs`-Schutz & `pyproject.toml` (`temp_store.py`, `pyproject.toml`):**
      * Untergrenze in `pyproject.toml` auf `polars>=2.2.0,<3` anheben (entspricht bereits `uv.lock`).
      * `compute_cache_budget_bytes()` mit expliziter OS-Sicherheitsreserve (z. B. `max(128 MB, min(avail * faktor, avail - 512 MB))`: `"eco"` konservativ ~35 % / Cap ~512 MB, `"auto"` ~55–65 % available, `"turbo"` ~75–80 % available).
-     * **Linux-`tmpfs`-Erkennung:** Wenn das Standard-Temp-Verzeichnis unter Linux auf einem `tmpfs` (RAM-Disk) liegt, wählt `TempStore` automatisch ein echtes Disk-Verzeichnis (`$XDG_CACHE_HOME/PolarsGrid/tmp` / `/var/tmp`).
+     * **Linux-`tmpfs`-Erkennung:** Wenn das Standard-Temp-Verzeichnis unter Linux auf einem `tmpfs` (RAM-Disk) liegt, wählt `TempStore` automatisch ein echtes Disk-Verzeichnis (`$XDG_CACHE_HOME/ArpoGrid/tmp` / `/var/tmp`).
      * Konfiguriert `POLARS_TEMP_DIR` auf das `TempStore`-Session-Verzeichnis (sowie `POLARS_OOC_MEMORY_BUDGET_MB` dynamisch abgeleitet vom Profil/Budget, sofern von Polars 2.2 ausgewertet).
   3. **Hybride Out-of-Core Sortierung & Deduplizierung via Polars 2.2 (`operations.py`):**
      * **RAM-First Fast-Path (innerhalb Budget):** Solange die geschätzten Key-Bytes im aktiven Budget liegen, bleiben kleine/mittlere Sortierungen und Dedups komplett im RAM (`0 Bytes Disk-I/O` auf Amazon WorkSpaces!).
@@ -2085,7 +2085,7 @@ Aufgabe – Implementiere Phase 32 (Zero-Copy Engine-Batch-Reader, Polars-2.2-Ou
 2. Dynamisches `available`-RAM-Budget & Linux-`tmpfs`-Schutz (`pyproject.toml`, `temp_store.py`):
    - Hebe `polars>=2.2.0,<3` in `pyproject.toml` an.
    - Schärfe `compute_cache_budget_bytes()` auf `available` RAM abzüglich OS-Sicherheitsreserve (`>= 512 MB` frei lassen) für `"eco"`, `"auto"` und `"turbo"`.
-   - Erkenne unter Linux ein RAM-basiertes `tmpfs` auf `/tmp` und weiche für `TempStore` und `POLARS_TEMP_DIR` auf echte Disk (`/var/tmp` / `~/.cache/PolarsGrid/tmp`) aus.
+   - Erkenne unter Linux ein RAM-basiertes `tmpfs` auf `/tmp` und weiche für `TempStore` und `POLARS_TEMP_DIR` auf echte Disk (`/var/tmp` / `~/.cache/ArpoGrid/tmp`) aus.
 
 3. Hybride Out-of-Core Sortierung & Dedup via Polars 2.2 (`operations.py`):
    - Behalte den RAM-First-Fast-Path innerhalb des Budgets bei (`0 Bytes Disk-I/O` auf WorkSpaces).
@@ -2316,7 +2316,7 @@ Aufgabe – Implementiere Phase 34c (Viewport-Timer-Coalescing, atomarer Page+Fo
 * **Motivation & Ausgangslage:**
   * **Stiller Datenverlust beim Export (`exporter.py`):** `export_snapshot_to_csv()` öffnet die temporäre `.part`-Datei aktuell mit `errors="replace"`. Enthält die Tabelle Zeichen, die im Ziel-Encoding nicht darstellbar sind (z. B. `€`, `–`, Emojis beim Speichern als `latin-1`/`ascii`/`cp1252` via `Strg+S`), ersetzt Python sie still durch `?` und meldet den Export als erfolgreich.
   * **Fehlender Vollständigkeits-Check beim Export (`exporter.py`):** Falls `read_row_ids_slice()` durch eine vorgelagerte Inkonsistenz weniger Zeilen als erwartet liefert (`actual_chunk < chunk_len` oder `0`), bricht die Export-Schleife leise per `break` ab, führt `_atomic_replace_with_retry()` aus und meldet sogar `total_rows` als geschrieben.
-  * **Unbemerkte Dekodierfehler beim Import (`importer.py`):** PolarsGrid folgt beim Import bewusst dem **LibreOffice-Prinzip** (`errors="replace"` — kein harter Abbruch bei defekten Bytes in 5-GB-Legacy-CSVs). Aktuell werden erzeugte Dekodier-Ersetzungen (`\ufffd`) jedoch weder gezählt noch dem Nutzer gemeldet, sodass beim späteren `Strg+S` beschädigte Zeichen unbemerkt gespeichert werden können.
+  * **Unbemerkte Dekodierfehler beim Import (`importer.py`):** ArpoGrid folgt beim Import bewusst dem **LibreOffice-Prinzip** (`errors="replace"` — kein harter Abbruch bei defekten Bytes in 5-GB-Legacy-CSVs). Aktuell werden erzeugte Dekodier-Ersetzungen (`\ufffd`) jedoch weder gezählt noch dem Nutzer gemeldet, sodass beim späteren `Strg+S` beschädigte Zeichen unbemerkt gespeichert werden können.
   * **Quote-Anomalien (`importer.py`):** `csv.reader(..., strict=False)` bleibt wegen praxisüblicher unescaped Quotes (`24" Monitor`) bewusst aktiv; extrem große/vielzeilige Zellen oder ein am EOF offener Quote-Zustand sollten aber als Diagnose-Hinweis erfassbar sein.
 
 * **Lösungsdesign & Teilpakete:**
@@ -2362,7 +2362,7 @@ Aufgabe – Implementiere Phase 34d (Export-Encoding-Strenge, Export-Vollständi
 ### Phase 34e (Calc-Formel-Komfort für CSV-Aufbereitung, ~1–1,5 Tage): Datumsfunktionen, Büro-Text-/Prüffunktionen & skalierbares `ZÄHLENWENN` / `SUMMEWENN`
 
 * **Motivation & Ausgangslage:**
-  * PolarsGrid ist bewusst ein **High-Performance-CSV-Editor mit flüchtigen Hilfsformeln** (Werte werden exportiert, kein schwerfälliger Excel-Klon).
+  * ArpoGrid ist bewusst ein **High-Performance-CSV-Editor mit flüchtigen Hilfsformeln** (Werte werden exportiert, kein schwerfälliger Excel-Klon).
   * Um den Umstieg aus LibreOffice Calc / Excel im CSV-Büroalltag deutlich geschmeidiger zu machen, fehlen vor allem häufig genutzte **zeilenweise Datumsfunktionen**, ein paar **Text-/Logik-Klassiker** (v. a. `FINDEN`/`SUCHEN`, `TEXTVERKETTEN`, `WENNS`, `IST...`) sowie **bedingte Aggregate** (`ZÄHLENWENN`, `SUMMEWENN`, `MITTELWERTWENN`) für typische Datenprüfungs- und Gruppierungsaufgaben (z. B. Duplikat-Markierung `=ZÄHLENWENN(A:A; A2)>1`).
   * **Bewusste CSV-Editor-Abgrenzung (NICHT ändern / NICHT erzwingen):**
     * `ANZAHL` (`COUNT`) behält seine konsistente Zahlen-Erkennung (`_parse_calc_float`), damit `all_as_text=True`-CSVs konsistent mit `SUMME`/`MITTELWERT` funktionieren.
@@ -2479,7 +2479,7 @@ Aufgabe – Implementiere Phase 34f (Bugfix- & Härtungsrunde für 34c–34e):
 ### Phase 35 (Multi-Format-Importer Basis & Tabellenkalkulation, ~1–2 Tage): `.xlsx`, `.xls`, `.xlsb` & `.ods` (Excel & LibreOffice Calc)
 
 * **Motivation & Ausgangslage:**
-  * PolarsGrid soll langfristig nicht nur Roh-CSV, sondern alle tabellarisch überführbaren Dateiformate öffnen, bearbeiten und als saubere CSV exportieren können.
+  * ArpoGrid soll langfristig nicht nur Roh-CSV, sondern alle tabellarisch überführbaren Dateiformate öffnen, bearbeiten und als saubere CSV exportieren können.
   * `.xlsx`, `.xls`, `.xlsb` (Excel) sowie `.ods` (OpenDocument Spreadsheet – LibreOffice Calc als spiritueller Verwandter!) sind nativ tabellarisch und lassen sich mit einer einzigen schlanken Rust-Bibliothek (`python-calamine`) schnell und plattformübergreifend (Windows, Linux, macOS) einlesen — ohne Zwischen-CSV auf Platte und direkt in die bestehende `65.536`-Zeilen-`TempStore`-Architektur.
 
 * **Lösungsdesign & Teilpakete:**
@@ -2494,14 +2494,14 @@ Aufgabe – Implementiere Phase 34f (Bugfix- & Härtungsrunde für 34c–34e):
      * Klare Fehlermeldung bei passwortgeschützten oder nicht-tabellarischen/beschädigten Dateien.
   3. **Import-Assistent, Datei-Dialog & persistenter „Zuletzt geöffnet“-Ordner (`import_wizard.py`, `main_window.py`, `locales/*.json`):**
      * Datei-Öffnen-Dialog & Drag-and-Drop um `.xlsx`, `.xls`, `.xlsb`, `.ods` erweitern.
-     * **Persistenter Öffnen-Ordner über Neustarts hinweg:** `MainWindow._last_open_dir` wird beim Öffnen einer Datei persistent gespeichert (z. B. über `QSettings`, analog zur UI-Sprache) und beim nächsten App-Start wieder geladen, sodass *„Datei → Öffnen“* direkt im zuletzt mit PolarsGrid genutzten Ordner startet (mit sauberem Fallback auf `Path.home()`, falls der Ordner inzwischen nicht mehr existiert).
+     * **Persistenter Öffnen-Ordner über Neustarts hinweg:** `MainWindow._last_open_dir` wird beim Öffnen einer Datei persistent gespeichert (z. B. über `QSettings`, analog zur UI-Sprache) und beim nächsten App-Start wieder geladen, sodass *„Datei → Öffnen“* direkt im zuletzt mit ArpoGrid genutzten Ordner startet (mit sauberem Fallback auf `Path.home()`, falls der Ordner inzwischen nicht mehr existiert).
      * Im `ImportWizardDialog` CSV-spezifische Felder (Trennzeichen, Encoding, Quote, EOL) bei Spreadsheet-Dateien sauber ausblenden und stattdessen ein **Arbeitsblatt-Dropdown („Tabelle / Sheet“)** mit sofortiger Live-Vorschau einblenden; gemeinsame Optionen (`has_header`, `skip_rows`, `all_as_text`, `trim_whitespace`, Spaltentyp-Dropdowns) bleiben unverändert nutzbar.
 
 * **Akzeptanzkriterien:**
   1. `.xlsx`, `.xls`, `.xlsb` und `.ods` lassen sich über den Öffnen-Dialog und Drag-and-Drop laden, inklusive Arbeitsblatt-Auswahl mit Live-Vorschau im `ImportWizardDialog`.
   2. Alle Daten werden blockweise (`BATCH_SIZE = 65_536`) über `TempStore` (RAM-First + LZ4-Spill, niemals direktes `pa.OSFile`/`pa.ipc` außerhalb von `temp_store.py`) eingelesen; `all_as_text=True` erhält führende Nullen.
   3. „Speichern“ überschreibt niemals die Original-`.xlsx`/`.xls`/`.xlsb`/`.ods`-Datei, sondern bietet sauber den CSV-Export (`<stem>.csv`) an.
-  4. *„Datei → Öffnen“* merkt sich den Ordner der zuletzt mit PolarsGrid geöffneten Datei persistent über App-Neustarts hinweg (inkl. sicherem Fallback auf `Path.home()`, wenn der Ordner gelöscht/verschoben wurde).
+  4. *„Datei → Öffnen“* merkt sich den Ordner der zuletzt mit ArpoGrid geöffneten Datei persistent über App-Neustarts hinweg (inkl. sicherem Fallback auf `Path.home()`, wenn der Ordner gelöscht/verschoben wurde).
   5. Bestehende öffentliche Signaturen in `types.py` und `csv_engine.py` bleiben unverändert (`engine/` `PySide6`-frei, `ui/` `pyarrow`-frei); `locales/de.json` und `locales/en.json` sind 1:1 synchron.
   6. Automatisierte Engine- und `pytest-qt`-Tests (Multi-Sheet-`.xlsx`/`.ods`/`.xls`/`.xlsb`, Datums-/Zahlen-/Textzellen, `all_as_text`, Speichern-Schutz, persistenter Öffnen-Ordner inkl. Fallback, Fehlerfälle) sowie `pytest` und `ruff check .` laufen grün.
 
@@ -2532,12 +2532,12 @@ Aufgabe – Implementiere Phase 35 (Multi-Format-Importer-Grundlage & Tabellenka
 
 * **Motivation & Ausgangslage:**
   * Bei längerer Arbeit an großen Tabellen (1M–10M Zeilen) darf ein unerwarteter Absturz (Python-Exception, nativer PyArrow/Polars/Qt-Crash, Stromausfall, OS-Neustart) nicht zum vollständigen Verlust ungespeicherter Änderungen führen.
-  * **Besonderheit der PolarsGrid-Architektur:** Im RAM-First-Modus (`"auto"`/`"turbo"`) auf langsamen Disks (z. B. Amazon WorkSpaces) darf Auto-Save **niemals** alle paar Minuten eine 5-GB-CSV komplett neu auf Platte kopieren. Zudem löscht `cleanup_stale_sessions()` in `src/csv_editor/engine/temp_store.py` verwaiste Session-Ordner nach einem Absturz bisher automatisch.
+  * **Besonderheit der ArpoGrid-Architektur:** Im RAM-First-Modus (`"auto"`/`"turbo"`) auf langsamen Disks (z. B. Amazon WorkSpaces) darf Auto-Save **niemals** alle paar Minuten eine 5-GB-CSV komplett neu auf Platte kopieren. Zudem löscht `cleanup_stale_sessions()` in `src/csv_editor/engine/temp_store.py` verwaiste Session-Ordner nach einem Absturz bisher automatisch.
   * **Lösung:** Schlankes, atomares **Delta-/Snapshot-Auto-Save** in einem eigenen, reboot-sicheren Recovery-Ordner (formatunabhängig für CSV, `.xlsx`/`.xls`/`.xlsb`/`.ods` sowie künftige Formate wie JSON/XML), kombiniert mit globalen Crash-Handlern (`sys.excepthook`, `threading.excepthook`, `faulthandler`) und einem klaren **Wiederherstellungs-Dialog beim Neustart**.
 
 * **Lösungsdesign & Teilpakete:**
   1. **Persistenter Recovery-Store & Delta-Checkpoints (`src/csv_editor/engine/recovery.py`, `temp_store.py`, `csv_engine.py`, `user_config.py`):**
-     * **Eigener, reboot-sicherer Recovery-Ordner (NICHT `/tmp` / `tmpfs`):** Plattformspezifischer persistenter Ordner (Windows `%LOCALAPPDATA%\PolarsGrid\recovery`, Linux `~/.local/share/PolarsGrid/recovery` bzw. `~/.cache/PolarsGrid/recovery`, macOS `~/Library/Application Support/PolarsGrid/recovery`), strikt getrennt vom flüchtigen `TempStore`-Session-Ordner, sodass `cleanup_stale_sessions()` niemals aktive Recovery-Checkpoints weglöscht.
+     * **Eigener, reboot-sicherer Recovery-Ordner (NICHT `/tmp` / `tmpfs`):** Plattformspezifischer persistenter Ordner (Windows `%LOCALAPPDATA%\ArpoGrid\recovery`, Linux `~/.local/share/ArpoGrid/recovery` bzw. `~/.cache/ArpoGrid/recovery`, macOS `~/Library/Application Support/ArpoGrid/recovery`), strikt getrennt vom flüchtigen `TempStore`-Session-Ordner, sodass `cleanup_stale_sessions()` niemals aktive Recovery-Checkpoints weglöscht.
      * **Formatunabhängiges, atomares Checkpoint-Format (`manifest.json` + Deltas):**
        * Schreibt jeden Checkpoint **atomar** (`.part` + `os.replace()` bzw. neues Generation-Verzeichnis + atomarer Pointer-Tausch), sodass selbst ein Absturz *während* des Speicherns den vorherigen intakten Checkpoint nicht beschädigt.
        * **Zero-5GB-Copy-Prinzip:** Statt die unveränderte Original-Quelldatei zu duplizieren, speichert der Checkpoint:
@@ -2549,7 +2549,7 @@ Aufgabe – Implementiere Phase 35 (Multi-Format-Importer-Grundlage & Tabellenka
      * **Sauberes Lifecycle- & Mehr-Instanzen-Handling:**
        * Jede Session trägt PID + Startzeitstempel (`session_id`, `pid`, `started_at`).
        * Beim normalen `Speichern` (`Strg+S`) wird der dirty-Checkpoint aufgeräumt; beim normalen Beenden (nach „Verwerfen“ oder „Speichern“) wird das Session-Recovery-Verzeichnis deterministisch gelöscht.
-       * Beim Start erkennt der Recovery-Scanner nur Sessions **nicht mehr lebender PIDs** (nutzt `_pid_is_alive`, sodass parallel geöffnete PolarsGrid-Instanzen niemals fälschlich als abgestürzt gemeldet werden).
+       * Beim Start erkennt der Recovery-Scanner nur Sessions **nicht mehr lebender PIDs** (nutzt `_pid_is_alive`, sodass parallel geöffnete ArpoGrid-Instanzen niemals fälschlich als abgestürzt gemeldet werden).
      * **Lock-Disziplin & Asynchronität:** Hintergrund-Auto-Save arbeitet über `QThreadPool` auf einem gepinnten Snapshot (`_pin_snapshot_with_formulas()`) und blockiert weder Main-Thread noch `CsvEngine._lock`.
      * **Konfigurierbar in `UserConfig` & `SettingsDialog`:** `autosave_enabled: bool = True`, `autosave_interval_seconds: int = 120`, `autosave_max_mb: int = 256`.
   2. **Absturzsicherheit zur Laufzeit & Crash-Diagnose (`src/csv_editor/main.py`, `src/csv_editor/engine/recovery.py`):**
@@ -2595,7 +2595,7 @@ Aufgabe – Implementiere Phase 35b (Crash-Safety, Delta-Auto-Save & Recovery-Di
 
 * **Motivation & Ausgangslage:**
   * JSON-Exporte (REST-API-Dumps, Logs, Datenbank-Exporte) liegen in der Praxis entweder als zeilenbasiertes **NDJSON / `.jsonl`** (oft mehrere GB groß) oder als **JSON-Array von Objekten** (`[{...}, {...}]` bzw. `{ "data": { "items": [...] } }`) vor.
-  * PolarsGrid soll alle tabellarisch darstellbaren JSON-Dateien speicherschonend öffnen, optional verschachtelte Objekte abflachen (`user.name`) und nicht-tabellarische JSON-Strukturen sauber erkennen und rückmelden.
+  * ArpoGrid soll alle tabellarisch darstellbaren JSON-Dateien speicherschonend öffnen, optional verschachtelte Objekte abflachen (`user.name`) und nicht-tabellarische JSON-Strukturen sauber erkennen und rückmelden.
 
 * **Lösungsdesign & Teilpakete:**
   1. **Streaming-JSON- & NDJSON-Importer (`src/csv_editor/engine/importers/json_importer.py`):**
@@ -2688,27 +2688,27 @@ Aufgabe – Implementiere Phase 37 (Streaming-Import für `.xml`):
 ### Phase 38 (Plattform-Erweiterung & Release, ~1–2 Tage): macOS-Release (`.app` / `.dmg`, macOS-Feinschliff & GitHub-Actions-Build)
 
 * **Motivation & Ausgangslage:**
-  * PolarsGrid ist im Backend (`polars`, `pyarrow`, `PySide6`, `psutil`, `python-calamine`, `ijson`, Lockfiles, `pa.OSFile`) bereits weitgehend plattformunabhängig.
+  * ArpoGrid ist im Backend (`polars`, `pyarrow`, `PySide6`, `psutil`, `python-calamine`, `ijson`, Lockfiles, `pa.OSFile`) bereits weitgehend plattformunabhängig.
   * Ziel dieser Phase ist ein vollwertiges, sauber bedienbares **macOS-Release** (primär Apple Silicon `arm64`, optional Intel `x86_64`) als natives `.app`-Bundle / `.dmg`-Image, reproduzierbar gebaut über GitHub Actions.
 
 * **Lösungsdesign & Teilpakete:**
   1. **macOS-Integration & UX-Feinschliff (`main.py`, `user_config.py`, `main_window.py`, `table_view.py`):**
-     * **Finder-Integration (`QFileOpenEvent`):** Eigene `QApplication`-Unterklasse in `main.py` / `main_window.py`, die `QFileOpenEvent` abfängt, damit Doppelklick im Finder, „Öffnen mit PolarsGrid“ und Ziehen einer Datei auf das Dock-Icon (für `.csv`, `.tsv`, `.xlsx`, `.xls`, `.xlsb`, `.ods`, `.json`, `.jsonl`, `.xml`) zuverlässig funktionieren.
+     * **Finder-Integration (`QFileOpenEvent`):** Eigene `QApplication`-Unterklasse in `main.py` / `main_window.py`, die `QFileOpenEvent` abfängt, damit Doppelklick im Finder, „Öffnen mit ArpoGrid“ und Ziehen einer Datei auf das Dock-Icon (für `.csv`, `.tsv`, `.xlsx`, `.xls`, `.xlsb`, `.ods`, `.json`, `.jsonl`, `.xml`) zuverlässig funktionieren.
      * **Shortcuts, Menüleiste & Modifier-Audit:**
        * `QAction.MenuRole` für *Einstellungen* (`PreferencesRole`), *Beenden* (`QuitRole`) und *Über* (`AboutRole`) sauber setzen, damit das macOS-App-Menü idiomatisch aussieht.
        * Alle `ControlModifier`- / `MetaModifier`-Checks in `table_view.py` (Auto-Fill `copy_only`, Navigation, Mehrfachauswahl) sowie Trackpad-Scrolling und HiDPI/Retina-Darstellung auf macOS-Konventionen (`⌘` / `⌥`) prüfen und ggf. plattformspezifisch abstimmen.
-     * **Idiomatischer Config-Pfad (`user_config.py`):** Unter `sys.platform == "darwin"` Standardpfad `~/Library/Application Support/PolarsGrid/config.json` (mit automatischem Fallback/Lesen von `~/.config/PolarsGrid/config.json`, falls bereits vorhanden).
+     * **Idiomatischer Config-Pfad (`user_config.py`):** Unter `sys.platform == "darwin"` Standardpfad `~/Library/Application Support/ArpoGrid/config.json` (mit automatischem Fallback/Lesen von `~/.config/ArpoGrid/config.json`, falls bereits vorhanden).
   2. **PyInstaller-macOS-Spec & `.dmg`-Erzeugung (`packaging/macos/`):**
-     * PyInstaller-`.spec`-Datei für `PolarsGrid.app` inkl. `Info.plist` (`CFBundleDocumentTypes` für unterstützte Dateiendungen, `NSHighResolutionCapable=True`, Version/Bundle-ID), App-Icon (`.icns`) und korrektem Einbinden von `src/csv_editor/locales/*.json`.
-     * Skript zum Erstellen eines sauberen `.dmg`-Images (`hdiutil create`) inkl. `Applications`-Symlink sowie Rauchtest (`PolarsGrid.app/Contents/MacOS/PolarsGrid run --help` + GUI-Starttest).
+     * PyInstaller-`.spec`-Datei für `ArpoGrid.app` inkl. `Info.plist` (`CFBundleDocumentTypes` für unterstützte Dateiendungen, `NSHighResolutionCapable=True`, Version/Bundle-ID), App-Icon (`.icns`) und korrektem Einbinden von `src/csv_editor/locales/*.json`.
+     * Skript zum Erstellen eines sauberen `.dmg`-Images (`hdiutil create`) inkl. `Applications`-Symlink sowie Rauchtest (`ArpoGrid.app/Contents/MacOS/ArpoGrid run --help` + GUI-Starttest).
   3. **Automatisierte GitHub-Actions-Release-Pipeline (`.github/workflows/release-macos.yml`):**
      * Baut auf `macos-14` / `macos-15` (Apple Silicon `arm64`) automatisch bei Release-Tags (`v*`) oder manuellem `workflow_dispatch`: `pytest`, `ruff check`, PyInstaller `.app`-Build, `.dmg`-Erzeugung und Upload als Release-/Workflow-Artefakt.
      * **Optionales Code-Signing & Apple-Notarization (vorbereitet via GitHub Secrets):** Wenn `APPLE_DEVELOPER_ID`, `APPLE_CERT_P12`, `APPLE_ID` / `APPLE_APP_PASSWORD` / `APPLE_TEAM_ID` als Secrets hinterlegt sind, werden `codesign --options runtime` und `xcrun notarytool submit --wait` + `xcrun stapler staple` automatisch ausgeführt; ohne Secrets läuft der Build trotzdem erfolgreich als unsigniertes Community-`.dmg` durch (inkl. dokumentiertem Hinweis für Nutzer in `README.md`).
 
 * **Akzeptanzkriterien:**
-  1. `QFileOpenEvent`, macOS-`MenuRole`, Retina/HiDPI und Config-Pfad (`~/Library/Application Support/PolarsGrid/config.json`) sind implementiert und durch Unit-/Mock-Tests abgesichert (auch unter Windows/Linux ausführbar).
+  1. `QFileOpenEvent`, macOS-`MenuRole`, Retina/HiDPI und Config-Pfad (`~/Library/Application Support/ArpoGrid/config.json`) sind implementiert und durch Unit-/Mock-Tests abgesichert (auch unter Windows/Linux ausführbar).
   2. Bestehende öffentliche Signaturen in `types.py` und `csv_engine.py` bleiben unverändert (`engine/` `PySide6`-frei, `ui/` `pyarrow`-frei).
-  3. PyInstaller-Spec (`PolarsGrid.app`), `.dmg`-Build-Skript und GitHub-Actions-Workflow erzeugen auf einem macOS-Runner ein startfähiges `PolarsGrid.app` / `.dmg` inkl. eingebetteter Sprachdateien (`locales/*.json`) und dokumentierten Dokumenttypen (`Info.plist`).
+  3. PyInstaller-Spec (`ArpoGrid.app`), `.dmg`-Build-Skript und GitHub-Actions-Workflow erzeugen auf einem macOS-Runner ein startfähiges `ArpoGrid.app` / `.dmg` inkl. eingebetteter Sprachdateien (`locales/*.json`) und dokumentierten Dokumenttypen (`Info.plist`).
   4. Optionales Code-Signing & Notarization greift automatisch bei gesetzten Secrets und überspringt sauber, wenn keine Apple-Developer-Credentials konfiguriert sind.
   5. `README.md` dokumentiert die macOS-Installation (inkl. Gatekeeper-Hinweis bei unsignierten Builds sowie `uv`/Homebrew-Alternative); `pytest` und `ruff check .` laufen grün.
 
@@ -2722,12 +2722,221 @@ Aufgabe – Implementiere Phase 38 (macOS-Integration, `.app`/`.dmg`-Packaging &
 1. macOS-Feinschliff im Code:
    - Unterstütze `QFileOpenEvent` beim GUI-Start (`main.py` / `main_window.py`) für Finder-Doppelklick und Dock-Drop.
    - Setze korrekte `QAction.MenuRole`-Werte im `MainWindow` und prüfe Modifier-Handling (`ControlModifier`/`AltModifier`) in `table_view.py` auf macOS-Tauglichkeit.
-   - Ergänze in `user_config.py` den idiomatischen macOS-Pfad (`~/Library/Application Support/PolarsGrid/config.json` unter `darwin`, inkl. Abwärts-Fallback auf `~/.config/PolarsGrid/config.json`).
+   - Ergänze in `user_config.py` den idiomatischen macOS-Pfad (`~/Library/Application Support/ArpoGrid/config.json` unter `darwin`, inkl. Abwärts-Fallback auf `~/.config/ArpoGrid/config.json`).
 
 2. Packaging & CI-Release (`packaging/macos/`, `.github/workflows/release-macos.yml`, `README.md`):
-   - Erstelle eine PyInstaller-Spec für `PolarsGrid.app` (inkl. `Info.plist` mit `CFBundleDocumentTypes` für alle unterstützten Formate, `NSHighResolutionCapable`, gebündelten `locales/*.json`) sowie ein `.dmg`-Build-Skript.
+   - Erstelle eine PyInstaller-Spec für `ArpoGrid.app` (inkl. `Info.plist` mit `CFBundleDocumentTypes` für alle unterstützten Formate, `NSHighResolutionCapable`, gebündelten `locales/*.json`) sowie ein `.dmg`-Build-Skript.
    - Erstelle einen GitHub-Actions-Workflow (`macos-14` / `arm64`), der `pytest`, `ruff check`, `.app`/`.dmg`-Build, Smoke-Tests und optionales `codesign` + `notarytool` (sofern Secrets gesetzt sind) ausführt.
    - Dokumentiere Build & Installation für macOS in `README.md`.
 
 3. Schreibe Tests für den macOS-Config-Pfad, `QFileOpenEvent`-Handling und `MenuRole` und führe `pytest` sowie `ruff check .` aus, bis alles grün ist.
 ```
+
+---
+
+### Phase 39 (Sicherheits- & Datenintegritäts-Audit-Härtung, ~3–4 Tage): Vollständige Behebung aller Befunde zu Datensicherheit, Datenverlust & stiller Korruption
+
+* **Motivation & Ausgangslage:**
+  * Ein tiefes Code-Audit über alle ~50 Engine-, Importer-, UI-, Packaging- und CI-Module (Fokus: **Datenunsicherheit** – sowohl *Security/Vertraulichkeit* als auch *Datenintegrität & Schutz vor Datenverlust*) hat konkrete Sicherheitslücken, Nebenläufigkeits-/Überschreibungsfehler und Fälle stiller Datenkorruption identifiziert.
+  * Ziel dieser Phase ist die vollständige, **100 % vertragskonforme** Behebung aller Audit-Befunde (ohne Umbenennung öffentlicher Klassen/Felder/Signaturen in `types.py` oder `csv_engine.py`, `engine/` strikt `PySide6`-frei, `ui/` strikt `pyarrow`-frei) in drei sauber getesteten Teilwellen (**39a → 39b → 39c**).
+  * *Abgrenzung:* Persistentes Delta-Auto-Save & Absturz-Wiederherstellung sind bereits separat in **Phase 35b** spezifiziert und werden hier nicht dupliziert.
+  * *Produkt-Entscheidung (Export-Rohdatentreue):* **Maximale Rohdatentreue bleibt immer der Standard.** Schutz gegen CSV-/Excel-Formel-Injection (`=`, `+`, `-`, `@`, `\t`, `\r`) wird ausschließlich als **standardmäßig deaktivierte Opt-in-Option** beim Speichern/Exportieren angeboten (`sanitize_formulas: bool = False`).
+
+* **Lösungsdesign & Teilpakete (3 Wellen):**
+
+  #### Teilpaket 39a (Welle 1 / P0 – Kritische Sicherheit, Datenverlust- & Nebenläufigkeitsschutz, ~1–1,5 Tage)
+  1. **Ausdrucks-Sandbox & Sicherheitswarnungen härten (`formulas.py`, `recipe.py`, `recipe_panel.py`, `python_calc.py`, `locales/*.json`):**
+     * **Keine rohen Module in `eval()`:** In `formulas.py` die rohen Module `pl`, `re` und `datetime` durch eingefrorene Allowlist-Proxies ersetzen (`SafePolarsNamespace` nur mit reinen Ausdrucks-Konstruktoren wie `col`, `lit`, `when`, `coalesce`, `concat_str` – **keine** `os`/`selectors`/`DataFrame`/`LazyFrame`/Datei-/Netzwerk-/Clipboard-I/O-APIs und kein `map_elements`; für Python-Modus nur reine Funktions-Proxies für `re`/`datetime`).
+     * **AST-Allowlist:** `_validate_safe_expr_ast()` auf strikte Node-Allowlist umstellen (verbiete `GeneratorExp`, `Lambda`, `NamedExpr`, `format`/`format_map`, Frame-Attribute `gi_frame`/`cr_frame`/`ag_frame`/`tb_frame`/`f_back`/`f_globals`/`f_builtins`/`f_locals` sowie `_BLOCKED_PYTHON_NAMES` auch auf `ast.Attribute`). Sicherheitshinweis in `RecipeCodeWarningDialog` klar formulieren (Vertrauensgrenze = Nutzerfreigabe).
+     * **HTML-/RichText- & CLI-Injection schließen:** In `RecipeCodeWarningDialog`, `RecipePanelDialog`, `ImportWizardDialog`, `JaggedRepairDialog`, `ColumnTypeDialog`, `DateFormatDialog` sowie allen `QMessageBox`-/`QToolTip`-Aufrufen mit Dateinamen, Rezeptnamen, Lock-Infos oder Zellinhalten konsequent `html.escape()` (bei HTML-Labels) bzw. `Qt.TextFormat.PlainText` setzen. In `format_code_steps_preview()` ANSI-Escapes (`\x1b[...]`) und Steuerzeichen (`\r`) sichtbar maskieren.
+     * **CLI-Copy & Rezept-Dateiname sanitizen (`recipe_panel.py`, `recipe.py`):** In `_build_cli_command()` und `_on_save_template()` `recipe.name` per strikter Dateinamen-Allowlist (`[^A-Za-z0-9._-]`) bereinigen, plattformgerecht quoten (`shlex.quote` / PowerShell-Single-Quotes), `--allow-code` nicht blind vorbefüllen; `Recipe.load()` mit Größenlimit (z. B. 5 MB), `Recipe.save()` atomar (`.part` + `os.replace()`), unbekannte `step.kind` per `ValueError` ablehnen statt still zu ignorieren.
+  2. **Datenverlust-Schutz bei Speichern, Abbrechen & Nebenläufigkeit (`main_window.py`, `workers.py`, `csv_engine.py`, `temp_store.py`):**
+     * **Filtered-Save + Close/Open/New-Bug schließen (`main_window.py`):** `Strg+S` darf bei aktivem Filter (`visible_rows < total_rows`) die Originaldatei nicht ungeschützt auf den Filterausschnitt verkürzen (bei „Nur gefilterte Zeilen“ zwingend in „Speichern unter“ auf neue Datei verzweigen); `close_after_save` / `on_saved_callback` nur ausführen, wenn das Gesamtdokument tatsächlich gespeichert (`_clean_snapshot` == gespeicherter Snapshot) wurde.
+     * **Post-Commit-Cancel-Race & Optimistic Concurrency (`workers.py`, `csv_engine.py`, `main_window.py`):** `raise_if_cancelled()` *nach* `self._fn(...)` in `TaskWorker.run()` entfernen (Abbruch nur *vor* Commit in der Engine). In `CsvEngine._push_snapshot()` / `_commit_with_overlay()` CAS-Prüfung (`self._current_snapshot is source_snapshot` + Dokument-Generation-ID) erzwingen und in allen 12 betroffenen Mutatoren `_pin_snapshot()` bis *nach* dem Commit halten. Eingehende `QFileOpenEvent`/Drop-Events während aktiver Schreib-Tasks sperren/einreihen.
+     * **`TempStore`-GC, Spill-Rollback, Reader-Synchronisation & Permissions (`temp_store.py`, `main_window.py`):**
+       * Aktive `ManagedIpcWriter`-Ziele und OOC-Scratch-Dateien vor `release_unreferenced()` schützen; `PermissionError` bei `unlink()` unter Windows verzögert aufräumen statt den Commit abzubrechen.
+       * In `_spill_in_memory_file_locked()` RAM-Eintrag erst *nach* erfolgreichem Disk-Write+Close entfernen und Cleanup-Fehler im `except`-Block separat abfangen (0 % Risiko eines RAM-Verlusts bei `ENOSPC`/AV-Lock).
+       * `ManagedIpcReader` per Lock/Refcounting thread-sicher kapseln; `close_all()` auf gepinnte Reader warten lassen bzw. deterministisch absichern.
+       * Session-Temp-Verzeichnisse (`_session_dir`, `_polars_temp_dir`) unter POSIX atomar mit `0o700` anlegen (`tempfile.mkdtemp` / `os.chmod`) und `atexit`-Cleanup registrieren; `csv_editor_crash.log` aus dem geteilten `/tmp` in einen privaten Benutzerordner (`0o600`) verlagern. *(Entscheidung: Stufe A genügt vorerst; optionale Verschlüsselung ruhender Spill-Dateien lässt sich dank zentraler `TempStore`-Kapselung später bei Bedarf sauber nachrüsten.)*
+  3. **Spreadsheet-OOM- & ZIP-Bomben-Schutz (`spreadsheet.py`):**
+     * Vor `CalamineWorkbook.from_path()` ZIP-Einträge via `zipfile.ZipFile` auf maximale dekomprimierte Gesamt-/Einzelgröße und Kompressionsrate prüfen sowie Worksheet-Dimensionen (`<dimension ref="..."/>` / Zellspannweite) gegen Sparse-Matrix-Bomben (`A1` + `XFD1048576`) validieren; `_preview_cache` nach Byte-/Zellzahl begrenzen und doppeltes Sheet-Laden bei `sheet_name=None` beseitigen.
+  4. **CI-Script-Injection sofort schließen (`.github/workflows/release.yml`):**
+     * `inputs.release_version` ausschließlich über `env:` übergeben und streng gegen `^[0-9A-Za-z._-]+$` validieren; `permissions: contents: read` auf Top-Level und `contents: write` nur im Job `publish-release`; `secrets: inherit` durch explizite Secret-Liste ersetzen.
+
+  #### Teilpaket 39b (Welle 2 / P1 – Stille Datenkorruption & Export-/Locking-Integrität eliminieren, ~1–1,5 Tage)
+  1. **Exakte IDs, Zahlen, Daten, Text- & Formel-Integrität (`importer.py`, `numbers.py`, `dates.py`, `mojibake.py`, `operations.py`, `formulas.py`, `_autofill.py`, `_arrow_utils.py`, `overlay.py`):**
+     * **>53-/64-Bit-ID-Schutz:** Ganzzahlen außerhalb `[INT64_MIN, INT64_MAX]` bei Typ-Inferenz/`"number"` niemals still zu `Float64` runden (als `String` erhalten); Gang-1 `column_types="number"` direkt über `Int64`-Parser statt `Float64`-Roundtrip; `Int64 -> Float64`-Aufweitung bei Werten `|v| > 2^53` vermeiden; in `_autofill.py` Ganzzahlreihen mit Python-`int` berechnen und pauschales `round(val, 10)` entfernen; `infer_arrow_type_from_sample()` bei gemischtem `bool` + Zahl zu `pa.string()` statt `0`/`1`.
+     * **Zahlenkonvertierung (`numbers.py`):** Tausender-/Dezimaltrennzeichen spaltenbasiert auflösen (verhindert Faktor-1.000-Verfälschung bei `"1,000"`/`"1.000"`); Python-Unterstrich-Literale (`"2024_01"`) ablehnen; fehlende `pa.types.is_string`-Prüfung bei Batch-1+ `target_type="number"` + `keep_text` ergänzen; `live_phys_mask` berücksichtigen (gelöschte Zeilen dürfen Konvertierung nicht sabotieren); `try_parse_float()` gegen `"1.2,5"` härten.
+     * **Datumskonvertierung (`dates.py`, `_formula_dates.py`):** Spaltenweite DMY-vs.-MDY-Erkennung statt zeilenweiser Vertauschung; Zeitzonen-Offsets nach UTC normalisieren oder kennzeichnen; `changed_count` auch bei `keep_unparsed=False` korrekt zählen; `unix_ts` für s/ms/µs/ns und `inf`/`nan` absichern; Excel-1900-Serial `1..59` korrigieren.
+     * **Anti-Mojibaker, Replace All & Formeln:** In `mojibake.py:_is_improvement()` mindestens `new_exp >= orig_exp` und plausible Ziel-Codepoints fordern (kein Korruptieren von `'heiß“'`, `'Spaß…'`, `'groß–klein'`); in `operations.py:1255` bei case-insensitivem Literal-Replace `$` → `$$` escapen; in `formulas.py` den `1 + 1e-12`-Rundungshack entfernen, `ROUNDUP`/`ROUNDDOWN`-Float-Kanten fixen, `FormulaCompiler` bei Nicht-`CellRefNode`-Kriterien in `COUNTIF`/`SUMIF`/`AVERAGEIF` korrekt behandeln, `only_visible=False` konsistent auf `unfiltered_snap` auswerten und `calc_parser.py` gegen tiefe Rekursion / >4300-stellige Literale / `DATE(1e20;1;1)` absichern.
+  2. **CSV-Sniffer, Importer & Multi-Format-Importer (`sniffer.py`, `importer.py`, `json_importer.py`, `xml_importer.py`, `spreadsheet.py`, `importers/__init__.py`):**
+     * Bei explizitem `line_terminator` nicht nur die ersten 64 KB prüfen; PyArrow Gang-1 `time32`/`inf`/`nan`-Mutationen unterbinden; in `sniffer.py` CP1250/CP1251/etc. nicht pauschal auf `cp1252` überschreiben, `final=(not is_truncated)` setzen und `advance_quote_state()` / Explicit-EOL-`O(N²)`-Pufferung fixen.
+     * **JSON:** `ijson(..., use_float=False)` (behebt `uint64 >= 2^63`-Crash & Dezimalverlust), Flatten-Key-Kollisionen disambiguieren, iteratives Flattening + Tiefen-/Größenlimits für `"$"`-Root/NDJSON-Zeilen, robuste `.jsonl`-Erkennung bei defekter Zeile 1, Encoding-/NUL-Diagnostik durchreichen.
+     * **XML:** Expat-DTD-/Entity-Handler strikt sperren (`XmlImportError`), Mixed-Content `child.tail` & leere Wiederholungs-Slots erhalten, iteratives Flattening + Limits, Diagnostik durchreichen.
+     * **Spreadsheet:** `_MAX_EXACT_INT_FLOAT = float(1 << 53)`, Hinweis auf fehlende/fehlerhafte Formel-Caches in `ImportDiagnostics`, Vorschau-/Import-Spaltenindex-Konsistenz und endungslose `.xls`-Dateien korrekt zulassen.
+  3. **Atomarer Export, Formel-Injection Opt-in & `file_lock.py` (`exporter.py`, `types.py`, `export_dialog.py`, `file_lock.py`, `main_window.py`):**
+     * **CSV-Export (`exporter.py`):** Optionale `sanitize_formulas: bool = False` in `CsvExportConfig` (Standard `False` = 100 % Rohdatentreue!) + entsprechende Opt-in-Checkbox im `ExportDialog`; bei `os.fsync()` nur `EINVAL`/`ENOTSUP`/`EROFS` ignorieren (niemals `EIO`/`ENOSPC`); POSIX-Dateirechte erhalten & Symlinks auflösen; Elternverzeichnis-`fsync()` unter POSIX; `QUOTE_NONE`-/Escapechar-Parität mit Importer herstellen.
+     * **Kooperatives Locking (`file_lock.py`):** Atomarer Heartbeat (`.part` + `os.replace()`, `O_NOFOLLOW`, 64-KB-Leselimit); Token-Mismatch invalidiert `_lock_path` und `check_foreign_lock()`/`acquire()` prüfen immer gegen Disk; Stale-Takeover-TOCTOU entschärfen; Fingerprint *vor* Import erfassen und unmittelbar vor `os.replace()` erneut prüfen; alten Lock erst nach erfolgreichem Laden freigeben.
+
+  #### Teilpaket 39c (Welle 3 / P2 – UI-/Clipboard-Härtung, Eco-RAM-Stabilität & CI/Packaging-Hygiene, ~1 Tag)
+  1. **UI-Schutz, `[Read-Only]`, Viewport-Model & Clipboard (`main_window.py`, `export_dialog.py`, `table_model.py`, `table_view.py`, `_editing.py`, `jagged_repair.py`, `mojibake_repair.py`, `jagged_repair_dialog.py`):**
+     * Zentrales `[Read-Only]`-Gate im `VirtualCsvTableModel` (`flags()`, `setData()`) und allen mutierenden Aktionen in `MainWindow`/`CsvTableView`.
+     * Überschreib-Bestätigung im `ExportDialog` (wenn Datei existiert) und in der Rezept-Dropzone; `_current_file` & Lock bei Teil-Export (`only_visible=True`) unverändert lassen; Warnung vor `Strg+S` bei `skip_rows > 0` oder Import-Integritätswarnungen; Weg-2-Jagged-Repair nach Laden als `is_dirty = True` markieren; `_on_exported()` gegen den tatsächlich exportierten Snapshot prüfen.
+     * `table_model.py`: `_generation` in `setData()` erhöhen; `_header_tooltips` in `_apply_materialized_edit()` aktualisieren (`IndexError`-Fix); Cache-Miss-`EditRole` gegen versehentliches Überschreiben mit `""` schützen.
+     * `table_view.py` / `_editing.py`: `Ctrl+Arrow` frei von GUI-Aufrufen auf Worker-Threads halten; einspaltige Leerzellen beim TSV-Paste erhalten; Paste respektiert ausgeblendete Spalten; `\x00` beim Paste bereinigen; disjunkte `delete_cells_shift`-Selektionen korrekt behandeln (keine Bounding-Box-Löschung unselektierter Zellen); `copy_selection()` nach Zellanzahl begrenzen/asynchronisieren; Dialog-Worker beim Schließen sauber abbrechen.
+     * Weg 1A/1B in `jagged_repair.py`: `_is_empty_cell` statt `is not None` und `cur_overlay`-Typen respektieren.
+  2. **Out-of-Core-Stabilität, ReDoS & Hygiene (`_out_of_core.py`, `temp_store.py`, `overlay.py`, `operations.py`, `user_config.py`, `.github/workflows/*`, `packaging/*`):**
+     * Multi-Pass-Fan-In-Limit für `_merge_sorted_runs_to_row_ids()` + LRU-Handle-Cap für `TempStore._open_readers` + `glob=False` bei `pl.scan_ipc()` + volle 200er-Stichprobe für `run_merge`-Datumserkennung.
+     * Instanz-sicheres `POLARS_TEMP_DIR`-Management ohne gegenseitiges Löschen paralleler Instanzen; `memory_custom_budget_mb` im `"turbo"`-Modus gegen `safe_avail` absichern; `overlay.py:columns_exceeding()` auf `physical_edit_count()` umstellen + `pa.large_string()` unterstützen + Multi-Column-Promotion-Cleanup.
+     * ReDoS- & Backtracking-Abdeckungen (Stufen-/Timeout-/Cancel-Checks in `operations.py`, `jagged_repair.py`, Calc-`SEARCH` & Multi-Arg-`_stream_range_values`); `Batch`-Konsistenz bei Filter + Overlay und `Boolean`-String-Parität (`"True"`/`"False"`).
+     * `user_config.py`: `_is_text_encoding` prüfen, `delimiter != quote_char` erzwingen, Windows-`os.replace`-Retry & `0o600`.
+     * **CI & Packaging:** Alle GitHub Actions auf volle 40-stellige Commit-SHAs pinnen, `uv sync --frozen --extra dev`, `ARPOGRID_RELEASE_VERSION`/`ARCH` validieren (`-LiteralPath` in PowerShell), kaputtes Smoke-Test-Rezeptschema (`"kind": "trim"`, `"cols"`) in allen 3 Build-Skripten reparieren, UTF-8-ohne-BOM + Pfad-Quoting in `build_windows.ps1`, `trap`-Cleanup & Keychain-Profil in macOS-Signing, `run.sh` auf LF normalisieren und untracked `src/csv_editor.zip` entfernen / `.gitignore` ergänzen.
+
+* **Akzeptanzkriterien:**
+  1. **Security-Regressionstests:** Alle verifizierten Sandbox-Escapes (`pl.os`, `pl.selectors.builtins`, `pl.read_csv`/`write_csv`, `datetime.sys`, `re.enum.bltns`, `gi_frame`, `str.format`), HTML-Injection in `RecipeCodeWarningDialog`, CLI-Command-Injection, Spreadsheet-ZIP-/Sparse-Matrix-Bomben und XML-DTD-Entitäten werden deterministisch blockiert.
+  2. **Datenverlust- & Concurrency-Tests:** Filtered-Save beim Schließen verliert keine Zeilen; Post-Commit-Cancel und überlappende Worker/`QFileOpenEvent` führen zu keiner Datei-Verwechslung oder stillen Edit-Verlusten; `TempStore`-GC schützt aktive Writer, fehlgeschlagener Disk-Spill erhält die RAM-Kopie, Session-Temp-Ordner haben unter POSIX `0o700`.
+  3. **Datenintegritäts-Tests:** >53-/64-Bit-IDs, `1,000`/`1.000`, `"2024_01"`, US-vs.-DE-Datumsspalten, `'heiß“'`/`'Spaß…'` im Anti-Mojibaker, case-insensitives Literal-Replace mit `"$100"`, `ROUND(1e12; 0)`, `COUNTIF($A:$A; ">" & B1)`, JSON-`uint64`/Flatten-Kollisionen, XML-`child.tail`, einspaltige Leerzellen-Pastes sowie ausgeblendete Spalten bleiben 100 % verlust- und verfälschungsfrei.
+  4. **Export-Rohdatentreue:** `CsvExportConfig.sanitize_formulas` ist standardmäßig `False` (unveränderte Rohdaten bei `Strg+S` und Default-Export); nur bei bewusstem Opt-in im `ExportDialog` werden Formelpräfixe mit `'` neutralisiert.
+  5. **Vertrags- & Architektur-Treue:** Keine bestehenden öffentlichen Klassen/Felder/Methodensignaturen in `types.py` oder `csv_engine.py` umbenannt; `engine/` `PySide6`-frei, `ui/` `pyarrow`-frei, `locales/de.json` und `locales/en.json` 1:1 synchron; `uv run ruff check .`, `uv run mypy` und `uv run pytest` laufen komplett grün.
+
+#### Copy-Paste-Prompt für Phase 39a (Welle 1 / P0 – Security, Save/Cancel-Safety, TempStore & Spreadsheet-Schutz)
+```text
+Kontext: Lies zuerst `AGENTS.md`, `IMPLEMENTATION_PLAN.md` (Abschnitt 5, Phase 39 – Teilpaket 39a) sowie `src/csv_editor/engine/formulas.py`, `src/csv_editor/engine/recipe.py`, `src/csv_editor/engine/csv_engine.py`, `src/csv_editor/engine/temp_store.py`, `src/csv_editor/engine/importers/spreadsheet.py`, `src/csv_editor/ui/workers.py`, `src/csv_editor/ui/main_window.py`, `src/csv_editor/ui/dialogs/recipe_panel.py`, `src/csv_editor/ui/dialogs/python_calc.py` und `.github/workflows/release.yml`.
+WICHTIG: Benenne KEINE bestehenden öffentlichen Klassen, Felder oder Methodensignaturen in `types.py` oder `csv_engine.py` um! Halte `engine/` `PySide6`-frei, `ui/` `pyarrow`-frei und `locales/de.json` + `en.json` 1:1 synchron.
+
+Aufgabe – Implementiere Teilpaket 39a (P0-Sicherheits- & Datenverlust-Härtung):
+
+1. Sandbox, Warning-UI & Rezepte:
+   - Ersetze rohe `pl`/`re`/`datetime`-Module in `formulas.py` durch eingefrorene Allowlist-Proxies (keine Datei-/OS-/Builtins-Exposition) und härte `_validate_safe_expr_ast()` (Node-Allowlist, Frame-/Format-Sperre, `_BLOCKED_PYTHON_NAMES` auch auf Attributen).
+   - Schließe HTML-/RichText-Injection in `RecipeCodeWarningDialog`, `RecipePanelDialog`, Wizard-/Reparatur-Dialogen, `QMessageBox` und `QToolTip` (`html.escape` bzw. `PlainText`) sowie ANSI-Spoofing in `format_code_steps_preview()`.
+   - Sanitize `recipe.name` in `_build_cli_command()` & `_on_save_template()`, entferne automatisches `--allow-code` bei fremden Rezepten, begrenze `Recipe.load()` in der Größe, mache `Recipe.save()` atomar und werfe `ValueError` bei unbekanntem `step.kind`.
+
+2. Save-, Cancel-, Concurrency- & TempStore-Schutz:
+   - Verhindere Datenverlust bei Filtered-Save + Close/Open/New/Sprachwechsel in `main_window.py` (kein stilles Überschreiben der Hauptdatei auf Filterausschnitt, kein Schließen bei unvollständigem Save).
+   - Behebe die Post-Commit-Cancel-Race in `workers.py`, ergänze CAS-/Dokument-Generations-Prüfung & vollständiges Snapshot-Pinning beim Commit in `csv_engine.py` und serialisiere eingehende `QFileOpenEvent`/Drop-Events während aktiver Schreib-Tasks.
+   - Schütze aktive `ManagedIpcWriter`/Scratch-Dateien vor `TempStore.release_unreferenced()`, mache `_spill_in_memory_file_locked()` rollback-sicher (RAM-Eintrag erst nach erfolgreichem Disk-Write entfernen), synchronisiere `ManagedIpcReader`, setze `0o700` + `atexit`-Cleanup auf Session-Temp-Ordner und verlagere `csv_editor_crash.log` in einen privaten Benutzerordner (`0o600`).
+
+3. Spreadsheet-DoS & CI-Injection:
+   - Prüfe ZIP-Größe/Kompressionsrate und Worksheet-Dimensionen vor `CalamineWorkbook.from_path()` gegen ZIP- und Sparse-Matrix-Bomben; begrenze `_preview_cache` und vermeide doppeltes Sheet-Laden.
+   - Behebe die Bash-/GITHUB_OUTPUT-Injection und zu breiten `permissions`/`secrets: inherit` in `.github/workflows/release.yml`.
+
+4. Schreibe gezielte Sicherheits- und Concurrency-Regressionstests und führe `ruff check .`, `mypy` und `pytest` aus, bis alles grün ist.
+```
+
+#### Copy-Paste-Prompt für Phase 39b (Welle 2 / P1 – Datenintegrität, Importer, Export Opt-in & Locking)
+```text
+Kontext: Lies zuerst `AGENTS.md`, `IMPLEMENTATION_PLAN.md` (Abschnitt 5, Phase 39 – Teilpaket 39b) sowie `src/csv_editor/engine/importer.py`, `src/csv_editor/engine/sniffer.py`, `src/csv_editor/engine/numbers.py`, `src/csv_editor/engine/dates.py`, `src/csv_editor/engine/mojibake.py`, `src/csv_editor/engine/operations.py`, `src/csv_editor/engine/formulas.py`, `src/csv_editor/engine/calc_parser.py`, `src/csv_editor/engine/_formula_dates.py`, `src/csv_editor/engine/_autofill.py`, `src/csv_editor/engine/_arrow_utils.py`, `src/csv_editor/engine/exporter.py`, `src/csv_editor/engine/file_lock.py` und `src/csv_editor/engine/importers/`.
+WICHTIG: Maximale Rohdatentreue bleibt immer Standard (`CsvExportConfig.sanitize_formulas: bool = False`, im Export-Dialog deaktiviertes Opt-in). Keine bestehenden öffentlichen Signaturen brechen; `locales/de.json` + `en.json` 1:1 synchron halten.
+
+Aufgabe – Implementiere Teilpaket 39b (Datenintegritäts-, Parser-, Export- & Locking-Fixes):
+
+1. IDs, Zahlen, Daten, Mojibake, Replace & Formeln:
+   - Schütze >53-Bit- und >64-Bit-IDs gegen stille `Float64`-Rundung (`importer.py`, `numbers.py`, `_autofill.py`, `overlay.py`, `_arrow_utils.py`); behebe `bool`+Zahl-Koerzion in `infer_arrow_type_from_sample()`.
+   - Behebe Faktor-1.000-Fehler (`"1,000"`/`"1.000"`), Python-Unterstrich-Literale (`"2024_01"`), Batch-1+-`ArrowInvalid`-Crash und gelöschte Zeilen (`live_phys_mask`) in `numbers.py` sowie spaltenweite DMY/MDY-Erkennung, Zeitzonen, `changed_count` und `unix_ts`/Excel-Serial-`1..59` in `dates.py`/`_formula_dates.py`.
+   - Fixe `mojibake.py:_is_improvement()` (kein Korruptieren valider deutscher UTF-8-Zeichen wie `'heiß“'`), `$`-Escaping bei case-insensitivem Literal-`replace_all_op`, `ROUND`-Nudge/`ROUNDUP`-Float-Bug, `COUNTIF`/`SUMIF`/`AVERAGEIF` mit Ausdrucks-Kriterien, `only_visible=False`-Konsistenz und `calc_parser.py`-Rekursions-/Ziffern-/`DATE()`-Crashes.
+
+2. CSV-, JSON-, XML- & Spreadsheet-Importer:
+   - Behebe 64-KB-Präfix-Blindheit bei expliziten EOLs, PyArrow-`time32`/`inf`/`nan`-Mutationen, Sniffer-CP1250/CP1251→CP1252-Override, `final=False` bei kurzen Dateien und Explicit-EOL-Quote-State/`O(N²)`-Pufferung.
+   - Umstellung `json_importer.py` auf `use_float=False`, Flatten-Kollisionsschutz, iterative/begrenzte Verarbeitung & Diagnostik; in `xml_importer.py` Expat-DTD/Entity-Sperre, `child.tail`- & Leer-Slot-Erhalt; in `spreadsheet.py` `_MAX_EXACT_INT_FLOAT = float(1 << 53)`, Formel-/Fehler-Diagnostik & endungslose `.xls`-Freigabe.
+
+3. Atomarer Export & Locking:
+   - Ergänze optionales `sanitize_formulas: bool = False` in `CsvExportConfig` + deaktivierte Opt-in-Checkbox im `ExportDialog`; verschlucke keine `EIO`/`ENOSPC`-`fsync`-Fehler, erhalte POSIX-Rechte/Symlinks, ergänze Dir-`fsync` und kläre `QUOTE_NONE`-Parität.
+   - Härte `file_lock.py` (atomarer Heartbeat mit `O_NOFOLLOW`/64-KB-Limit, Disk-Prüfung bei `check_foreign_lock`/`acquire`, Stale-TOCTOU, Fingerprint vor Import & vor `os.replace()`).
+
+4. Schreibe gezielte Regressionstests für alle behobenen Korruptionsfälle und führe `ruff check .`, `mypy` und `pytest` grün aus.
+```
+
+#### Copy-Paste-Prompt für Phase 39c (Welle 3 / P2 – UI-/Clipboard-Härtung, Eco-OOC-Stabilität & CI/Packaging)
+```text
+Kontext: Lies zuerst `AGENTS.md`, `IMPLEMENTATION_PLAN.md` (Abschnitt 5, Phase 39 – Teilpaket 39c) sowie `src/csv_editor/ui/main_window.py`, `src/csv_editor/ui/table_model.py`, `src/csv_editor/ui/table_view.py`, `src/csv_editor/ui/dialogs/export_dialog.py`, `src/csv_editor/ui/dialogs/mojibake_repair.py`, `src/csv_editor/ui/dialogs/jagged_repair_dialog.py`, `src/csv_editor/engine/_editing.py`, `src/csv_editor/engine/jagged_repair.py`, `src/csv_editor/engine/_out_of_core.py`, `src/csv_editor/engine/overlay.py`, `src/csv_editor/engine/temp_store.py`, `src/csv_editor/engine/user_config.py`, `packaging/` und `.github/workflows/`.
+WICHTIG: Keine bestehenden öffentlichen Signaturen brechen; `engine/` `PySide6`-frei, `ui/` `pyarrow`-frei, `locales/de.json` + `en.json` 1:1 synchron.
+
+Aufgabe – Implementiere Teilpaket 39c (UI-, Clipboard-, OOC- & CI/Packaging-Härtung):
+
+1. UI, `[Read-Only]`, Model & Clipboard:
+   - Setze `[Read-Only]` zentral in `VirtualCsvTableModel` und allen mutierenden Aktionen durch; ergänze Überschreib-Bestätigung in `ExportDialog` & Rezept-Dropzone; bewahre `_current_file`/Lock bei Teil-Export (`only_visible=True`); warne bei `Strg+S` nach `skip_rows > 0` / Import-Integritätswarnungen; markiere Weg-2-Jagged-Repair als dirty; prüfe `_on_exported` gegen den tatsächlich exportierten Snapshot.
+   - Fixe `table_model.py` (`_generation` in `setData()`, `_header_tooltips` in `_apply_materialized_edit()`, Cache-Miss-`EditRole`-Schutz), `table_view.py` (`Ctrl+Arrow`-Thread-Safety, Zelllimit/Async für `copy_selection`, disjunkte `delete_cells_shift`-Selektionen), `_editing.py` (einspaltige Leerzellen-Paste, ausgeblendete Spalten, `\x00`-Bereinigung, `np.bool_`-Maske in `delete_visual_rows_op`), Dialog-Worker-Lifecycle und `jagged_repair.py` Weg 1A/1B (`_is_empty_cell` & Overlay-Typen).
+
+2. Out-of-Core, ReDoS & Config:
+   - Begrenze Fan-In im `_out_of_core.py`-`run_merge` (Multi-Pass) + LRU-Cap für `TempStore._open_readers` + `glob=False` bei `pl.scan_ipc` + volle 200er-Sample-Größe; mache `POLARS_TEMP_DIR` mehrinstanzsicher; kappe `memory_custom_budget_mb` sicher an `safe_avail`; nutze `physical_edit_count()` & `pa.large_string()` in `overlay.py`; ergänze ReDoS-/Backtracking-/Multi-Arg-Range-Schutz und `user_config.py`-Validierung (`_is_text_encoding`, `delimiter != quote_char`, Windows-Retry).
+
+3. CI & Packaging:
+   - Pinne alle GitHub Actions auf volle 40-Zeichen-Commit-SHAs, nutze `uv sync --frozen --extra dev`, validiere `ARPOGRID_RELEASE_VERSION`/`ARCH` (`-LiteralPath` in PowerShell), korrigiere das Smoke-Test-Rezeptschema (`"kind": "trim"`, `"cols"`), UTF-8-ohne-BOM & Pfad-Quoting in `build_windows.ps1`, `trap`-Cleanup & Keychain-Profil beim macOS-Signing, normalisiere `run.sh` auf LF und bereinige `src/csv_editor.zip` / `.gitignore`.
+
+4. Schreibe/ergänze alle zugehörigen Engine- und `pytest-qt`-Tests und führe `ruff check .`, `mypy` und `pytest` grün aus.
+```
+
+---
+
+### Phase 40 (Performance- & Speicher-Audit-Optimierung – provisorisch, zur späteren Vertiefung): Beseitigung von I/O-, CPU-, `O(N²)`- & RAM-Engpässen für 1M–10M+ Zeilen & 50–200 Spalten
+
+> **Status:** Provisorischer Sammel-Eintrag auf Basis des Performance- & Speicher-Audits (inkl. Live-Micro-Benchmarks auf Python 3.11 / Polars 2.2 / PyArrow 26.0). Die einzelnen Teilpakete werden vor der Umsetzung noch detailliert vertieft, priorisiert und mit Copy-Paste-Prompts versehen. Überschneidungen mit Phase 39 (Sicherheit/Integrität, z. B. `pl`-Proxy, `_header_tooltips`, `copy_selection`, `run_merge`-Fan-In, `spreadsheet.py`-Doppel-Decode) sind entsprechend gekennzeichnet und werden dort bzw. gemeinsam gelöst.
+
+* **Ziele & gemessene Baseline-Engpässe:**
+  * `TempStore.get_column_batch()` RAM-Hit auf Windows: `1,22 ms` / Call (durch `Path.resolve()`) → Ziel `< 2 µs` (~600×).
+  * 30-Spalten-Export (`eco`, 2 Batches): `60` Disk-Reads statt `2` (30×–200× Amplifikation bei `use_cache=False`); Export-Durchsatz selbst aus RAM nur `16 MB/s` → Ziel `> 250 MB/s` (~15–25×).
+  * `read_row_ids_slice()` beim Scrollen (`eco`): `20` ungecachte Disk-Reads für 10 Pages im selben Batch → Ziel `1` gecachter Read.
+  * Datumskonvertierung (`dates.py`, `auto_dmy`, 65k Batch): `1.609 ms` (~246 s / 10M) → Ziel `< 15 ms` (~1,8 s / 10M, ~137×).
+  * Calc-Formeln auf Default-`all_as_text=True`-Spalten (`=A1+B1`, `=ROUNDUP(...)`, `=MOD(...)`): `255–657 s` / 10M durch fehlende Polars-CSE; `=IF(A1="x"; B1; "y")` & `=IFERROR(A1/B1; "")` fallen komplett in den Row-by-Row-Fallback → Ziel `< 1–5 s` / 10M.
+
+* **Provisorische Arbeitspakete:**
+
+  #### Teilpaket 40a (P0 – `TempStore`, Row-ID-Caching & Speicherbudgets)
+  1. **`Path.resolve()`-Cache in `TempStore` (`temp_store.py`):** Kanonische `next_path()`-Pfade ohne wiederholte Win32-`resolve()`-Syscalls direkt in `_in_memory_files`/`_spilled_files` bzw. über einen Pfad-Cache auflösen.
+  2. **Multi-Column-Batch-Read (`temp_store.py`, `exporter.py`, `operations.py`, `_autofill.py`):** `TempStore.get_columns_batch(path, batch_idx, col_names, *, use_cache=True)` einführen, damit bei `use_cache=False` (Export & `eco`-Bulk-Ops) jeder `RecordBatch` genau **1×** statt `C×` von Disk gelesen und LZ4-dekomprimiert wird.
+  3. **`TempStore._lock` von Disk-I/O entkoppeln (`temp_store.py`, `main_window.py`):** `get_memory_status()` non-blocking machen (verhindert UI-/Cancel-Freezes durch `_ram_timer` während Disk-Spills); Spills zweistufig außerhalb des globalen Locks schreiben; `pa.default_memory_pool().release_unused()` nach größeren Spills/Evictions aufrufen.
+  4. **Row-ID-Zugriffe cachen (`exporter.py`, `_arrow_utils.py`, `temp_store.py`):** `batch0_rows` lazy auf `ManagedIpcReader` cachen; `read_row_ids_slice*` über `TempStore`-Block-Cache & Lock leiten; `resolve_visual_rows()` auf NumPy-Indexing umstellen.
+  5. **Spaltengruppen für breite Tabellen & koordinierte RAM-Budgets (`importer.py`, `temp_store.py`, `_out_of_core.py`, `overlay.py`):** Breite Basis-Tabellen (`> 16` Spalten) ggf. in Spaltengruppen splitten (echter Projection-Pushdown auf Disk); `TempStore`-, `POLARS_OOC_MEMORY_BUDGET_MB`- und `_out_of_core`-Budgets koordinieren; globales Gesamt-Overlay-Zelllimit ergänzen & `promote_overlay_column()` über Polars/PyArrow (`Series.scatter`/`pc.cast`) statt `to_pylist()` vektorisieren.
+
+  #### Teilpaket 40b (P0 – Export, CSV-/JSON-/XML-/Spreadsheet-Importer & Sniffer)
+  1. **Schneller Rust-/Polars-CSV-Export (`exporter.py`):** Fast-Path via `read_columns_as_polars_frame(..., use_cache=False)` + `df.write_csv()` mit `4 MB` Write-Buffer (Nicht-UTF-8 per `codecs.getincrementalencoder` transcodieren); im Fallback (`quote_char=None`) `zip(*ordered_cols)` ohne Python-`_format_csv_cell`; sortierten Spill-Export gegen `O(B²)`-Batch-Thrashing absichern.
+  2. **Gang-1 & Gang-2 CSV-Import + `sniffer.py` (`importer.py`, `sniffer.py`):**
+     * Gang-1: Multiline-Regex-Scan (`count_matches(r"\r\n|\n|\r")`) bei `newlines_in_values=False`/`quote_char=None` überspringen und sonst per SIMD-Precheck + `len_bytes > 100`-Filter begrenzen; PyArrow-Backend (`all_as_text=True`) ohne Polars-Triple-Copy direkt schreiben; `pending_dfs` gebündelt concat-en.
+     * Gang-2 / CP1252: Streaming-UTF-8-Transcoding-Wrapper (`io.RawIOBase` + `memoryview`-Cursor) vor `pa_csv.open_csv` für CP1252/Latin-1/ISO-8859-15; `batch_rows` direkt nach Transposition leeren; Numeric-Overrides vektorisieren; `_read_fast_import_first_row` mit Byte-Limit & `CancelToken` versehen.
+     * `sniffer.py`: `iter_csv_rows_explicit_eol` von `O(K²)`/`O(N²)` und Zeichen-für-Zeichen-Python-Loops auf `pending_parts`-Liste, inkrementellen Quote-State und `str.find()` umstellen *(teilweise Synergie mit Phase 39b)*.
+  3. **JSON-, XML- & Spreadsheet-Importer (`importers/json_importer.py`, `xml_importer.py`, `spreadsheet.py`):**
+     * `_Utf8Reader` & `_XmlUtf8Reader`: `self._pending[size:]`-Kopier-Amplifikation (`16×`/`3,5×`) durch `memoryview` + Cursor-Offset ersetzen, `256 KB`-Buffer nutzen, `read(-1)`-OOM schließen.
+     * JSON/XML auf Single-Pass-Streaming mit dynamischen Overhang-Sidecars umstellen (für flaches NDJSON optional `pl.scan_ndjson`); in `xml_importer.py` `children = list(elem)` und überflüssige `_format_tag`-Aufrufe vermeiden + `cancel` außerhalb von `is_record_end` prüfen.
+     * `spreadsheet.py`: `_scan_extent`-Zweitpass eliminieren (Single-Pass-Streaming; Doppel-Sheet-Decode & `_preview_cache`-Cap siehe auch Phase 39a).
+
+  #### Teilpaket 40c (P0/P1 – Formeln, Calc-Compiler, Datums-/Zahlen-Parser, Mojibake & Rezepte)
+  1. **`FormulaCompiler` & `eval_batch_polars_series` (`formulas.py`):**
+     * Sofort auf `df.lazy().select(...).collect()` umstellen (Polars-CSE: ~7× allein für `=A1+B1`); zusätzlich `precompute`-Staging einführen, damit referenzierte String-Spalten nur **1× pro Batch** geparst werden.
+     * Defekten `"any"`-Guard in `IF`/`IFERROR`/`IFS` reparieren (damit `=IF(A1="x"; B1; "y")` & `=IFERROR(A1/B1; "")` bei `all_as_text=True` vektorisiert bleiben); `COUNTA` und Same-Row-Ranges in `AND`/`OR` vektorisieren.
+     * Row-by-Row-Fallback härten: `@lru_cache` auf `parse_calc_formula`/`tokenize_calc_formula` (`calc_parser.py`), Spalten pro Batch vorab laden statt `_read_single_cell`, `cancel` alle 1.024 Zeilen.
+     * `_aggregate_range()` & Multi-Arg-`_stream_range_values()` (`=SUM(A:A; B:B)`, `=AND(A:A)`) auf O(1)-RAM-Polars-Streaming umstellen; absolute Bereichsaggregate innerhalb `try_compile` memoisieren.
+     * Python-Expressions (`mode="python"`): AST-basierter Projection-Pushdown & Kompilierung ohne 2 Dict-Allokationen pro Zeile; in `mode="polars"` exaktes `root_names()`-Tracking statt Substring-Match (`col_AA` vs. `col_A`; `pl`-Proxy-Härtung siehe Phase 39a).
+  2. **Adaptives Short-Circuit-Datumsparsing & Zahlenkonvertierung (`dates.py`, `_formula_dates.py`, `numbers.py`, `mojibake.py`):**
+     * `dates.py` & `_formula_dates.py`: `formatted` nur 1× materialisieren (`.with_columns`) + adaptives Short-Circuit-Parsing (Format aus vorherigem Batch zuerst testen, nur noch verbleibende Null-Zeilen weiterreichen, Zeit-Regexes/-Formate ohne `:` überspringen).
+     * `numbers.py`: Redundante 5×-Auswertung von `build_parse_float_expr` über `.lazy()`/`.with_columns` beseitigen; bei `keep_text` vektorisiert über `safe_series_to_sidecar_batch()` bleiben statt dauerhaftem `.to_list()`-Fallback.
+     * `mojibake.py`: ASCII-Batches per Polars-Regex `[^\x00-\x7F]` zero-copy überspringen, nur Treffer-Indizes mit Memoisierung reparieren und per `Series.scatter` zurückschreiben.
+  3. **`COUNTIF`/`SUMIF`/`AVERAGEIF` & `RecipeRunner` (`_formula_agg.py`, `recipe.py`):**
+     * `_formula_agg.py`: High-Cardinality-Aggregation bei Budget-Überschreitung über `TempStore` + Polars OOC `scan_ipc` + Streaming-Left-Join statt `partials`-OOM und 153×/306× `replace_strict`-Rebuilds; dynamische Wildcard-/Operator-Keys isoliert behandeln statt O(N²)-Abbruch; `read_row_ids_slice_numpy` + `CancelToken` durchreichen.
+     * `recipe.py`: Optionale `memory_mode`-Weiterreichung, Undo-History in `RecipeRunner.run()` nach jedem Schritt freigeben (verhindert 5–15 GB tote Temp-Dateien), aufeinanderfolgende `filter`/`sort`-Schritte fusionieren.
+
+  #### Teilpaket 40d (P0/P1 – Operations, Out-of-Core Sort/Dedup, Editing, Auto-Fill & Jagged Repair)
+  1. **`O(N²)`- & OOM-Fallen in Editing, Auto-Fill & Jagged Repair (`_editing.py`, `_autofill.py`, `jagged_repair.py`):**
+     * `delete_cells_shift_op` & `jagged_repair.collapse`: Bei `> OVERLAY_PROMOTION_THRESHOLD` in **einem** `O(N)`-Stream-Pass in Sidecars schreiben statt alle 2 Batches volle 10M-Zeilen-Rewrites via `promote_oversized_columns()` auszulösen.
+     * `_autofill.py`: Privates mutierbares Scratch-Dict für `refs_self`-`eval_overlay` (`O(1)` statt `O(N²)`); zyklische Muster, gefilterte Serien & `fill_right_columns_op` streamen statt 10M-Dicts im RAM aufzubauen; unberührte Batches zero-copy durchreichen; `build_selection_mask` cachen & vektorisieren.
+     * `delete_visual_rows_op`: `np.bool_`-Maske statt `set[int]` + `153× np.isin` und `O(1)`-Clamp für `step_slices` *(Synergie mit Phase 39c)*.
+     * `jagged_repair.py`: DP-Memoisierung + Step-Cap + `CancelToken` in `_solve_delimiter_excess`; Byte-Cap für `RawCsvPreviewCache`; `overhang_non_empty` wiederverwenden statt redundanter 10M-Scans.
+  2. **Operations & Out-of-Core (`operations.py`, `_out_of_core.py`, `_columns.py`):**
+     * `replace_all_op`, `replace_in_selection_op`, `transform_text_op`, `compute_selection_stats_op`: Batch-Outer-Iteration gruppiert nach `ipc_path`; Lazy-Sidecar-Writer erst bei erstem Treffer + `try/except`-Cleanup bei Cancel; `sel_phys_mask` nach Range cachen.
+     * `compute_selection_stats_op` & `distinct_column_sample_op`: Bei sortierter Ansicht in physischer Batch-Reihenfolge scannen (`np.bool_`-Maske, vermeidet `O(B²)`-Thrashing); `extra_indices` via `resolve_visual_rows` statt Einzel-Seeks.
+     * `find_next_op`: `use_cache=(memory_mode != "eco")`, korrekter `best_r == 0`-Abbruch, Folgespalten auf `s.slice(0, best_r)` kürzen.
+     * `_out_of_core.py`: Bounded-RAM `eco`-Pfad für `deduplicate_key_batches_hybrid` (Hash-Partitionierung auf `TempStore`); `search_sorted`-Binärsuche & Byte-begrenzte Run-Buffer im `run_merge` *(Fan-In-Cap siehe auch Phase 39c)*; `_can_use_run_merge` nicht bei leeren Start-Batches in `eco` deaktivieren.
+     * `_columns.py`: `sample_non_ascii_values_multi_op` mit einmaliger `live_phys_mask` + Batch-Outer-Polars-Scan.
+
+  #### Teilpaket 40e (P0/P1/P2 – UI-PageCache, Main-Thread-Entlastung, Dialoge & `i18n`)
+  1. **`PageCache` & `DebouncedPageFetcher` (`workers.py`, `table_model.py`, `table_view.py`, `main_window.py`):**
+     * Horizontale Spalten-Projektion für Page-Fetches (+ Frozen Columns + Lookahead) und hartes Byte-Cap auf `_page_cache` (verhindert 1–2 GB UI-Heap bei 200 Spalten).
+     * `DebouncedPageFetcher`: Mehrere fehlende Viewport-Pages unterstützen (behebt Blank-Half-Screen an Seitengrenzen) und eigenen `QThreadPool(maxThreadCount=2)` mit Generation-/Staleness-Guard in `run()` nutzen.
+     * `invalidate_cache()` nicht pauschal auf Page 0, sondern am aktuellen Viewport ausrichten.
+  2. **Main-Thread-Freezes beseitigen (`table_view.py`, `main_window.py`, `table_model.py`, `formulas.py`):**
+     * Disjoint Multi-Range Clear/Fill (`len(ranges) > 1`) streaming & asynchron ab `ASYNC_CELL_THRESHOLD`.
+     * `apply_memory_mode("eco")` bei aktiven RAM-Dateien asynchron ausführen; `refresh_heartbeat()` nicht auf dem Main-Thread.
+     * Row-Index-Rewrites (`insert_rows*`, `delete_selected_rows`, Phantom-Append), `merge_next_unfiltered_row_at`, `open_collapse_overlong_dialog` (`drop_empty_overhang_cols=True`), `_on_find_next` (zellbasiertes Gate), `Ctrl+Arrow` (auf sortierten Tabellen) und `preview_expression_op` (`PythonCalcDialog`) sauber asynchronisieren; Formel-Fehlerdetails in `CsvEngine` cachen statt bei jedem Zellklick die 10M-Formel neu zu berechnen *(siehe auch `copy_selection` in Phase 39c)*.
+  3. **Dialog- & Frame-Rate-Feinschliff (`dialogs/*`, `table_view.py`, `table_model.py`, `formula_bar.py`, `i18n.py`):**
+     * `ImportWizardDialog` (256-KB-Sample cachen, Debounce, `setUpdatesEnabled(False)`, keine 200× `setGeometry` pro Scroll-Pixel), `JaggedRepairDialog` (kein `ResizeToContents` auf 200-Spalten-Widget-Tabelle, inkrementelles Styling), `DateFormatDialog`/`ColumnTypeDialog` (20-Zeilen-Sample cachen + Debounce), `MojibakeRepairDialog` (alte Worker bei Toggle/Close abbrechen).
+     * Frame-Rate: Keine vollen `viewport().update()`- & `setStyleSheet("")`-Calls bei jeder Pfeiltaste; `QFont` in `headerData` cachen; `_FastVerticalHeaderView` für 200+ Spalten; `i18n.t()` ohne 5× `RLock`/unnötigen Fallback-Lookup im Englischen.
+

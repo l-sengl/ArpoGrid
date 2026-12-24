@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Build portable Linux `PolarsGrid` bundle via PyInstaller, run smoke tests,
+# Build portable Linux `ArpoGrid` bundle via PyInstaller, run smoke tests,
 # and package a `.tar.gz` archive with SHA-256 checksum.
 #
 # Usage (from repository root on Linux):
 #   bash packaging/linux/build_linux.sh
 #
 # Optional environment variables:
-#   POLARSGRID_RELEASE_VERSION  Override version label in output filename
-#   POLARSGRID_LINUX_ARCH       Target arch label (defaults to `uname -m`, e.g. x86_64)
+#   ARPOGRID_RELEASE_VERSION  Override version label in output filename
+#   ARPOGRID_LINUX_ARCH       Target arch label (defaults to `uname -m`, e.g. x86_64)
 
 set -euo pipefail
 
@@ -24,25 +24,36 @@ else
 fi
 
 PYPROJECT_VERSION="$("${PYTHON_RUN[@]}" -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version'])")"
-APP_VERSION="${POLARSGRID_RELEASE_VERSION:-${PYPROJECT_VERSION}}"
-ARCH="${POLARSGRID_LINUX_ARCH:-$(uname -m)}"
+APP_VERSION="${ARPOGRID_RELEASE_VERSION:-${PYPROJECT_VERSION}}"
+ARCH="${ARPOGRID_LINUX_ARCH:-$(uname -m)}"
+if [[ ! "${APP_VERSION}" =~ ^[0-9A-Za-z._-]+$ ]]; then
+    echo "ERROR: Invalid ARPOGRID_RELEASE_VERSION '${APP_VERSION}' (allowed: ^[0-9A-Za-z._-]+$)" >&2
+    exit 1
+fi
+case "${ARCH}" in
+    x86_64|aarch64|arm64) ;;
+    *)
+        echo "ERROR: Unsupported ARPOGRID_LINUX_ARCH '${ARCH}' (allowed: x86_64, aarch64, arm64)" >&2
+        exit 1
+        ;;
+esac
 DIST_DIR="${REPO_ROOT}/dist"
-BUNDLE_DIR="${DIST_DIR}/PolarsGrid"
-APP_BIN="${BUNDLE_DIR}/PolarsGrid"
-TAR_NAME="PolarsGrid-${APP_VERSION}-linux-${ARCH}.tar.gz"
+BUNDLE_DIR="${DIST_DIR}/ArpoGrid"
+APP_BIN="${BUNDLE_DIR}/ArpoGrid"
+TAR_NAME="ArpoGrid-${APP_VERSION}-linux-${ARCH}.tar.gz"
 TAR_PATH="${DIST_DIR}/${TAR_NAME}"
 
-echo "==> Building PolarsGrid ${APP_VERSION} for Linux (${ARCH})"
+echo "==> Building ArpoGrid ${APP_VERSION} for Linux (${ARCH})"
 
 # 1. Ensure PNG icon exists
-if [[ ! -f "${SCRIPT_DIR}/PolarsGrid.png" ]]; then
+if [[ ! -f "${SCRIPT_DIR}/ArpoGrid.png" ]]; then
     echo "==> Generating Linux PNG icon..."
-    "${PYTHON_RUN[@]}" "${REPO_ROOT}/packaging/macos/generate_icon.py" --png "${SCRIPT_DIR}/PolarsGrid.png"
+    "${PYTHON_RUN[@]}" "${REPO_ROOT}/packaging/macos/generate_icon.py" --png "${SCRIPT_DIR}/ArpoGrid.png"
 fi
 
-# 2. Build PolarsGrid bundle with PyInstaller
+# 2. Build ArpoGrid bundle with PyInstaller
 rm -rf "${BUNDLE_DIR}" "${TAR_PATH}" "${TAR_PATH}.sha256"
-"${PYINSTALLER_RUN[@]}" --noconfirm --clean "${SCRIPT_DIR}/PolarsGrid.spec"
+"${PYINSTALLER_RUN[@]}" --noconfirm --clean "${SCRIPT_DIR}/ArpoGrid.spec"
 
 if [[ ! -x "${APP_BIN}" ]]; then
     echo "ERROR: Expected executable not found at ${APP_BIN}" >&2
@@ -50,8 +61,8 @@ if [[ ! -x "${APP_BIN}" ]]; then
 fi
 
 # Include desktop launcher metadata and icon inside the portable directory
-cp "${SCRIPT_DIR}/PolarsGrid.png" "${BUNDLE_DIR}/PolarsGrid.png"
-cp "${SCRIPT_DIR}/polarsgrid.desktop" "${BUNDLE_DIR}/polarsgrid.desktop"
+cp "${SCRIPT_DIR}/ArpoGrid.png" "${BUNDLE_DIR}/ArpoGrid.png"
+cp "${SCRIPT_DIR}/arpogrid.desktop" "${BUNDLE_DIR}/arpogrid.desktop"
 
 # 3. Validate bundled locales
 echo "==> Validating bundle structure..."
@@ -79,11 +90,10 @@ cat > "${SMOKE_TMP}/recipe.csvrecipe.json" <<'EOF'
 {
   "version": 1,
   "name": "smoke",
-  "source_name": "in.csv",
   "import_config": {"delimiter": ";", "encoding": "utf-8", "has_header": true},
   "export_config": {"delimiter": ";", "encoding": "utf-8", "include_header": true},
   "steps": [
-    {"op": "transform_text", "params": {"col_names": ["name"], "mode": "upper"}}
+    {"kind": "trim", "params": {"cols": ["name"], "mode": "upper"}, "label": "Uppercase name", "enabled": true}
   ]
 }
 EOF
@@ -107,7 +117,7 @@ fi
 
 # 5. Package .tar.gz archive and SHA-256 checksum
 echo "==> Creating archive: ${TAR_PATH}"
-tar -czf "${TAR_PATH}" -C "${DIST_DIR}" PolarsGrid
+tar -czf "${TAR_PATH}" -C "${DIST_DIR}" ArpoGrid
 (cd "${DIST_DIR}" && sha256sum "${TAR_NAME}" > "${TAR_NAME}.sha256")
 echo "==> Done: ${TAR_PATH}"
 cat "${TAR_PATH}.sha256"

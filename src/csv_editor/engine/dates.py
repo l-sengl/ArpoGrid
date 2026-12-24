@@ -10,7 +10,7 @@ lossless preservation of unparsable text cells (`keep_unparsed=True`).
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any, Literal
 
@@ -204,10 +204,45 @@ _SORT_DATE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Excel serial epoch: 1899-12-30 accounts for Excel's 1900 leap-year bug
+# Excel serial epoch: 1899-12-30 accounts for Excel's 1900 leap-year bug (serial >= 61)
 _EXCEL_EPOCH_US = int(
     (datetime(1899, 12, 30) - datetime(1970, 1, 1)).total_seconds() * 1_000_000
 )
+_ONE_DAY_US: int = 86_400_000_000
+_MIN_DATETIME_US: int = -62_135_596_800_000_000  # 0001-01-01T00:00:00
+_MAX_DATETIME_US: int = 253_402_300_799_999_999  # 9999-12-31T23:59:59.999999
+_TWO_PART_DATE_RE = re.compile(r"^(\d{1,2})([./-])(\d{1,2})\2(\d{2}|\d{4})(?:\b|$)")
+
+
+def resolve_column_date_mode(
+    samples: Sequence[Any],
+    requested_mode: DateOrderMode = "auto_dmy",
+) -> DateOrderMode:
+    """Resolve column-wide DMY vs MDY order in `auto_dmy` mode to prevent row-wise flipping."""
+    if requested_mode != "auto_dmy":
+        return requested_mode
+    dmy_only = 0
+    mdy_only = 0
+    for val in samples:
+        if val is None:
+            continue
+        s = str(val).strip()
+        if not s:
+            continue
+        m = _TWO_PART_DATE_RE.match(s)
+        if m is None:
+            continue
+        p1 = int(m.group(1))
+        p2 = int(m.group(3))
+        if p1 > 12 and 1 <= p2 <= 12:
+            dmy_only += 1
+        elif p2 > 12 and 1 <= p1 <= 12:
+            mdy_only += 1
+    if mdy_only > 0 and dmy_only == 0:
+        return "mdy"
+    if dmy_only > 0 and mdy_only == 0:
+        return "dmy"
+    return "auto_dmy"
 
 
 # ---------------------------------------------------------------------------
@@ -287,6 +322,34 @@ def _clean_date_string_expr(col_expr: pl.Expr) -> pl.Expr:
     return pl.when(cleaned.str.len_chars() == 0).then(None).otherwise(cleaned)
 
 
+def _extract_tz_offset_us_expr(col_expr: pl.Expr) -> pl.Expr:
+    """Extract ISO timezone offset (`+HH:MM` / `-HHMM`) as signed microseconds, else 0."""
+    raw = col_expr.cast(pl.String).str.strip_chars()
+    sign_str = raw.str.extract(r"\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?([+-])\d{2}:?\d{2}$", 1)
+    hh_str = raw.str.extract(r"\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?[+-](\d{2}):?\d{2}$", 1)
+    mm_str = raw.str.extract(r"\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?[+-]\d{2}:?(\d{2})$", 1)
+    hh = hh_str.cast(pl.Int64, strict=False).fill_null(0)
+    mm = mm_str.cast(pl.Int64, strict=False).fill_null(0)
+    total_us = (hh * 60 + mm) * 60_000_000
+    return (
+        pl.when(sign_str == "+")
+        .then(total_us)
+        .when(sign_str == "-")
+        .then(-total_us)
+        .otherwise(0)
+    )
+
+
+def _apply_tz_utc_normalization(dt_expr: pl.Expr, raw_col: pl.Expr) -> pl.Expr:
+    """Convert parsed naive datetime with an explicit ISO `[+-]HH:MM` suffix to UTC."""
+    offset_us = _extract_tz_offset_us_expr(raw_col)
+    return (
+        pl.when(dt_expr.is_not_null() & (offset_us != 0))
+        .then((dt_expr.cast(pl.Int64) - offset_us).cast(pl.Datetime("us")))
+        .otherwise(dt_expr)
+    )
+
+
 def _coalesce_datetime_formats(
     cleaned: pl.Expr,
     formats: tuple[str, ...],
@@ -312,56 +375,88 @@ def build_parse_datetime_expr(
     custom_source_format: str = "",
 ) -> pl.Expr:
     """Build a vectorized Polars expression parsing `col_name` into `pl.Datetime('us')`."""
-    cleaned = _clean_date_string_expr(pl.col(col_name))
+    raw_col = pl.col(col_name)
+    cleaned = _clean_date_string_expr(raw_col)
 
     if source_mode == "dmy":
-        return _coalesce_datetime_formats(cleaned, _DMY_DATETIME_FORMATS)
+        parsed = _coalesce_datetime_formats(cleaned, _DMY_DATETIME_FORMATS)
+        return _apply_tz_utc_normalization(parsed, raw_col)
 
     if source_mode == "mdy":
-        return _coalesce_datetime_formats(cleaned, _MDY_DATETIME_FORMATS)
+        parsed = _coalesce_datetime_formats(cleaned, _MDY_DATETIME_FORMATS)
+        return _apply_tz_utc_normalization(parsed, raw_col)
 
     if source_mode == "ymd":
-        return _coalesce_datetime_formats(
+        parsed = _coalesce_datetime_formats(
             cleaned, _YMD_DATETIME_FORMATS, include_compact_ymd=True
         )
+        return _apply_tz_utc_normalization(parsed, raw_col)
 
     if source_mode == "auto_dmy":
-        return _coalesce_datetime_formats(
+        parsed = _coalesce_datetime_formats(
             cleaned,
             _YMD_DATETIME_FORMATS + _DMY_DATETIME_FORMATS + _MDY_DATETIME_FORMATS,
             include_compact_ymd=True,
         )
+        return _apply_tz_utc_normalization(parsed, raw_col)
 
     if source_mode == "excel_serial":
         num = cleaned.str.replace(",", ".", literal=True).cast(pl.Float64, strict=False)
-        valid = pl.when((num >= 1.0) & (num <= 2_958_465.0)).then(num).otherwise(None)
+        valid = (
+            pl.when(
+                num.is_finite()
+                & (num >= 1.0)
+                & (num <= 2_958_465.0)
+                & ~((num >= 60.0) & (num < 61.0))
+            )
+            .then(num)
+            .otherwise(None)
+        )
+        adj_us = pl.when(valid < 60.0).then(pl.lit(_ONE_DAY_US, dtype=pl.Int64)).otherwise(0)
         epoch_us = (
             pl.lit(_EXCEL_EPOCH_US, dtype=pl.Int64)
+            + adj_us
             + (valid * 86_400_000_000.0).round(0).cast(pl.Int64)
         )
         return epoch_us.cast(pl.Datetime("us"))
 
     if source_mode == "unix_ts":
         num = cleaned.str.replace(",", ".", literal=True).cast(pl.Float64, strict=False)
-        # Timestamps >= 1e11 are treated as milliseconds; smaller ones as seconds
-        us_val = (
-            pl.when(num.abs() >= 100_000_000_000.0)
-            .then((num * 1_000.0).round(0).cast(pl.Int64))
-            .otherwise((num * 1_000_000.0).round(0).cast(pl.Int64))
+        fin = pl.when(num.is_finite()).then(num).otherwise(None)
+        abs_n = fin.abs()
+        # Handle nanoseconds (>=1e17), microseconds (>=1e14), milliseconds (>=1e11), else seconds
+        us_f = (
+            pl.when(abs_n >= 1e17)
+            .then((fin / 1_000.0).round(0))
+            .when(abs_n >= 1e14)
+            .then(fin.round(0))
+            .when(abs_n >= 1e11)
+            .then((fin * 1_000.0).round(0))
+            .otherwise((fin * 1_000_000.0).round(0))
         )
-        return us_val.cast(pl.Datetime("us"))
+        valid_us = (
+            pl.when(
+                us_f.is_finite()
+                & (us_f >= float(_MIN_DATETIME_US))
+                & (us_f <= float(_MAX_DATETIME_US))
+            )
+            .then(us_f.cast(pl.Int64))
+            .otherwise(None)
+        )
+        return valid_us.cast(pl.Datetime("us"))
 
     if source_mode == "custom":
         fmt = translate_calc_date_pattern(custom_source_format)
         dt_expr = cleaned.str.to_datetime(fmt, strict=False, time_unit="us")
         d_expr = cleaned.str.to_date(fmt, strict=False).cast(pl.Datetime("us"))
-        return pl.coalesce([dt_expr, d_expr])
+        return _apply_tz_utc_normalization(pl.coalesce([dt_expr, d_expr]), raw_col)
 
-    return _coalesce_datetime_formats(
+    parsed = _coalesce_datetime_formats(
         cleaned,
         _YMD_DATETIME_FORMATS + _DMY_DATETIME_FORMATS + _MDY_DATETIME_FORMATS,
         include_compact_ymd=True,
     )
+    return _apply_tz_utc_normalization(parsed, raw_col)
 
 
 def format_datetime_expr(
@@ -424,12 +519,15 @@ def convert_series_date_format(
 
     if keep_unparsed:
         out_expr = pl.coalesce([formatted, orig_str]).alias(col_name)
+        changed_cond = formatted.is_not_null() & (formatted != orig_str.fill_null(""))
     else:
         out_expr = formatted.alias(col_name)
+        changed_cond = (
+            (formatted.is_not_null() & (formatted != orig_str.fill_null("")))
+            | (formatted.is_null() & orig_str.is_not_null() & (orig_str != ""))
+        )
 
-    changed_expr = (
-        formatted.is_not_null() & (formatted != orig_str.fill_null(""))
-    ).sum().alias("_changed")
+    changed_expr = changed_cond.sum().alias("_changed")
 
     res = df.select([out_expr, changed_expr])
     out_series = res.get_column(col_name)
@@ -490,15 +588,17 @@ def detect_date_sort_mode(sample_values: list[str]) -> DateOrderMode | None:
     if len(matched) / len(non_empty) < 0.7:
         return None
 
+    # Resolve column-wide DMY vs MDY before validating
+    resolved_mode = resolve_column_date_mode(non_empty, "auto_dmy")
     # Validate that Polars can actually parse >= 70% of the sample as real dates
     s = pl.Series("_s", non_empty, dtype=pl.String)
     parsed = pl.DataFrame({"_s": s}).select(
-        build_parse_datetime_expr("_s", "auto_dmy").alias("_dt")
+        build_parse_datetime_expr("_s", resolved_mode).alias("_dt")
     ).get_column("_dt")
     valid_count = int(parsed.is_not_null().sum())
     if valid_count / len(non_empty) < 0.7:
         return None
-    return "auto_dmy"
+    return resolved_mode
 
 
 def parse_series_to_sort_timestamp(
@@ -571,10 +671,11 @@ def preview_date_conversion_from_snapshot(
     if not samples:
         return []
 
+    eff_mode = resolve_column_date_mode(samples, config.source_mode)
     in_series = pl.Series("_p", [str(v) for v in samples], dtype=pl.String)
     out_series, _ = convert_series_date_format(
         in_series,
-        source_mode=config.source_mode,
+        source_mode=eff_mode,
         custom_source_format=config.custom_source_format,
         target_format=config.target_format,
         locale=config.locale,
@@ -656,6 +757,37 @@ def apply_date_conversion_op(
         edits_by_batch: dict[int, list[tuple[int, Any]]] = {}
         inserted_updates: dict[int, Any] = {}
 
+        # Column-wide DMY vs MDY resolution in auto_dmy mode (prevents per-row flipping)
+        eff_source_mode = config.source_mode
+        if eff_source_mode == "auto_dmy":
+            col_date_sample: list[Any] = []
+            for pid, val in col_edits.items():
+                if live_phys_mask is not None and 0 <= pid < phys_count and not live_phys_mask[pid]:
+                    continue
+                if (
+                    live_inserted_set is not None
+                    and pid >= INSERTED_ROW_BIT
+                    and pid not in live_inserted_set
+                ):
+                    continue
+                if val is not None:
+                    col_date_sample.append(val)
+                if len(col_date_sample) >= 512:
+                    break
+            if len(col_date_sample) < 512 and col.ipc_path is not None and phys_count > 0:
+                s_reader = temp_store.open_reader(col.ipc_path)
+                if s_reader.num_record_batches > 0:
+                    b0 = temp_store.get_column_batch(col.ipc_path, 0, col.physical_name)
+                    take_n = min(len(b0), min(phys_count, 2048))
+                    for off, v in enumerate(b0.slice(0, take_n).to_pylist()):
+                        if live_phys_mask is not None and not live_phys_mask[off]:
+                            continue
+                        if v is not None:
+                            col_date_sample.append(v)
+                        if len(col_date_sample) >= 512:
+                            break
+            eff_source_mode = resolve_column_date_mode(col_date_sample, config.source_mode)
+
         for pid, val in col_edits.items():
             if 0 <= pid < phys_count:
                 b_idx = pid // BATCH_SIZE
@@ -668,7 +800,7 @@ def apply_date_conversion_op(
             elif pid >= INSERTED_ROW_BIT:
                 conv_ins = convert_single_date_value(
                     val,
-                    source_mode=config.source_mode,
+                    source_mode=eff_source_mode,
                     custom_source_format=config.custom_source_format,
                     target_format=config.target_format,
                     locale=config.locale,
@@ -752,7 +884,7 @@ def apply_date_conversion_op(
 
                     out_series, batch_changed = convert_series_date_format(
                         in_series,
-                        source_mode=config.source_mode,
+                        source_mode=eff_source_mode,
                         custom_source_format=config.custom_source_format,
                         target_format=config.target_format,
                         locale=config.locale,
@@ -761,9 +893,15 @@ def apply_date_conversion_op(
                     if live_phys_mask is not None:
                         b_start = b_idx * BATCH_SIZE
                         sub_live = live_phys_mask[b_start : b_start + expected_rows]
-                        orig_s = in_series.cast(pl.String).fill_null("")
+                        orig_s = in_series.cast(pl.String)
                         conv_s = out_series.cast(pl.String)
-                        changed_mask = conv_s.is_not_null() & (conv_s != orig_s)
+                        if config.keep_unparsed:
+                            changed_mask = conv_s.is_not_null() & (conv_s != orig_s.fill_null(""))
+                        else:
+                            changed_mask = (
+                                (conv_s.is_not_null() & (conv_s != orig_s.fill_null("")))
+                                | (conv_s.is_null() & orig_s.is_not_null() & (orig_s != ""))
+                            )
                         total_changed += int(
                             changed_mask.filter(pl.Series("_m", sub_live)).sum() or 0
                         )

@@ -27,7 +27,7 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Qt6 headless/offscreen runtime libraries
         run: |
@@ -41,13 +41,13 @@ jobs:
             libxkbcommon0
 
       - name: Set up uv and Python 3.11
-        uses: astral-sh/setup-uv@v4
+        uses: astral-sh/setup-uv@e4db8464a088ece1b920f60402e813ea4de65b8f # v4
         with:
           enable-cache: true
           python-version: "3.11"
 
       - name: Install dependencies
-        run: uv sync --extra dev
+        run: uv sync --frozen --extra dev
 
       - name: Run ruff linter
         run: uv run ruff check .
@@ -62,15 +62,15 @@ jobs:
 
       - name: Build Linux portable bundle (.tar.gz)
         env:
-          POLARSGRID_RELEASE_VERSION: ${{ inputs.release_version }}
-          POLARSGRID_LINUX_ARCH: x86_64
+          ARPOGRID_RELEASE_VERSION: ${{ inputs.release_version }}
+          ARPOGRID_LINUX_ARCH: x86_64
         run: bash packaging/linux/build_linux.sh
 
       - name: Upload Linux archive artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: PolarsGrid-linux-x86_64
+          name: ArpoGrid-linux-x86_64
           path: |
-            dist/PolarsGrid-*.tar.gz
-            dist/PolarsGrid-*.tar.gz.sha256
+            dist/ArpoGrid-*.tar.gz
+            dist/ArpoGrid-*.tar.gz.sha256
           if-no-files-found: error

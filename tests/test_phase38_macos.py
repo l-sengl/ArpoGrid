@@ -52,7 +52,7 @@ def test_macos_default_config_path_and_override(
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
 
-    expected = tmp_path / "Library" / "Application Support" / "PolarsGrid" / "config.json"
+    expected = tmp_path / "Library" / "Application Support" / "ArpoGrid" / "config.json"
     assert default_config_path() == expected
 
     # Explicit environment variable override must still win on macOS
@@ -69,8 +69,8 @@ def test_macos_load_config_legacy_fallback_and_migration(
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
 
-    # Create legacy ~/.config/PolarsGrid/config.json before Application Support exists
-    legacy_path = tmp_path / ".config" / "PolarsGrid" / "config.json"
+    # Create legacy ~/.config/ArpoGrid/config.json before Application Support exists
+    legacy_path = tmp_path / ".config" / "ArpoGrid" / "config.json"
     legacy_cfg = UserConfig(export_delimiter=",", memory_mode="turbo", import_trim_whitespace=True)
     save_user_config(legacy_cfg, path=legacy_path)
 
@@ -80,7 +80,7 @@ def test_macos_load_config_legacy_fallback_and_migration(
 
     # Saving without explicit path writes to native Application Support location
     saved_path = save_user_config(UserConfig(export_delimiter="\t", memory_mode="eco"))
-    native_path = tmp_path / "Library" / "Application Support" / "PolarsGrid" / "config.json"
+    native_path = tmp_path / "Library" / "Application Support" / "ArpoGrid" / "config.json"
     assert saved_path == native_path
     assert native_path.is_file()
 
@@ -108,7 +108,7 @@ def test_cli_version_flag_outputs_version_headless(capsys: pytest.CaptureFixture
     rc = app_main.main(["--version"])
     assert rc == 0
     out = capsys.readouterr().out.strip()
-    assert out == f"PolarsGrid {__version__}"
+    assert out == f"ArpoGrid {__version__}"
 
 
 def test_main_module_has_no_top_level_pyside6_import() -> None:
@@ -370,12 +370,12 @@ def _assert_valid_icns(path: Path) -> None:
 
 
 def test_macos_icns_asset_and_generator(tmp_path: Path) -> None:
-    icns_path = REPO_ROOT / "packaging" / "macos" / "PolarsGrid.icns"
+    icns_path = REPO_ROOT / "packaging" / "macos" / "ArpoGrid.icns"
     assert icns_path.is_file()
     _assert_valid_icns(icns_path)
 
     gen_script = REPO_ROOT / "packaging" / "macos" / "generate_icon.py"
-    spec = importlib.util.spec_from_file_location("polarsgrid_gen_icon", gen_script)
+    spec = importlib.util.spec_from_file_location("arpogrid_gen_icon", gen_script)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -386,23 +386,23 @@ def test_macos_icns_asset_and_generator(tmp_path: Path) -> None:
 
 
 def test_macos_pyinstaller_spec_and_build_scripts() -> None:
-    spec_path = REPO_ROOT / "packaging" / "macos" / "PolarsGrid.spec"
+    spec_path = REPO_ROOT / "packaging" / "macos" / "ArpoGrid.spec"
     spec_text = spec_path.read_text(encoding="utf-8")
     # Valid Python syntax
     ast.parse(spec_text, filename=str(spec_path))
     for required in (
-        "PolarsGrid.app",
+        "ArpoGrid.app",
         "CFBundleDocumentTypes",
         "NSHighResolutionCapable",
         "csv_editor/locales",
-        "PolarsGrid.icns",
+        "ArpoGrid.icns",
         '"xlsx"',
         '"ods"',
         '"jsonl"',
         '"xml"',
         '"csv"',
     ):
-        assert required in spec_text, f"Missing {required!r} in PolarsGrid.spec"
+        assert required in spec_text, f"Missing {required!r} in ArpoGrid.spec"
 
     dmg_script = REPO_ROOT / "packaging" / "macos" / "build_dmg.sh"
     dmg_raw = dmg_script.read_bytes()
@@ -410,7 +410,7 @@ def test_macos_pyinstaller_spec_and_build_scripts() -> None:
     dmg_text = dmg_raw.decode("utf-8")
     assert dmg_text.startswith("#!/usr/bin/env bash\n")
     for token in (
-        "PolarsGrid.spec",
+        "ArpoGrid.spec",
         "plutil -lint",
         "run --help",
         "hdiutil create",

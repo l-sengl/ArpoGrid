@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Build `PolarsGrid.app` via PyInstaller, run smoke tests, package a `.dmg` image,
+# Build `ArpoGrid.app` via PyInstaller, run smoke tests, package a `.dmg` image,
 # and optionally code-sign + notarize when Apple Developer credentials are set.
 #
 # Usage (from repository root on macOS):
 #   bash packaging/macos/build_dmg.sh
 #
 # Optional environment variables:
-#   POLARSGRID_MACOS_ARCH   Target arch label (defaults to `uname -m`, e.g. arm64)
+#   ARPOGRID_MACOS_ARCH   Target arch label (defaults to `uname -m`, e.g. arm64)
 #   APPLE_DEVELOPER_ID      Developer ID Application identity for `codesign`
 #   APPLE_ID                Apple ID email for `xcrun notarytool`
 #   APPLE_APP_PASSWORD      App-specific password for `xcrun notarytool`
@@ -27,25 +27,36 @@ else
 fi
 
 PYPROJECT_VERSION="$("${PYTHON_RUN[@]}" -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version'])")"
-APP_VERSION="${POLARSGRID_RELEASE_VERSION:-${PYPROJECT_VERSION}}"
-ARCH="${POLARSGRID_MACOS_ARCH:-$(uname -m)}"
+APP_VERSION="${ARPOGRID_RELEASE_VERSION:-${PYPROJECT_VERSION}}"
+ARCH="${ARPOGRID_MACOS_ARCH:-$(uname -m)}"
+if [[ ! "${APP_VERSION}" =~ ^[0-9A-Za-z._-]+$ ]]; then
+    echo "ERROR: Invalid ARPOGRID_RELEASE_VERSION '${APP_VERSION}' (allowed: ^[0-9A-Za-z._-]+$)" >&2
+    exit 1
+fi
+case "${ARCH}" in
+    arm64|x86_64|universal2) ;;
+    *)
+        echo "ERROR: Unsupported ARPOGRID_MACOS_ARCH '${ARCH}' (allowed: arm64, x86_64, universal2)" >&2
+        exit 1
+        ;;
+esac
 DIST_DIR="${REPO_ROOT}/dist"
-APP_BUNDLE="${DIST_DIR}/PolarsGrid.app"
-APP_BIN="${APP_BUNDLE}/Contents/MacOS/PolarsGrid"
-DMG_NAME="PolarsGrid-${APP_VERSION}-macos-${ARCH}.dmg"
+APP_BUNDLE="${DIST_DIR}/ArpoGrid.app"
+APP_BIN="${APP_BUNDLE}/Contents/MacOS/ArpoGrid"
+DMG_NAME="ArpoGrid-${APP_VERSION}-macos-${ARCH}.dmg"
 DMG_PATH="${DIST_DIR}/${DMG_NAME}"
 
-echo "==> Building PolarsGrid ${APP_VERSION} for macOS (${ARCH})"
+echo "==> Building ArpoGrid ${APP_VERSION} for macOS (${ARCH})"
 
 # 1. Ensure .icns icon exists
-if [[ ! -f "${SCRIPT_DIR}/PolarsGrid.icns" ]]; then
+if [[ ! -f "${SCRIPT_DIR}/ArpoGrid.icns" ]]; then
     echo "==> Generating macOS icon..."
-    "${PYTHON_RUN[@]}" "${SCRIPT_DIR}/generate_icon.py" "${SCRIPT_DIR}/PolarsGrid.icns"
+    "${PYTHON_RUN[@]}" "${SCRIPT_DIR}/generate_icon.py" "${SCRIPT_DIR}/ArpoGrid.icns"
 fi
 
-# 2. Build PolarsGrid.app with PyInstaller
-rm -rf "${DIST_DIR}/PolarsGrid" "${APP_BUNDLE}" "${DMG_PATH}" "${DMG_PATH}.sha256"
-"${PYINSTALLER_RUN[@]}" --noconfirm --clean "${SCRIPT_DIR}/PolarsGrid.spec"
+# 2. Build ArpoGrid.app with PyInstaller
+rm -rf "${DIST_DIR}/ArpoGrid" "${APP_BUNDLE}" "${DMG_PATH}" "${DMG_PATH}.sha256"
+"${PYINSTALLER_RUN[@]}" --noconfirm --clean "${SCRIPT_DIR}/ArpoGrid.spec"
 
 if [[ ! -d "${APP_BUNDLE}" ]]; then
     echo "ERROR: Expected app bundle not found at ${APP_BUNDLE}" >&2
@@ -75,7 +86,14 @@ echo "==> Running bundle smoke tests..."
 
 # Verify headless recipe execution inside the frozen app (validates polars + pyarrow + locales)
 SMOKE_TMP="$(mktemp -d)"
-trap 'rm -rf "${SMOKE_TMP}"' EXIT
+NOTARY_PROFILE=""
+cleanup() {
+    if [[ -n "${NOTARY_PROFILE}" ]]; then
+        security delete-generic-password -s "${NOTARY_PROFILE}" >/dev/null 2>&1 || true
+    fi
+    rm -rf "${SMOKE_TMP}"
+}
+trap cleanup EXIT
 cat > "${SMOKE_TMP}/in.csv" <<'EOF'
 id;name
 1;alice
@@ -85,11 +103,10 @@ cat > "${SMOKE_TMP}/recipe.csvrecipe.json" <<'EOF'
 {
   "version": 1,
   "name": "smoke",
-  "source_name": "in.csv",
   "import_config": {"delimiter": ";", "encoding": "utf-8", "has_header": true},
   "export_config": {"delimiter": ";", "encoding": "utf-8", "include_header": true},
   "steps": [
-    {"op": "transform_text", "params": {"col_names": ["name"], "mode": "upper"}}
+    {"kind": "trim", "params": {"cols": ["name"], "mode": "upper"}, "label": "Uppercase name", "enabled": true}
   ]
 }
 EOF
@@ -128,11 +145,11 @@ fi
 echo "==> Creating DMG image: ${DMG_PATH}"
 DMG_STAGING="${SMOKE_TMP}/dmg_root"
 mkdir -p "${DMG_STAGING}"
-cp -R "${APP_BUNDLE}" "${DMG_STAGING}/PolarsGrid.app"
+cp -R "${APP_BUNDLE}" "${DMG_STAGING}/ArpoGrid.app"
 ln -s /Applications "${DMG_STAGING}/Applications"
 
 hdiutil create \
-    -volname "PolarsGrid" \
+    -volname "ArpoGrid" \
     -srcfolder "${DMG_STAGING}" \
     -ov \
     -format UDZO \
@@ -144,11 +161,15 @@ if [[ -n "${APPLE_DEVELOPER_ID:-}" ]]; then
 fi
 
 if [[ -n "${APPLE_DEVELOPER_ID:-}" && -n "${APPLE_ID:-}" && -n "${APPLE_APP_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
+    NOTARY_PROFILE="arpogrid-notary-$$"
+    echo "==> Storing temporary notarytool keychain profile..."
+    printf '%s\n' "${APPLE_APP_PASSWORD}" | xcrun notarytool store-credentials "${NOTARY_PROFILE}" \
+        --apple-id "${APPLE_ID}" \
+        --team-id "${APPLE_TEAM_ID}" \
+        --password -
     echo "==> Submitting ${DMG_NAME} for Apple notarization..."
     xcrun notarytool submit "${DMG_PATH}" \
-        --apple-id "${APPLE_ID}" \
-        --password "${APPLE_APP_PASSWORD}" \
-        --team-id "${APPLE_TEAM_ID}" \
+        --keychain-profile "${NOTARY_PROFILE}" \
         --wait
     echo "==> Stapling notarization ticket..."
     xcrun stapler staple "${DMG_PATH}"

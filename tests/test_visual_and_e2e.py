@@ -233,11 +233,16 @@ def test_main_thread_stays_responsive_during_async_ops(
         )
         qtbot.waitUntil(lambda: win._model.data_row_count == 8_000, timeout=15_000)
 
-        # 3. Async export
+        # 3. Async filtered export (only_visible=True preserves original _current_file & lock)
         out_path = tmp_path / "watchdog_export.csv"
         win.export_csv_config(CsvExportConfig(path=out_path, delimiter=";"), only_visible=True)
-        qtbot.waitUntil(lambda: out_path.exists() and out_path.stat().st_size > 0, timeout=15_000)
-        qtbot.waitUntil(lambda: win._current_file == out_path, timeout=5_000)
+        qtbot.waitUntil(
+            lambda: out_path.exists()
+            and out_path.stat().st_size > 0
+            and not win._active_tasks,
+            timeout=15_000,
+        )
+        assert win._current_file == csv_path
 
         assert not errors, f"Unexpected error dialogs: {errors}"
         assert max_gap_ms[0] < 500.0, f"Qt main thread stalled for {max_gap_ms[0]:.1f} ms!"

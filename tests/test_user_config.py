@@ -70,13 +70,13 @@ def test_default_config_path_platform_resolution(
     win_appdata = tmp_path / "Roaming"
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setenv("APPDATA", str(win_appdata))
-    assert default_config_path() == win_appdata / "PolarsGrid" / "config.json"
+    assert default_config_path() == win_appdata / "ArpoGrid" / "config.json"
 
     # Linux ($XDG_CONFIG_HOME)
     linux_xdg = tmp_path / "xdg_cfg"
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(linux_xdg))
-    assert default_config_path() == linux_xdg / "PolarsGrid" / "config.json"
+    assert default_config_path() == linux_xdg / "ArpoGrid" / "config.json"
 
     # Explicit environment override
     custom_path = tmp_path / "override.json"

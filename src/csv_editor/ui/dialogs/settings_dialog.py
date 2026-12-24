@@ -455,7 +455,7 @@ class SettingsDialog(QDialog):
         filename, _ = QFileDialog.getSaveFileName(
             self,
             t("dialogs.settings.export_dialog_title"),
-            str(self._config_path.with_name("polarsgrid_config.json")),
+            str(self._config_path.with_name("arpogrid_config.json")),
             t("common.file_filters.json"),
         )
         if filename:

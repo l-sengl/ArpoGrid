@@ -451,6 +451,9 @@ def _solve_delimiter_excess(
     solutions: list[list[str]] = []
     k = len(freetext_cols)
     chosen_excess = [0] * k
+    dead_states: set[tuple[int, int]] = set()
+    max_solver_steps = 50_000
+    steps = 0
 
     def _build_row() -> list[str]:
         out: list[str] = []
@@ -469,9 +472,13 @@ def _solve_delimiter_excess(
                 out.append(raw[c + offset])
         return out
 
-    def _backtrack(ft_idx: int, prev_offset: int, rem_excess: int) -> None:
-        if len(solutions) >= max_solutions:
-            return
+    def _backtrack(ft_idx: int, prev_offset: int, rem_excess: int) -> bool:
+        nonlocal steps
+        if len(solutions) >= max_solutions or steps >= max_solver_steps:
+            return False
+        state = (ft_idx, rem_excess)
+        if state in dead_states:
+            return False
 
         f_col = freetext_cols[ft_idx]
         next_limit = freetext_cols[ft_idx + 1] if ft_idx + 1 < k else n_cols
@@ -479,7 +486,11 @@ def _solve_delimiter_excess(
         e_max = rem_excess
 
         f_rule = compiled_rules[f_col]
+        found_any = False
         for e in range(e_min, e_max + 1):
+            steps += 1
+            if steps >= max_solver_steps:
+                return found_any
             new_offset = prev_offset + e
 
             # Verify fixed columns strictly between f_col and next_limit
@@ -507,12 +518,18 @@ def _solve_delimiter_excess(
             chosen_excess[ft_idx] = e
             if ft_idx == k - 1:
                 solutions.append(_build_row())
+                found_any = True
                 if len(solutions) >= max_solutions:
-                    return
+                    return True
             else:
-                _backtrack(ft_idx + 1, new_offset, rem_excess - e)
-                if len(solutions) >= max_solutions:
-                    return
+                if _backtrack(ft_idx + 1, new_offset, rem_excess - e):
+                    found_any = True
+                if len(solutions) >= max_solutions or steps >= max_solver_steps:
+                    return found_any
+
+        if not found_any and steps < max_solver_steps:
+            dead_states.add(state)
+        return found_any
 
     _backtrack(0, 0, excess)
     return solutions
@@ -1710,10 +1727,24 @@ def _is_empty_cell(val: Any) -> bool:
     return val is None or (isinstance(val, str) and val == "")
 
 
-def _common_shifted_arrow_type(cols: Sequence[ColumnRef], *, force_string: bool) -> pa.DataType:
+def _common_shifted_arrow_type(
+    cols: Sequence[ColumnRef],
+    *,
+    force_string: bool,
+    overlay: EditOverlay | None = None,
+) -> pa.DataType:
     if force_string:
         return pa.string()
-    types = [polars_to_arrow_type(c.dtype) for c in cols]
+    from csv_editor.engine._arrow_utils import resolve_target_arrow_type
+
+    types: list[pa.DataType] = []
+    for c in cols:
+        base_dt = polars_to_arrow_type(c.dtype)
+        if overlay is not None:
+            col_edits = overlay.get(c.col_id)
+            if col_edits:
+                base_dt = resolve_target_arrow_type(base_dt, col_edits.values())
+        types.append(base_dt)
     if any(pa.types.is_string(dt) or pa.types.is_large_string(dt) for dt in types):
         return pa.string()
     if any(pa.types.is_boolean(dt) for dt in types):
@@ -1825,7 +1856,9 @@ def collapse_cells_and_shift_left_op(
                 force_str = rel_i == 0
                 target_arrow_types.append(
                     _common_shifted_arrow_type(
-                        snapshot.columns[dst_abs:], force_string=force_str
+                        snapshot.columns[dst_abs:],
+                        force_string=force_str,
+                        overlay=cur_overlay,
                     )
                 )
 
@@ -1857,7 +1890,7 @@ def collapse_cells_and_shift_left_op(
                     for r_off in range(b_len):
                         last_present = -1
                         for rel_c in range(n_aff - 1, min_overhang_rel - 1, -1):
-                            if in_cols[rel_c][r_off] is not None:
+                            if not _is_empty_cell(in_cols[rel_c][r_off]):
                                 last_present = rel_c
                                 break
                         if last_present >= min_overhang_rel:
@@ -1933,9 +1966,11 @@ def collapse_cells_and_shift_left_op(
                         joined_val: Any
                         if mode == "selection":
                             k = fixed_k
-                            if all(in_cols[c][r_off] is None for c in range(0, k + 1)):
+                            if all(_is_empty_cell(in_cols[c][r_off]) for c in range(0, k + 1)):
                                 # Still shift right cells if any right cells exist
-                                if all(in_cols[c][r_off] is None for c in range(k + 1, n_aff)):
+                                if all(
+                                    _is_empty_cell(in_cols[c][r_off]) for c in range(k + 1, n_aff)
+                                ):
                                     continue
                                 joined_val = None
                             else:
@@ -1946,7 +1981,7 @@ def collapse_cells_and_shift_left_op(
                         else:
                             last_present = -1
                             for rel_c in range(n_aff - 1, min_overhang_rel - 1, -1):
-                                if in_cols[rel_c][r_off] is not None:
+                                if not _is_empty_cell(in_cols[rel_c][r_off]):
                                     last_present = rel_c
                                     break
                             if last_present < min_overhang_rel:
@@ -2146,10 +2181,10 @@ def inspect_merge_next_unfiltered_row(
     next_str = "" if next_first is None else str(next_first)
     merged_preview = f"{cur_str}\n{next_str}"
 
-    # Determine rightmost populated column in `next_vals` (skipping None padding)
+    # Determine rightmost populated column in `next_vals` (skipping None / empty padding)
     last_next_col = 0
     for idx in range(len(next_vals) - 1, 0, -1):
-        if next_vals[idx] is not None:
+        if not _is_empty_cell(next_vals[idx]):
             last_next_col = idx
             break
 
@@ -2254,7 +2289,7 @@ def merge_next_unfiltered_row_op(
 
     last_next_col = 0
     for idx in range(len(next_vals) - 1, 0, -1):
-        if next_vals[idx] is not None:
+        if not _is_empty_cell(next_vals[idx]):
             last_next_col = idx
             break
 

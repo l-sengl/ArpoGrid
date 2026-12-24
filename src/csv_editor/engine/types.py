@@ -108,6 +108,10 @@ class OperationCancelledError(Exception):
     """Raised when a cooperative CancelToken aborts a background engine operation."""
 
 
+class ConcurrentModificationError(RuntimeError):
+    """Raised when a background operation attempts to commit on a stale snapshot or document."""
+
+
 @dataclass(slots=True)
 class CancelToken:
     """Thread-safe cooperative cancellation token checked between 65k-row batches."""
@@ -191,6 +195,8 @@ class CsvExportConfig:
     line_terminator: ConcreteLineTerminator = "\r\n"
     include_header: bool = True
     strict_encoding: bool = True
+    # Phase 39b: opt-in CSV/Excel formula neutralization (default False = 100% raw data fidelity).
+    sanitize_formulas: bool = False
 
 
 @dataclass(slots=True)
@@ -289,6 +295,7 @@ class ImportDiagnostics:
     unclosed_quote_at_eof: bool = False
     suspicious_multiline_cell_count: int = 0
     skipped_record_count: int = 0  # Phase 36: unparsable NDJSON lines that were skipped
+    formula_error_cell_count: int = 0  # Phase 39: spreadsheet error/missing formula cache cells
 
     @property
     def jagged_row_count(self) -> int:

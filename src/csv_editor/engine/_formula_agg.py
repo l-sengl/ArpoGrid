@@ -21,7 +21,7 @@ from typing import Any, Literal
 
 import polars as pl
 
-from csv_editor.engine.calc_parser import ERR_DIV0, CalcError, is_calc_error_value
+from csv_editor.engine.calc_parser import ERR_DIV0, ERR_VALUE, CalcError, is_calc_error_value
 from csv_editor.engine.exporter import (
     read_columns_as_polars_frame,
     read_row_ids_slice,
@@ -34,6 +34,8 @@ from csv_editor.i18n import t
 
 CondAggKind = Literal["COUNTIF", "SUMIF", "AVERAGEIF"]
 _OP_PREFIXES: tuple[str, ...] = ("<>", "<=", ">=", "<", ">", "=")
+MAX_WILDCARD_PATTERN_LEN: int = 1_024
+MAX_WILDCARD_STAR_COUNT: int = 32
 
 
 def has_unescaped_wildcards(pattern: str) -> bool:
@@ -69,7 +71,10 @@ def unescape_calc_wildcards(pattern: str) -> str:
 
 def wildcard_to_regex(pattern: str, *, anchor: bool = True) -> str:
     """Convert Calc `*`/`?` (with `~` escape) wildcard pattern into a case-insensitive regex."""
+    if len(pattern) > MAX_WILDCARD_PATTERN_LEN:
+        raise CalcError(ERR_VALUE, t("engine.formulas.err_invalid_value"))
     parts: list[str] = []
+    star_count = 0
     i = 0
     n = len(pattern)
     while i < n:
@@ -79,6 +84,12 @@ def wildcard_to_regex(pattern: str, *, anchor: bool = True) -> str:
             i += 2
             continue
         if ch == "*":
+            # Collapse consecutive unescaped `*` to prevent exponential regex backtracking
+            while i + 1 < n and pattern[i + 1] == "*":
+                i += 1
+            star_count += 1
+            if star_count > MAX_WILDCARD_STAR_COUNT:
+                raise CalcError(ERR_VALUE, t("engine.formulas.err_invalid_value"))
             parts.append(".*")
         elif ch == "?":
             parts.append(".")
@@ -89,6 +100,72 @@ def wildcard_to_regex(pattern: str, *, anchor: bool = True) -> str:
     if anchor:
         return f"^(?is:{body})$"
     return f"(?is:{body})"
+
+
+def _tokenize_calc_wildcard(pattern: str) -> list[tuple[str, str]]:
+    """Tokenize Calc wildcard pattern into `('star', '')`, `('any', '')`, or `('lit', ch)`."""
+    if len(pattern) > MAX_WILDCARD_PATTERN_LEN:
+        raise CalcError(ERR_VALUE, t("engine.formulas.err_invalid_value"))
+    tokens: list[tuple[str, str]] = []
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "~" and i + 1 < n and pattern[i + 1] in ("*", "?", "~"):
+            tokens.append(("lit", pattern[i + 1].lower()))
+            i += 2
+            continue
+        if ch == "*":
+            if not tokens or tokens[-1][0] != "star":
+                tokens.append(("star", ""))
+        elif ch == "?":
+            tokens.append(("any", ""))
+        else:
+            tokens.append(("lit", ch.lower()))
+        i += 1
+    return tokens
+
+
+def search_calc_wildcard(pattern: str, text: str) -> int:
+    """Find 0-based earliest start index of Calc wildcard `pattern` in `text` without ReDoS.
+
+    Runs in guaranteed polynomial time (zero catastrophic backtracking) using standard
+    wildcard greedy-star matching (`*` matches 0+ chars, `?` matches 1 char, case-insensitive).
+    Returns `-1` if no match exists.
+    """
+    tokens = _tokenize_calc_wildcard(pattern)
+    if not tokens:
+        return 0
+    hay = text.lower()
+    hlen = len(hay)
+    tlen = len(tokens)
+
+    def _matches_from(start: int) -> bool:
+        ti = 0
+        hi = start
+        star_ti = -1
+        star_hi = -1
+        while ti < tlen:
+            kind, lit = tokens[ti]
+            if kind == "star":
+                star_ti = ti
+                star_hi = hi
+                ti += 1
+            elif hi < hlen and (kind == "any" or hay[hi] == lit):
+                ti += 1
+                hi += 1
+            elif star_ti != -1 and star_hi < hlen:
+                star_hi += 1
+                hi = star_hi
+                ti = star_ti + 1
+            else:
+                return False
+        return True
+
+    for start_pos in range(hlen + 1):
+        if _matches_from(start_pos):
+            return start_pos
+    return -1
 
 
 @dataclass(frozen=True, slots=True)
@@ -432,7 +509,7 @@ def build_canonical_match_key_expr(val_expr: pl.Expr, kind: str) -> pl.Expr:
     return (
         pl.when(is_empty)
         .then(pl.lit(""))
-        .when(parsed.is_not_null() & parsed.is_finite())
+        .when(parsed.is_not_null())
         .then(pl.concat_str([pl.lit("\x01N:"), norm_f.cast(pl.String)]))
         .when(up.is_in(["TRUE", "WAHR"]))
         .then(pl.lit("\x01B:1"))

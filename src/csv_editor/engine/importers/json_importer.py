@@ -22,8 +22,10 @@ import dataclasses
 import io
 import json
 import os
+import threading
 from collections.abc import Iterator
 from dataclasses import dataclass
+from decimal import Decimal
 from itertools import islice
 from pathlib import Path
 from typing import Any
@@ -52,6 +54,25 @@ _READ_CHUNK = 256 * 1024
 _MAX_PATH_CANDIDATES = 24
 _SCAN_PROGRESS_SHARE = 45  # % of the progress bar used by the schema-scan pass
 _NDJSON_EXTENSIONS = (".jsonl", ".ndjson")
+MAX_FLATTEN_DEPTH = 128
+MAX_RECORD_FIELDS = 16_384
+MAX_TOTAL_COLUMNS = 16_384
+MAX_NDJSON_LINE_BYTES = 64 * 1024 * 1024
+MAX_ROOT_OBJECT_BYTES = 64 * 1024 * 1024
+_JSON_DECODE_HANDLER = "csv_editor_json_count_replace"
+_json_decode_tls = threading.local()
+
+
+def _json_decode_error_handler(exc: UnicodeError) -> tuple[str | bytes, int]:
+    replacement, next_pos = codecs.replace_errors(exc)
+    if isinstance(exc, UnicodeDecodeError):
+        counter = getattr(_json_decode_tls, "counter", None)
+        if counter is not None:
+            counter.decoding_error_count += 1
+    return replacement, next_pos
+
+
+codecs.register_error(_JSON_DECODE_HANDLER, _json_decode_error_handler)
 _BOMS: tuple[tuple[bytes, str], ...] = (
     (codecs.BOM_UTF8, "utf-8"),
     (codecs.BOM_UTF32_LE, "utf-32"),
@@ -88,10 +109,14 @@ def _detect_encoding(head: bytes) -> str:
 class _Utf8Reader(io.RawIOBase):
     """Binary stream that yields clean UTF-8 (BOM stripped, invalid bytes -> U+FFFD, no NULs)."""
 
-    def __init__(self, fh: Any, encoding: str) -> None:
+    def __init__(self, fh: Any, encoding: str, stats: _Stats | None = None) -> None:
         self._fh = fh
-        self._decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
-        self._pending = b""
+        self._stats = stats
+        self._decoder = codecs.getincrementaldecoder(encoding)(
+            errors=_JSON_DECODE_HANDLER if stats is not None else "replace"
+        )
+        self._pending = bytearray()
+        self._offset = 0
         self._eof = False
 
     def readable(self) -> bool:
@@ -99,15 +124,34 @@ class _Utf8Reader(io.RawIOBase):
 
     def read(self, size: int = -1) -> bytes:
         if size is None or size < 0:
-            size = 1 << 62
-        while len(self._pending) < size and not self._eof:
-            raw = self._fh.read(_READ_CHUNK)
-            text = self._decoder.decode(raw, final=not raw)
-            if not raw:
-                self._eof = True
-            if text:
-                self._pending += text.replace("\x00", "").encode("utf-8")
-        out, self._pending = self._pending[:size], self._pending[size:]
+            size = _READ_CHUNK
+        prev = getattr(_json_decode_tls, "counter", None)
+        _json_decode_tls.counter = self._stats
+        try:
+            while (len(self._pending) - self._offset) < size and not self._eof:
+                raw = self._fh.read(_READ_CHUNK)
+                text = self._decoder.decode(raw, final=not raw)
+                if not raw:
+                    self._eof = True
+                if text:
+                    if "\x00" in text:
+                        if self._stats is not None:
+                            self._stats.nul_byte_count += text.count("\x00")
+                        text = text.replace("\x00", "")
+                    self._pending.extend(text.encode("utf-8"))
+        finally:
+            _json_decode_tls.counter = prev
+
+        avail = len(self._pending) - self._offset
+        take = min(size, avail)
+        out = bytes(self._pending[self._offset : self._offset + take])
+        self._offset += take
+        if self._offset >= len(self._pending):
+            self._pending.clear()
+            self._offset = 0
+        elif self._offset >= _READ_CHUNK:
+            del self._pending[: self._offset]
+            self._offset = 0
         return out
 
     def readinto(self, buffer: Any) -> int:
@@ -142,8 +186,8 @@ class JsonLayout:
     available_paths: list[str]
 
 
-def _read_sample(path: Path) -> tuple[str, bool]:
-    """Return (decoded 256 KB sample, was_truncated)."""
+def _read_sample(path: Path) -> tuple[str, bool, bool]:
+    """Return (decoded 256 KB sample, was_truncated, had_encoding_replacements)."""
     fh, enc = _open_file(path)
     try:
         raw = fh.read(JSON_SAMPLE_BYTES + 1)
@@ -151,31 +195,45 @@ def _read_sample(path: Path) -> tuple[str, bool]:
         fh.close()
     truncated = len(raw) > JSON_SAMPLE_BYTES
     raw = raw[:JSON_SAMPLE_BYTES]
-    dec = codecs.getincrementaldecoder(enc)(errors="replace")
-    return dec.decode(raw, final=False).replace("\x00", ""), truncated
+    sample_stats = _Stats()
+    prev = getattr(_json_decode_tls, "counter", None)
+    _json_decode_tls.counter = sample_stats
+    try:
+        dec = codecs.getincrementaldecoder(enc)(errors=_JSON_DECODE_HANDLER)
+        text = dec.decode(raw, final=not truncated)
+    finally:
+        _json_decode_tls.counter = prev
+    return text.replace("\x00", ""), truncated, sample_stats.decoding_error_count > 0
 
 
 def _sample_is_ndjson(sample: str, truncated: bool, path: Path) -> bool:
     lines = [ln for ln in sample.splitlines() if ln.strip()]
     if truncated and len(lines) > 1:
         lines = lines[:-1]  # last line may be cut in the middle
+    is_ndjson_ext = path.suffix.lower() in _NDJSON_EXTENSIONS
     if not lines:
-        return path.suffix.lower() in _NDJSON_EXTENSIONS
-    first = lines[0].lstrip("\ufeff").strip()
-    if not first.startswith(("{", "[")):
-        return False
-    try:
-        _parse_line(first)
-    except ValueError:
-        return False
-    if path.suffix.lower() in _NDJSON_EXTENSIONS:
-        return True
-    if len(lines) < 2 or not first.startswith("{"):
-        return False
-    try:
-        return isinstance(_parse_line(lines[1].strip()), dict)
-    except ValueError:
-        return False
+        return is_ndjson_ext
+
+    probe = lines[:10]
+    valid_any = 0
+    valid_objs = 0
+    for idx, raw_line in enumerate(probe):
+        line = raw_line.lstrip("\ufeff").strip() if idx == 0 else raw_line.strip()
+        if not line.startswith(("{", "[")):
+            continue
+        try:
+            parsed = _parse_line(line)
+        except ValueError:
+            continue
+        valid_any += 1
+        if isinstance(parsed, dict):
+            valid_objs += 1
+            if is_ndjson_ext or valid_objs >= 2:
+                return True
+
+    if is_ndjson_ext:
+        return valid_any >= 1
+    return False
 
 
 def _discover_array_paths(sample_bytes: bytes) -> tuple[list[str], bool]:
@@ -186,7 +244,7 @@ def _discover_array_paths(sample_bytes: bytes) -> tuple[list[str], bool]:
     depth = 0
     pending: str | None = None
     try:
-        for prefix, event, _value in ijson.parse(io.BytesIO(sample_bytes), use_float=True):
+        for prefix, event, _value in ijson.parse(io.BytesIO(sample_bytes), use_float=False):
             if pending is not None:
                 if event == "start_map" and pending not in paths:
                     paths.append(pending)
@@ -209,7 +267,7 @@ def _discover_array_paths(sample_bytes: bytes) -> tuple[list[str], bool]:
 def detect_layout(path: Path, requested_path: str | None = None) -> JsonLayout:
     """Detect NDJSON vs. standard JSON and the record-array path from the first 256 KB."""
     file_path = Path(path)
-    sample, truncated = _read_sample(file_path)
+    sample, truncated, _had_repl = _read_sample(file_path)
     stripped = sample.lstrip("\ufeff \t\r\n")
     if not stripped:
         raise JsonImportError(t("engine.importer.json_empty", name=file_path.name))
@@ -248,28 +306,60 @@ def detect_layout(path: Path, requested_path: str | None = None) -> JsonLayout:
 _COMPACT = {"separators": (",", ":"), "ensure_ascii": False}
 
 
-def _flatten_into(
-    out: dict[str, Any], prefix: str, value: Any, sep: str, level: int, max_depth: int
-) -> None:
-    if isinstance(value, dict) and value and (max_depth <= 0 or level < max_depth):
-        for key, sub in value.items():
-            name = f"{prefix}{sep}{key}" if prefix else str(key)
-            _flatten_into(out, name, sub, sep, level + 1, max_depth)
-    else:
-        out[prefix] = value
+def _json_dumps_default(obj: Any) -> Any:
+    if isinstance(obj, Decimal):
+        if obj.is_finite():
+            if obj == obj.to_integral_value():
+                return int(obj)
+            return float(obj)
+        return str(obj)
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+
+def _insert_unique(out: dict[str, Any], name: str, value: Any) -> None:
+    """Store `value` under `name`, disambiguating flatten collisions (e.g. `a.b` vs `a:{b}`)."""
+    if name not in out:
+        out[name] = value
+        return
+    n = 2
+    candidate = f"{name}_{n}"
+    while candidate in out:
+        n += 1
+        candidate = f"{name}_{n}"
+    out[candidate] = value
 
 
 def flatten_record(
     record: Any, *, flatten: bool = True, max_depth: int = 0, separator: str = "."
 ) -> dict[str, Any]:
-    """Flatten one record into `{column: leaf}`; non-object records become a `value` column."""
+    """Iteratively flatten one record into `{column: leaf}` with depth & collision protection."""
     if not isinstance(record, dict):
         return {"value": record}
     if not flatten:
         return {str(k): v for k, v in record.items()}
+    effective_max = (
+        min(max_depth, MAX_FLATTEN_DEPTH) if max_depth > 0 else MAX_FLATTEN_DEPTH
+    )
     out: dict[str, Any] = {}
-    for key, sub in record.items():
-        _flatten_into(out, str(key), sub, separator, 1, max_depth)
+    stack: list[tuple[str, Any, int]] = [
+        (str(k), sub, 1) for k, sub in reversed(list(record.items()))
+    ]
+    while stack:
+        prefix, value, level = stack.pop()
+        if isinstance(value, dict) and value and level < effective_max:
+            for key, sub in reversed(list(value.items())):
+                name = f"{prefix}{separator}{key}" if prefix else str(key)
+                stack.append((name, sub, level + 1))
+        else:
+            if len(out) >= MAX_RECORD_FIELDS:
+                raise JsonImportError(
+                    t(
+                        "engine.importer.json_invalid_detail",
+                        name="",
+                        error=f"Record exceeds {MAX_RECORD_FIELDS} flattened fields",
+                    )
+                )
+            _insert_unique(out, prefix, value)
     return out
 
 
@@ -283,7 +373,9 @@ def _to_text(v: Any) -> str:
     if v is False:
         return "false"
     if isinstance(v, (list, dict)):
-        return json.dumps(v, **_COMPACT)  # type: ignore[arg-type]
+        return json.dumps(v, default=_json_dumps_default, **_COMPACT)  # type: ignore[arg-type]
+    if isinstance(v, Decimal):
+        return str(v)
     if isinstance(v, float) and v.is_integer() and abs(v) < 1e15:
         return f"{v:.1f}"
     return str(v)
@@ -297,23 +389,44 @@ def _to_text(v: Any) -> str:
 class _Stats:
     """Mutable counters shared between the record iterator and the importer."""
 
-    __slots__ = ("skipped",)
+    __slots__ = ("skipped", "decoding_error_count", "nul_byte_count")
 
     def __init__(self) -> None:
         self.skipped = 0
+        self.decoding_error_count = 0
+        self.nul_byte_count = 0
 
 
 def _iter_ndjson(
     path: Path, stats: _Stats, cancel: CancelToken | None, position_cb: Any
 ) -> Iterator[Any]:
     fh, enc = _open_file(path)
+    prev = getattr(_json_decode_tls, "counter", None)
+    _json_decode_tls.counter = stats
     try:
-        wrapper = io.TextIOWrapper(fh, encoding=enc, errors="replace", newline=None)
-        for n, line in enumerate(wrapper):
+        wrapper = io.TextIOWrapper(
+            fh, encoding=enc, errors=_JSON_DECODE_HANDLER, newline=None
+        )
+        n = 0
+        while True:
             if n % _CANCEL_INTERVAL == 0:
                 if cancel is not None:
                     cancel.raise_if_cancelled()
                 position_cb(fh.tell())
+            line = wrapper.readline(MAX_NDJSON_LINE_BYTES + 1)
+            if not line:
+                break
+            if len(line) > MAX_NDJSON_LINE_BYTES and not line.endswith(("\n", "\r")):
+                raise JsonImportError(
+                    t(
+                        "engine.importer.json_invalid_detail",
+                        name=path.name,
+                        error=f"NDJSON line exceeds {MAX_NDJSON_LINE_BYTES // (1024 * 1024)} MiB",
+                    )
+                )
+            n += 1
+            if "\x00" in line:
+                stats.nul_byte_count += line.count("\x00")
             text = line.strip()
             if not text:
                 continue
@@ -327,6 +440,7 @@ def _iter_ndjson(
             else:
                 yield value
     finally:
+        _json_decode_tls.counter = prev
         fh.close()
 
 
@@ -334,13 +448,24 @@ def _iter_json(
     path: Path,
     array_path: str,
     name: str,
+    stats: _Stats,
     cancel: CancelToken | None,
     position_cb: Any,
 ) -> Iterator[Any]:
     ijson = _require_ijson()
+    if array_path == JSON_PATH_ROOT_OBJECT:
+        file_size = os.path.getsize(path)
+        if file_size > MAX_ROOT_OBJECT_BYTES:
+            raise JsonImportError(
+                t(
+                    "engine.importer.json_invalid_detail",
+                    name=name,
+                    error=f"Root object exceeds {MAX_ROOT_OBJECT_BYTES // (1024 * 1024)} MiB limit",
+                )
+            )
     fh, enc = _open_file(path)
     try:
-        stream = io.BufferedReader(_Utf8Reader(fh, enc))
+        stream = io.BufferedReader(_Utf8Reader(fh, enc, stats=stats))
         if array_path == JSON_PATH_ROOT_OBJECT:
             prefix = ""
         elif array_path:
@@ -348,7 +473,7 @@ def _iter_json(
         else:
             prefix = "item"
         try:
-            for n, rec in enumerate(ijson.items(stream, prefix, use_float=True)):
+            for n, rec in enumerate(ijson.items(stream, prefix, use_float=False)):
                 if n % _CANCEL_INTERVAL == 0:
                     if cancel is not None:
                         cancel.raise_if_cancelled()
@@ -371,7 +496,7 @@ def _iter_records(
 ) -> Iterator[Any]:
     if layout.kind == KIND_NDJSON:
         return _iter_ndjson(path, stats, cancel, position_cb)
-    return _iter_json(path, layout.array_path, path.name, cancel, position_cb)
+    return _iter_json(path, layout.array_path, path.name, stats, cancel, position_cb)
 
 
 # ----------------------------------------------------------------------------
@@ -379,8 +504,8 @@ def _iter_records(
 # ----------------------------------------------------------------------------
 
 
-def _sample_records(path: Path, layout: JsonLayout, limit: int) -> list[Any]:
-    sample, truncated = _read_sample(path)
+def _sample_records(path: Path, layout: JsonLayout, limit: int) -> tuple[list[Any], bool]:
+    sample, truncated, had_repl = _read_sample(path)
     if layout.kind == KIND_NDJSON:
         lines = [ln for ln in sample.splitlines() if ln.strip()]
         if truncated and len(lines) > 1:
@@ -394,18 +519,18 @@ def _sample_records(path: Path, layout: JsonLayout, limit: int) -> list[Any]:
             records.append(value)
             if len(records) >= limit:
                 break
-        return records
+        return records, had_repl
     ijson = _require_ijson()
     ap = layout.array_path
     prefix = "" if ap == JSON_PATH_ROOT_OBJECT else (f"{ap}.item" if ap else "item")
     records = []
     data = io.BytesIO(sample.lstrip("\ufeff").encode("utf-8"))
     try:
-        for rec in islice(ijson.items(data, prefix, use_float=True), limit):
+        for rec in islice(ijson.items(data, prefix, use_float=False), limit):
             records.append(rec)
     except Exception:  # noqa: BLE001 - truncated sample ends mid-document
         pass
-    return records
+    return records, had_repl
 
 
 def sniff_json(
@@ -420,7 +545,7 @@ def sniff_json(
     )
     flatten = override.json_flatten if override is not None else True
     depth = override.json_flatten_depth if override is not None else 0
-    records = _sample_records(file_path, layout, preview_limit)
+    records, had_repl = _sample_records(file_path, layout, preview_limit)
 
     flat_rows = [flatten_record(r, flatten=flatten, max_depth=depth) for r in records]
     keys: dict[str, None] = {}
@@ -460,7 +585,7 @@ def sniff_json(
         detected_eol_display="",
         preview_headers=out_headers,
         preview_rows=preview_rows,
-        had_encoding_replacements=False,
+        had_encoding_replacements=had_repl,
         source_format="json",
         available_json_paths=list(layout.available_paths),
         json_layout=layout.kind,
@@ -516,6 +641,14 @@ def import_json_to_ipc(
         record_count += 1
         for k in flatten_record(rec, flatten=flatten, max_depth=depth):
             if k not in keys:
+                if len(keys) >= MAX_TOTAL_COLUMNS:
+                    raise JsonImportError(
+                        t(
+                            "engine.importer.json_invalid_detail",
+                            name=file_path.name,
+                            error=f"Schema exceeds {MAX_TOTAL_COLUMNS} columns",
+                        )
+                    )
                 keys[k] = None
     if record_count == 0 or not keys:
         raise JsonImportError(t("engine.importer.json_no_records", name=file_path.name))
@@ -553,6 +686,11 @@ def import_json_to_ipc(
     if diagnostics_out is not None:
         diag = local_diag[-1] if local_diag else ImportDiagnostics()
         diagnostics_out.append(
-            dataclasses.replace(diag, skipped_record_count=row_stats.skipped)
+            dataclasses.replace(
+                diag,
+                skipped_record_count=row_stats.skipped,
+                decoding_error_count=diag.decoding_error_count + row_stats.decoding_error_count,
+                nul_byte_count=diag.nul_byte_count + row_stats.nul_byte_count,
+            )
         )
     return snapshot

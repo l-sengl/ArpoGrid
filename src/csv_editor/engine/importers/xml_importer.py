@@ -24,6 +24,7 @@ import dataclasses
 import io
 import os
 import re
+import threading
 import xml.etree.ElementTree as ET
 from collections import Counter
 from collections.abc import Iterator
@@ -53,6 +54,24 @@ _CANCEL_INTERVAL = 1_024
 _MAX_PATH_CANDIDATES = 24
 _SCAN_PROGRESS_SHARE = 45
 _REPEAT_SEP = "; "
+MAX_XML_DEPTH = 256
+MAX_XML_RECORD_NODES = 100_000
+MAX_XML_COLUMNS = 16_384
+_XML_DECODE_HANDLER = "csv_editor_xml_count_replace"
+_xml_decode_tls = threading.local()
+
+
+def _xml_decode_error_handler(exc: UnicodeError) -> tuple[str | bytes, int]:
+    replacement, next_pos = codecs.replace_errors(exc)
+    if isinstance(exc, UnicodeDecodeError):
+        reader = getattr(_xml_decode_tls, "reader", None)
+        if reader is not None:
+            reader.decoding_error_count += 1
+            reader.had_replacements = True
+    return replacement, next_pos
+
+
+codecs.register_error(_XML_DECODE_HANDLER, _xml_decode_error_handler)
 
 _BOMS: tuple[tuple[bytes, str], ...] = (
     (codecs.BOM_UTF8, "utf-8-sig"),
@@ -105,40 +124,79 @@ def _rewrite_xml_decl_to_utf8(text: str) -> str:
     return f"{prefix}{new_attrs}{suffix}{text[match.end():]}"
 
 
+def _create_safe_xml_parser(file_name: str) -> ET.XMLParser:
+    """Create an Expat-backed XMLParser that strictly rejects DTD and entity declarations."""
+    parser = ET.XMLParser()
+    expat = getattr(parser, "parser", None)
+    if expat is not None:
+        def _forbid_dtd(*_args: Any) -> None:
+            raise XmlImportError(
+                t(
+                    "engine.importer.xml_invalid_detail",
+                    name=file_name,
+                    error="DTD and XML entity declarations are forbidden",
+                )
+            )
+
+        expat.StartDoctypeDeclHandler = _forbid_dtd
+        expat.EntityDeclHandler = _forbid_dtd
+        expat.UnparsedEntityDeclHandler = _forbid_dtd
+        expat.ExternalEntityRefHandler = _forbid_dtd
+        expat.NotationDeclHandler = _forbid_dtd
+    return parser
+
+
 class _XmlUtf8Reader(io.RawIOBase):
     """Binary stream producing clean UTF-8 for Expat (BOM stripped, invalid bytes -> U+FFFD)."""
 
     def __init__(self, fh: Any, encoding: str) -> None:
         self._fh = fh
         self._encoding = encoding
-        self._decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
-        self._pending = b""
+        self._decoder = codecs.getincrementaldecoder(encoding)(errors=_XML_DECODE_HANDLER)
+        self._pending = bytearray()
+        self._offset = 0
         self._eof = False
         self._first_chunk = True
         self.had_replacements = False
+        self.decoding_error_count = 0
+        self.nul_byte_count = 0
 
     def readable(self) -> bool:
         return True
 
     def read(self, size: int = -1) -> bytes:
         if size is None or size < 0:
-            size = 1 << 62
-        while len(self._pending) < size and not self._eof:
-            raw = self._fh.read(_READ_CHUNK)
-            text = self._decoder.decode(raw, final=not raw)
-            if not raw:
-                self._eof = True
-            if text:
-                if "\ufffd" in text and b"\xef\xbf\xbd" not in raw:
-                    self.had_replacements = True
-                if self._first_chunk:
-                    text = text.lstrip("\ufeff")
-                    text = _rewrite_xml_decl_to_utf8(text)
-                    self._first_chunk = False
-                if "\x00" in text:
-                    text = text.replace("\x00", "")
-                self._pending += text.encode("utf-8")
-        out, self._pending = self._pending[:size], self._pending[size:]
+            size = _READ_CHUNK
+        prev = getattr(_xml_decode_tls, "reader", None)
+        _xml_decode_tls.reader = self
+        try:
+            while (len(self._pending) - self._offset) < size and not self._eof:
+                raw = self._fh.read(_READ_CHUNK)
+                text = self._decoder.decode(raw, final=not raw)
+                if not raw:
+                    self._eof = True
+                if text:
+                    if self._first_chunk:
+                        text = text.lstrip("\ufeff")
+                        text = _rewrite_xml_decl_to_utf8(text)
+                        self._first_chunk = False
+                    if "\x00" in text:
+                        self.nul_byte_count += text.count("\x00")
+                        text = text.replace("\x00", "")
+                    self._pending.extend(text.encode("utf-8"))
+        finally:
+            _xml_decode_tls.reader = prev
+
+        avail = len(self._pending) - self._offset
+        take = min(size, avail)
+        out = bytes(self._pending[self._offset : self._offset + take])
+        self._offset += take
+        if self._offset >= len(self._pending):
+            self._pending.clear()
+            self._offset = 0
+        elif self._offset >= _READ_CHUNK:
+            del self._pending[: self._offset]
+            self._offset = 0
         return out
 
     def readinto(self, buffer: Any) -> int:
@@ -350,8 +408,17 @@ def detect_layout(
     fh, reader, stream = _open_xml_stream(file_path)
     try:
         try:
-            for event, elem in ET.iterparse(stream, events=("start", "end")):
+            xml_parser = _create_safe_xml_parser(file_path.name)
+            for event, elem in ET.iterparse(stream, events=("start", "end"), parser=xml_parser):
                 if event == "start":
+                    if len(path_parts) >= MAX_XML_DEPTH:
+                        raise XmlImportError(
+                            t(
+                                "engine.importer.xml_invalid_detail",
+                                name=file_path.name,
+                                error=f"XML nesting exceeds {MAX_XML_DEPTH} levels",
+                            )
+                        )
                     if elem.tag.startswith("{") or any(k.startswith("{") for k in elem.attrib):
                         has_namespaces = True
                     tag = _format_tag(elem.tag, strip_namespaces)
@@ -467,50 +534,8 @@ def detect_layout(
 # ----------------------------------------------------------------------------
 
 
-def _append_value(out: dict[str, str], key: str, value: str) -> None:
-    if key not in out:
-        out[key] = value
-    elif value:
-        if out[key]:
-            out[key] = f"{out[key]}{_REPEAT_SEP}{value}"
-        else:
-            out[key] = value
-
-
-def _flatten_node(
-    out: dict[str, str],
-    elem: ET.Element,
-    prefix: str,
-    include_attributes: bool,
-    strip_namespaces: bool,
-) -> None:
-    if include_attributes and elem.attrib:
-        for raw_attr, val in elem.attrib.items():
-            attr_name = _format_tag(raw_attr, strip_namespaces)
-            col = f"{prefix}@{attr_name}" if prefix else f"@{attr_name}"
-            _append_value(out, col, val)
-
-    children = list(elem)
-    if children:
-        direct_text = (elem.text or "").strip()
-        if direct_text:
-            text_col = f"{prefix}/#text" if prefix else "#text"
-            _append_value(out, text_col, direct_text)
-        for child in children:
-            child_tag = _format_tag(child.tag, strip_namespaces)
-            child_prefix = f"{prefix}/{child_tag}" if prefix else child_tag
-            _flatten_node(out, child, child_prefix, include_attributes, strip_namespaces)
-    else:
-        text = elem.text or ""
-        if prefix:
-            if not (include_attributes and elem.attrib) or text.strip():
-                _append_value(out, prefix, text)
-        elif include_attributes and elem.attrib:
-            if text.strip():
-                _append_value(out, "#text", text)
-        elif not elem.attrib or text:
-            tag_name = _format_tag(elem.tag, strip_namespaces)
-            _append_value(out, tag_name, text)
+def _append_part(parts: dict[str, list[str]], key: str, value: str) -> None:
+    parts.setdefault(key, []).append(value)
 
 
 def flatten_element(
@@ -519,9 +544,81 @@ def flatten_element(
     include_attributes: bool = True,
     strip_namespaces: bool = True,
 ) -> dict[str, str]:
-    """Flatten a single XML record element into `{column: text}`."""
+    """Iteratively flatten a single XML record element into `{column: text}`.
+
+    Preserves mixed-content `child.tail` text and empty positional slots in repeated sibling tags
+    (e.g. `<Tag>a</Tag><Tag/><Tag>b</Tag>` -> `"a; ; b"`).
+    """
+    parts: dict[str, list[str]] = {}
+    # Stack items: ("node", elem, prefix, depth) or ("tail", text_col, tail_str, 0)
+    stack: list[tuple[str, Any, str, int]] = [("node", elem, "", 0)]
+    visited_nodes = 0
+
+    while stack:
+        kind, payload, prefix, depth = stack.pop()
+        if kind == "tail":
+            _append_part(parts, prefix, payload)
+            continue
+
+        cur: ET.Element = payload
+        visited_nodes += 1
+        if visited_nodes > MAX_XML_RECORD_NODES:
+            raise XmlImportError(
+                t(
+                    "engine.importer.xml_invalid_detail",
+                    name="",
+                    error=f"XML record exceeds {MAX_XML_RECORD_NODES} elements",
+                )
+            )
+        if depth > MAX_XML_DEPTH:
+            raise XmlImportError(
+                t(
+                    "engine.importer.xml_invalid_detail",
+                    name="",
+                    error=f"XML nesting exceeds {MAX_XML_DEPTH} levels",
+                )
+            )
+
+        if include_attributes and cur.attrib:
+            for raw_attr, val in cur.attrib.items():
+                attr_name = _format_tag(raw_attr, strip_namespaces)
+                col = f"{prefix}@{attr_name}" if prefix else f"@{attr_name}"
+                _append_part(parts, col, val)
+
+        children = list(cur)
+        if children:
+            text_col = f"{prefix}/#text" if prefix else "#text"
+            direct_text = (cur.text or "").strip()
+            if direct_text:
+                _append_part(parts, text_col, direct_text)
+            # Push in reverse order so children & their tails are visited in exact document order
+            for child in reversed(children):
+                tail_text = (child.tail or "").strip()
+                if tail_text:
+                    stack.append(("tail", tail_text, text_col, 0))
+                child_tag = _format_tag(child.tag, strip_namespaces)
+                child_prefix = f"{prefix}/{child_tag}" if prefix else child_tag
+                stack.append(("node", child, child_prefix, depth + 1))
+        else:
+            text = cur.text or ""
+            if prefix:
+                if not (include_attributes and cur.attrib) or text.strip():
+                    _append_part(parts, prefix, text)
+            elif include_attributes and cur.attrib:
+                if text.strip():
+                    _append_part(parts, "#text", text)
+            elif not cur.attrib or text:
+                tag_name = _format_tag(cur.tag, strip_namespaces)
+                _append_part(parts, tag_name, text)
+
     out: dict[str, str] = {}
-    _flatten_node(out, elem, "", include_attributes, strip_namespaces)
+    for key, vals in parts.items():
+        if len(vals) == 1:
+            out[key] = vals[0]
+        elif any(vals):
+            out[key] = _REPEAT_SEP.join(vals)
+        else:
+            out[key] = ""
     return out
 
 
@@ -538,13 +635,14 @@ def _iter_records(
     cancel: CancelToken | None,
     position_cb: Any,
     max_bytes: int | None = None,
+    reader_stats_out: dict[str, int] | None = None,
 ) -> Iterator[ET.Element]:
     """Yield each matching record element and immediately clear & detach it afterwards."""
     target_parts = _split_xml_path(record_path)
     if not target_parts:
         return
 
-    fh, _reader, stream = _open_xml_stream(path)
+    fh, reader, stream = _open_xml_stream(path)
     stack: list[tuple[ET.Element, bool]] = []  # (elem, inside_record)
     path_parts: list[str] = []
     record_idx = 0
@@ -552,8 +650,17 @@ def _iter_records(
 
     try:
         try:
-            for event, elem in ET.iterparse(stream, events=("start", "end")):
+            xml_parser = _create_safe_xml_parser(path.name)
+            for event, elem in ET.iterparse(stream, events=("start", "end"), parser=xml_parser):
                 if event == "start":
+                    if len(path_parts) >= MAX_XML_DEPTH:
+                        raise XmlImportError(
+                            t(
+                                "engine.importer.xml_invalid_detail",
+                                name=path.name,
+                                error=f"XML nesting exceeds {MAX_XML_DEPTH} levels",
+                            )
+                        )
                     tag = _format_tag(elem.tag, strip_namespaces)
                     path_parts.append(tag)
                     parent_inside = stack[-1][1] if stack else False
@@ -591,6 +698,9 @@ def _iter_records(
                 t("engine.importer.xml_invalid_detail", name=path.name, error=str(exc))
             ) from exc
     finally:
+        if reader_stats_out is not None:
+            reader_stats_out["decoding_error_count"] = reader.decoding_error_count
+            reader_stats_out["nul_byte_count"] = reader.nul_byte_count
         fh.close()
 
 
@@ -763,6 +873,14 @@ def import_xml_to_ipc(
             strip_namespaces=strip_namespaces,
         ):
             if k not in keys:
+                if len(keys) >= MAX_XML_COLUMNS:
+                    raise XmlImportError(
+                        t(
+                            "engine.importer.xml_invalid_detail",
+                            name=file_path.name,
+                            error=f"XML schema exceeds {MAX_XML_COLUMNS} columns",
+                        )
+                    )
                 keys[k] = None
 
     if record_count == 0 or not keys:
@@ -772,6 +890,7 @@ def import_xml_to_ipc(
 
     # Pass 2: stream text rows in stable column order into the shared Arrow IPC pipeline.
     emitted = 0
+    stream_diag: dict[str, int] = {}
 
     def _row_pos(pos: int) -> None:
         pct = _SCAN_PROGRESS_SHARE + int(pos * (99 - _SCAN_PROGRESS_SHARE) // total_bytes)
@@ -786,6 +905,7 @@ def import_xml_to_ipc(
             strip_namespaces=strip_namespaces,
             cancel=cancel,
             position_cb=_row_pos,
+            reader_stats_out=stream_diag,
         ):
             flat = flatten_element(
                 elem,
@@ -796,7 +916,8 @@ def import_xml_to_ipc(
             emitted += 1
             yield [get(k, "") for k in key_list]
 
-    return importer.import_row_iterator_to_ipc(
+    local_diag: list[ImportDiagnostics] = []
+    snapshot = importer.import_row_iterator_to_ipc(
         _rows(),
         dataclasses.replace(cfg, has_header=True, skip_rows=0),
         temp_store,
@@ -804,5 +925,17 @@ def import_xml_to_ipc(
         progress=progress,
         batch_size=batch_size,
         unparsable_overrides_out=unparsable_overrides_out,
-        diagnostics_out=diagnostics_out,
+        diagnostics_out=local_diag,
     )
+    if diagnostics_out is not None:
+        diag = local_diag[-1] if local_diag else ImportDiagnostics()
+        diagnostics_out.append(
+            dataclasses.replace(
+                diag,
+                decoding_error_count=(
+                    diag.decoding_error_count + stream_diag.get("decoding_error_count", 0)
+                ),
+                nul_byte_count=diag.nul_byte_count + stream_diag.get("nul_byte_count", 0),
+            )
+        )
+    return snapshot

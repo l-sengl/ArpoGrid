@@ -122,6 +122,15 @@ def _to_finite_float(val: Any) -> float:
     raise CalcError(ERR_VALUE, t("engine.formulas.err_invalid_value"))
 
 
+def _excel_serial_to_date(days: int) -> datetime.date | None:
+    """Convert Excel 1900 serial day number to `datetime.date` (correcting serial 1..59)."""
+    if days < 1 or days > 2_958_465 or days == 60:
+        return None
+    if days < 60:
+        return datetime.date(1899, 12, 31) + datetime.timedelta(days=days)
+    return _EXCEL_EPOCH_DATE + datetime.timedelta(days=days)
+
+
 def parse_calc_date_scalar(val: Any) -> datetime.date | None:
     """Parse a Calc cell value (ISO/DMY/MDY text or Excel serial number) into `datetime.date`."""
     if val is None or isinstance(val, bool):
@@ -135,18 +144,26 @@ def parse_calc_date_scalar(val: Any) -> datetime.date | None:
         if not math.isfinite(f):
             return None
         days = int(math.floor(f))
-        if 0 <= days <= 2_958_465:
-            return _EXCEL_EPOCH_DATE + datetime.timedelta(days=days)
-        return None
+        if days == 0:
+            return _EXCEL_EPOCH_DATE
+        return _excel_serial_to_date(days)
     if isinstance(val, str):
         s = val.strip()
         if not s:
             return None
         cleaned = _FRAC_SEC_RE.sub(r"\1", s)
+        tz_match = re.search(r"([+-])(\d{2}):?(\d{2})$", cleaned)
+        tz_offset_min = 0
+        if tz_match is not None:
+            sign = 1 if tz_match.group(1) == "+" else -1
+            tz_offset_min = sign * (int(tz_match.group(2)) * 60 + int(tz_match.group(3)))
         cleaned = _TZ_SUFFIX_RE.sub(r"\1", cleaned)
         for fmt in _SCALAR_DATE_FORMATS:
             try:
-                return datetime.datetime.strptime(cleaned, fmt).date()
+                parsed_dt = datetime.datetime.strptime(cleaned, fmt)
+                if tz_offset_min != 0:
+                    parsed_dt = parsed_dt - datetime.timedelta(minutes=tz_offset_min)
+                return parsed_dt.date()
             except ValueError:
                 continue
         if _COMPACT_YMD_RE.match(cleaned):
@@ -158,8 +175,11 @@ def parse_calc_date_scalar(val: Any) -> datetime.date | None:
         num = parse_number_scalar(cleaned)
         if num is not None:
             f = float(num)
-            if math.isfinite(f) and 0.0 <= f <= 2_958_465.0:
-                return _EXCEL_EPOCH_DATE + datetime.timedelta(days=int(math.floor(f)))
+            if math.isfinite(f):
+                days = int(math.floor(f))
+                if days == 0:
+                    return _EXCEL_EPOCH_DATE
+                return _excel_serial_to_date(days)
     return None
 
 
@@ -179,8 +199,16 @@ def build_parse_calc_date_expr(val_expr: pl.Expr, kind: str) -> pl.Expr:
 
     if kind == "num":
         f = val_expr.cast(pl.Float64, strict=False)
+        days = f.floor().cast(pl.Int32)
+        adj_days = (
+            pl.when((days >= 1) & (days < 60))
+            .then(days + 1)
+            .when(days == 60)
+            .then(None)
+            .otherwise(days)
+        )
         valid = pl.when(f.is_finite() & (f >= 0.0) & (f <= 2_958_465.0)).then(
-            f.floor().cast(pl.Int32)
+            adj_days
         ).otherwise(None)
         return (valid + pl.lit(_EXCEL_TO_UNIX_DAYS, dtype=pl.Int32)).cast(pl.Date)
 
@@ -202,9 +230,17 @@ def build_parse_calc_date_expr(val_expr: pl.Expr, kind: str) -> pl.Expr:
         .otherwise(None)
     )
     serial_num = cleaned.str.replace(",", ".", literal=True).cast(pl.Float64, strict=False)
+    s_days = serial_num.floor().cast(pl.Int32)
+    s_adj = (
+        pl.when((s_days >= 1) & (s_days < 60))
+        .then(s_days + 1)
+        .when(s_days == 60)
+        .then(None)
+        .otherwise(s_days)
+    )
     serial_date = (
         pl.when(serial_num.is_finite() & (serial_num >= 0.0) & (serial_num <= 2_958_465.0))
-        .then(serial_num.floor().cast(pl.Int32) + pl.lit(_EXCEL_TO_UNIX_DAYS, dtype=pl.Int32))
+        .then(s_adj + pl.lit(_EXCEL_TO_UNIX_DAYS, dtype=pl.Int32))
         .otherwise(None)
         .cast(pl.Date)
     )
@@ -291,9 +327,21 @@ def build_date_from_ymd_expr(
     d_expr: pl.Expr,
 ) -> tuple[pl.Expr, pl.Expr]:
     """Vectorized Polars `DATE(year; month; day)` -> `(iso_str_expr, num_err_expr)`."""
-    y_i = y_expr.cast(pl.Int64)
-    m_i = m_expr.cast(pl.Int64)
-    d_i = d_expr.cast(pl.Int64)
+    y_f = y_expr.cast(pl.Float64, strict=False)
+    m_f = m_expr.cast(pl.Float64, strict=False)
+    d_f = d_expr.cast(pl.Float64, strict=False)
+    in_bounds = (
+        y_f.is_finite()
+        & m_f.is_finite()
+        & d_f.is_finite()
+        & (y_f >= 0.0)
+        & (y_f <= 9999.0)
+        & (m_f.abs() <= 1e7)
+        & (d_f.abs() <= 1e7)
+    )
+    y_i = pl.when(in_bounds).then(y_f).otherwise(2000.0).cast(pl.Int64)
+    m_i = pl.when(in_bounds).then(m_f).otherwise(1.0).cast(pl.Int64)
+    d_i = pl.when(in_bounds).then(d_f).otherwise(1.0).cast(pl.Int64)
 
     # Euclidean floor division for month overflow/underflow
     m_zero = m_i - 1
@@ -301,7 +349,7 @@ def build_date_from_ymd_expr(
     adj_y = y_i + y_delta
     adj_m = m_zero - y_delta * 12 + 1
 
-    valid_ym = (y_i >= 0) & (y_i <= 9999) & (adj_y >= 1) & (adj_y <= 9999)
+    valid_ym = in_bounds & (y_i >= 0) & (y_i <= 9999) & (adj_y >= 1) & (adj_y <= 9999)
     safe_y = pl.when(valid_ym).then(adj_y).otherwise(2000).cast(pl.Int32)
     safe_m = pl.when(valid_ym).then(adj_m).otherwise(1).cast(pl.Int8)
     base_d32 = pl.date(safe_y, safe_m, pl.lit(1, dtype=pl.Int8)).cast(pl.Int32).cast(pl.Int64)
@@ -372,9 +420,14 @@ def eval_date_func_scalar(canon: str, orig_name: str, args: list[Any]) -> Any:
     if canon == "DATE":
         if len(args) != 3:
             raise CalcError(ERR_VALUE, t("engine.formulas.err_invalid_args", name=orig_name))
-        y = int(math.trunc(_to_finite_float(args[0])))
-        m = int(math.trunc(_to_finite_float(args[1])))
-        day = int(math.trunc(_to_finite_float(args[2])))
+        yf = _to_finite_float(args[0])
+        mf = _to_finite_float(args[1])
+        df = _to_finite_float(args[2])
+        if not (0.0 <= yf <= 9999.0) or abs(mf) > 1e7 or abs(df) > 1e7:
+            raise CalcError(ERR_NUM, t("engine.formulas.err_invalid_num"))
+        y = int(math.trunc(yf))
+        m = int(math.trunc(mf))
+        day = int(math.trunc(df))
         return compute_date_from_ymd_scalar(y, m, day)
 
     if canon == "DAYS":

@@ -526,6 +526,6 @@ def test_benchmark_suite_cli_json_and_compare_smoke(tmp_path: Path, capsys) -> N
     rc_cmp = benchmark_suite.main(["--compare", str(json_eco), str(json_auto)])
     cmp_out = capsys.readouterr().out
     assert rc_cmp == 0
-    assert "PolarsGrid Benchmark Comparison" in cmp_out
+    assert "ArpoGrid Benchmark Comparison" in cmp_out
     for name in expected_ops:
         assert f"`{name}`" in cmp_out

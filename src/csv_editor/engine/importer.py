@@ -33,8 +33,6 @@ from csv_editor.engine.dates import (
     import_column_type_to_date_mode,
 )
 from csv_editor.engine.numbers import (
-    INT64_MAX,
-    INT64_MIN,
     build_parse_float_expr,
     build_parse_int_expr,
     parse_int_scalar,
@@ -63,6 +61,7 @@ csv.field_size_limit(min(sys.maxsize, 2_147_483_647))
 
 _INT64_MIN = -(1 << 63)
 _INT64_MAX = (1 << 63) - 1
+_MAX_EXACT_FLOAT_INT = 1 << 53
 _INT_PATTERN = r"^[+-]?\d+$"
 _FLOAT_PATTERN = r"^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$"
 _INT_RE = re.compile(_INT_PATTERN)
@@ -79,15 +78,46 @@ def _can_parse_series_as_int64(non_empty: pl.Series) -> bool:
 
 
 def _can_parse_series_as_float64(non_empty: pl.Series) -> bool:
-    """Return True if every non-empty trimmed string fits finite Float64 syntax."""
+    """Return True if all non-empty trimmed strings fit finite Float64 without rounding >53-bit."""
     if non_empty.len() == 0:
         return True
     if not bool(non_empty.str.contains(_FLOAT_PATTERN).all()):
         return False
+    # Never silently round pure integer literals with |v| > 2^53 (or >64-bit) to Float64.
+    int_like = non_empty.filter(non_empty.str.contains(_INT_PATTERN))
+    if int_like.len() > 0:
+        int_cast = int_like.cast(pl.Int64, strict=False)
+        if int_cast.null_count() > 0:
+            return False
+        if bool((int_cast.abs() > _MAX_EXACT_FLOAT_INT).any()):
+            return False
     casted = non_empty.cast(pl.Float64, strict=False)
     if casted.null_count() > 0:
         return False
     return bool(casted.is_finite().all())
+
+
+def _ipc_column_has_over_53bit_int(
+    ipc_path: Path,
+    col_idx: int,
+    temp_store: TempStore,
+) -> bool:
+    """Return True if an already-written Int64 IPC column contains any value with |v| > 2^53."""
+    reader = temp_store.open_reader(ipc_path)
+    for b_idx in range(reader.num_record_batches):
+        arr = reader.get_batch(b_idx).column(col_idx)
+        if not pa.types.is_integer(arr.type) or arr.null_count == len(arr):
+            continue
+        min_max = pc.min_max(arr).as_py()
+        if not isinstance(min_max, dict):
+            continue
+        lo = min_max.get("min")
+        hi = min_max.get("max")
+        if (lo is not None and abs(int(lo)) > _MAX_EXACT_FLOAT_INT) or (
+            hi is not None and abs(int(hi)) > _MAX_EXACT_FLOAT_INT
+        ):
+            return True
+    return False
 
 _BOM_ENCODINGS = frozenset(
     {"utf-8-sig", "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"}
@@ -255,6 +285,7 @@ def _infer_column_type(values: list[str | None]) -> pa.DataType:
     saw_non_empty = False
     all_int = True
     all_float = True
+    saw_over_53bit_int = False
 
     for val in values:
         if val is None or val == "":
@@ -264,12 +295,25 @@ def _infer_column_type(values: list[str | None]) -> pa.DataType:
         if not s:
             continue
 
-        if all_int:
-            if _INT_RE.match(s):
-                iv = int(s)
-                if _INT64_MIN <= iv <= _INT64_MAX:
+        if _INT_RE.match(s):
+            iv = int(s)
+            if abs(iv) > _MAX_EXACT_FLOAT_INT:
+                saw_over_53bit_int = True
+            if _INT64_MIN <= iv <= _INT64_MAX:
+                if all_int:
                     continue
+                if saw_over_53bit_int:
+                    all_float = False
+                    break
+                continue
             all_int = False
+            all_float = False
+            break
+
+        all_int = False
+        if saw_over_53bit_int:
+            all_float = False
+            break
 
         if all_float:
             if _FLOAT_RE.match(s):
@@ -283,7 +327,7 @@ def _infer_column_type(values: list[str | None]) -> pa.DataType:
         return pa.string()
     if all_int:
         return pa.int64()
-    if all_float:
+    if all_float and not saw_over_53bit_int:
         return pa.float64()
     return pa.string()
 
@@ -351,6 +395,8 @@ def _convert_column_values(
                 out_float.append(None)
                 continue
             if _FLOAT_RE.match(s):
+                if _INT_RE.match(s) and abs(int(s)) > _MAX_EXACT_FLOAT_INT:
+                    return None, pa.string()
                 fv = float(s)
                 if math.isfinite(fv):
                     out_float.append(fv)
@@ -618,46 +664,185 @@ def _requires_strict_eol_parser(
     return False
 
 
+_ASCII_COMPATIBLE_ENCODINGS = frozenset(
+    {
+        "utf-8",
+        "utf8",
+        "utf-8-sig",
+        "utf8-sig",
+        "ascii",
+        "latin-1",
+        "latin1",
+        "iso-8859-1",
+        "iso-8859-2",
+        "iso-8859-15",
+        "cp1250",
+        "cp1251",
+        "cp1252",
+        "cp1253",
+        "cp1254",
+        "cp1255",
+        "cp1256",
+        "cp1257",
+        "cp1258",
+        "windows-1250",
+        "windows-1251",
+        "windows-1252",
+        "koi8-r",
+        "koi8-u",
+    }
+)
+
+
+def _file_has_strict_eol_mismatch(
+    file_path: Path,
+    cfg: CsvImportConfig,
+    *,
+    prefix_already_clean: bool = False,
+) -> bool:
+    """Check the full file when `line_terminator` is explicit (`\\n` or `\\r\\n`).
+
+    Uses a C-speed binary fast path first (zero `\\r` bytes for LF, or every `\\r` paired with
+    `\\n` for CRLF) and only falls back to quote-aware streaming inspection when candidate
+    conflicting newline bytes actually exist past the 64 KB prefix.
+    """
+    eol = cfg.line_terminator
+    if eol == "auto":
+        return False
+    if eol == "\r":
+        return True
+
+    norm_enc = cfg.encoding.strip().lower().replace("_", "-")
+    try:
+        actual_size = file_path.stat().st_size
+    except OSError:
+        return True
+    if actual_size == 0:
+        return False
+    if prefix_already_clean and actual_size <= _FAST_IMPORT_PREFIX_BYTES:
+        return False
+
+    # Fast binary scan for ASCII-compatible encodings (~GB/s in C)
+    if norm_enc in _ASCII_COMPATIBLE_ENCODINGS:
+        suspicious_found = False
+        prev_ended_cr = False
+        try:
+            with open(file_path, "rb") as fh:
+                while True:
+                    chunk = fh.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    if eol == "\n":
+                        if b"\r" in chunk:
+                            suspicious_found = True
+                            break
+                    else:  # eol == "\r\n"
+                        cr_cnt = chunk.count(b"\r")
+                        lf_cnt = chunk.count(b"\n")
+                        crlf_cnt = chunk.count(b"\r\n")
+                        cross_crlf = 1 if (prev_ended_cr and chunk[0:1] == b"\n") else 0
+                        # Any CR at end of previous chunk without leading LF is a bare CR
+                        if prev_ended_cr and not cross_crlf:
+                            suspicious_found = True
+                            break
+                        ends_cr = chunk[-1:] == b"\r"
+                        unpaired_cr = cr_cnt - crlf_cnt - (1 if ends_cr else 0)
+                        unpaired_lf = lf_cnt - crlf_cnt - cross_crlf
+                        if unpaired_cr != 0 or unpaired_lf != 0:
+                            suspicious_found = True
+                            break
+                        prev_ended_cr = ends_cr
+                if not suspicious_found and eol == "\r\n" and prev_ended_cr:
+                    suspicious_found = True
+        except OSError:
+            return True
+        if not suspicious_found:
+            return False
+        if cfg.quote_char is None:
+            return True
+
+    # Candidate conflicting newline (or UTF-16/32): scan quote-aware across full file
+    try:
+        decoder = codecs.getincrementaldecoder(norm_enc)(errors="replace")
+    except LookupError:
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+    in_quotes = False
+    at_field_start = True
+    first_chunk = True
+    pending_cr = False
+    delim = cfg.delimiter
+    qchar = cfg.quote_char
+    try:
+        with open(file_path, "rb") as fh:
+            while True:
+                raw = fh.read(256 * 1024)
+                eof = not raw
+                text = decoder.decode(raw, final=eof)
+                if first_chunk:
+                    first_chunk = False
+                    if norm_enc in _BOM_ENCODINGS and text.startswith("\ufeff"):
+                        text = text[1:]
+                if pending_cr:
+                    text = "\r" + text
+                    pending_cr = False
+                if not eof and text.endswith("\r"):
+                    pending_cr = True
+                    text = text[:-1]
+
+                n = len(text)
+                i = 0
+                while i < n:
+                    ch = text[i]
+                    if in_quotes:
+                        if qchar is not None and ch == qchar:
+                            if i + 1 < n and text[i + 1] == qchar:
+                                i += 2
+                                continue
+                            in_quotes = False
+                            at_field_start = False
+                        i += 1
+                        continue
+
+                    if qchar is not None and ch == qchar and at_field_start:
+                        in_quotes = True
+                        at_field_start = False
+                        i += 1
+                        continue
+
+                    if ch == delim:
+                        at_field_start = True
+                    elif ch == "\r":
+                        if i + 1 < n and text[i + 1] == "\n":
+                            if eol == "\n":
+                                return True
+                            at_field_start = True
+                            i += 2
+                            continue
+                        # Bare CR outside quotes mismatches both "\n" and "\r\n"
+                        return True
+                    elif ch == "\n":
+                        if eol == "\r\n":
+                            return True
+                        at_field_start = True
+                    else:
+                        at_field_start = False
+                    i += 1
+
+                if eof:
+                    break
+    except OSError:
+        return True
+    return False
+
+
 def _gang2_needs_explicit_eol(cfg: CsvImportConfig, file_path: Path) -> bool:
     """Return True if Gang-2 needs the explicit-EOL state machine instead of C csv.reader."""
     if cfg.line_terminator == "auto":
         return False
     if cfg.line_terminator == "\r":
         return True
-
-    try:
-        file_size = file_path.stat().st_size
-        with open(file_path, "rb") as fh:
-            prefix = fh.read(_FAST_IMPORT_PREFIX_BYTES)
-    except OSError:
-        return True
-
-    if not prefix:
-        return False
-
-    is_truncated = file_size > len(prefix)
-    norm_enc = cfg.encoding.strip().lower().replace("_", "-")
-    try:
-        decoder = codecs.getincrementaldecoder(norm_enc)(errors="replace")
-        text = decoder.decode(prefix, final=not is_truncated)
-    except LookupError:
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        text = decoder.decode(prefix, final=not is_truncated)
-
-    if norm_enc in _BOM_ENCODINGS and text.startswith("\ufeff"):
-        text = text[1:]
-    if is_truncated and text.endswith("\r"):
-        text = text[:-1]
-
-    has_bare_cr, has_bare_lf, has_crlf, _ = _inspect_text_eol_flags(
-        text, cfg.delimiter, cfg.quote_char
-    )
-    return _requires_strict_eol_parser(
-        cfg.line_terminator,
-        has_bare_cr=has_bare_cr,
-        has_bare_lf=has_bare_lf,
-        has_crlf=has_crlf,
-    )
+    return _file_has_strict_eol_mismatch(file_path, cfg)
 
 
 def _pa_field_to_polars_for_fast_import(arrow_type: pa.DataType) -> pl.DataType:
@@ -740,6 +925,10 @@ def _choose_fast_import_backend(
         has_bare_cr=has_bare_cr,
         has_bare_lf=has_bare_lf,
         has_crlf=has_crlf,
+    ):
+        return None, False
+    if cfg.line_terminator in ("\n", "\r\n") and _file_has_strict_eol_mismatch(
+        file_path, cfg, prefix_already_clean=True
     ):
         return None, False
     if _prefix_has_jagged_rows(
@@ -931,10 +1120,12 @@ def _try_polars_fast_import(
                 parse_options=parse_opts,
                 convert_options=convert_opts,
             )
-            # Reject binary columns inferred by PyArrow when invalid UTF-8 appeared in block 0;
-            # route to Gang-2 so invalid bytes are losslessly replaced and counted.
+            # Reject binary or temporal columns (e.g. time32 turning "12:30" into "12:30:00")
+            # inferred by PyArrow in block 0; route to Gang-2 for lossless preservation.
             if any(
-                pa.types.is_binary(field.type) or pa.types.is_large_binary(field.type)
+                pa.types.is_binary(field.type)
+                or pa.types.is_large_binary(field.type)
+                or pa.types.is_temporal(field.type)
                 for field in pa_reader.schema
             ):
                 pa_reader = None
@@ -1053,6 +1244,7 @@ def _try_polars_fast_import(
             numeric_override_indices.add(idx)
         elif col_override == "number":
             cast_exprs.append(build_parse_float_expr(pl.col(orig_name)).alias(p_name))
+            cast_exprs.append(build_parse_int_expr(pl.col(orig_name)).alias(f"__int_{idx}"))
             cast_exprs.append(raw_str_expr.alias(f"__raw_{idx}"))
             col_types.append(pa.int64())
             auto_number_indices.add(idx)
@@ -1090,6 +1282,20 @@ def _try_polars_fast_import(
         widen_needed = False
         widen_text_overrides: dict[int, dict[int, str]] = {}
 
+        # 0. Guard auto-inferred Float64 columns against non-finite ("inf"/"nan") or >53-bit IDs
+        for c_idx, pa_type in enumerate(col_types):
+            if (
+                pa.types.is_float64(pa_type)
+                and cfg.column_types.get(c_idx, "auto") == "auto"
+                and c_idx not in auto_infer_trimmed_indices
+            ):
+                s_flt = chunk_df[physical_names[c_idx]].drop_nulls()
+                if s_flt.len() > 0:
+                    if not bool(s_flt.is_finite().all()):
+                        raise ValueError("Non-finite float in auto-inferred CSV column")
+                    if bool((s_flt.abs() > float(_MAX_EXACT_FLOAT_INT)).any()):
+                        raise ValueError("Large float/ID in auto-inferred CSV column")
+
         # 1. Detect unparsable non-empty text cells in numeric-overridden columns
         for c_idx in numeric_override_indices:
             if c_idx in widened_to_text_cols:
@@ -1101,11 +1307,24 @@ def _try_polars_fast_import(
                     raw_s = raw_s.str.replace_all("\x00", "\ufffd", literal=True)
                     chunk_df = chunk_df.with_columns(raw_s.alias(f"__raw_{c_idx}"))
             parsed_s = chunk_df[physical_names[c_idx]]
-            bad_mask = (
-                raw_s.is_not_null()
-                & (raw_s.str.strip_chars().str.len_chars() > 0)
-                & parsed_s.is_null()
-            )
+            col_ov = cfg.column_types.get(c_idx, "auto")
+            if col_ov == "number":
+                int_s = chunk_df[f"__int_{c_idx}"]
+                # Pure integers exceeding Int64 range must NOT silently round to Float64
+                overflow_int_mask = int_s.is_null() & raw_s.str.strip_chars().str.contains(
+                    _INT_PATTERN
+                )
+                bad_mask = (
+                    raw_s.is_not_null()
+                    & (raw_s.str.strip_chars().str.len_chars() > 0)
+                    & (parsed_s.is_null() | overflow_int_mask)
+                )
+            else:
+                bad_mask = (
+                    raw_s.is_not_null()
+                    & (raw_s.str.strip_chars().str.len_chars() > 0)
+                    & parsed_s.is_null()
+                )
             bad_cnt = int(bad_mask.sum())
             if bad_cnt > 0:
                 col_map = col_unparsable.setdefault(c_idx, {})
@@ -1120,19 +1339,35 @@ def _try_polars_fast_import(
                     widen_text_overrides[c_idx] = col_unparsable.pop(c_idx)
                     widen_needed = True
 
-        # 2. Check int64 -> float64 widening for auto-"number" columns
+        # 2. Check int64 -> float64 (or string if >53-bit IDs exist) widening for "number" columns
         if auto_number_indices:
             for c_idx in list(auto_number_indices):
                 s_col = chunk_df[physical_names[c_idx]]
-                non_null = s_col.drop_nulls()
-                if non_null.len() > 0 and bool(
-                    (
-                        (non_null != non_null.floor())
-                        | (non_null < -9_223_372_036_854_775_000.0)
-                        | (non_null > 9_223_372_036_854_775_000.0)
-                    ).any()
-                ):
-                    col_types[c_idx] = pa.float64()
+                s_int = chunk_df[f"__int_{c_idx}"]
+                raw_s = chunk_df[f"__raw_{c_idx}"]
+                is_overflow_int = s_int.is_null() & raw_s.str.strip_chars().str.contains(
+                    _INT_PATTERN
+                )
+                has_frac = bool((s_col.is_not_null() & s_int.is_null() & (~is_overflow_int)).any())
+                if has_frac:
+                    has_over53 = bool((s_int.drop_nulls().abs() > _MAX_EXACT_FLOAT_INT).any())
+                    if not has_over53 and total_rows > 0:
+                        writer.close()
+                        has_over53 = _ipc_column_has_over_53bit_int(ipc_path, c_idx, temp_store)
+                        # Re-open/widen will happen right below since widen_needed=True
+                        writer = temp_store.create_writer(
+                            temp_store.next_path("base_tmp"), schema
+                        )
+                        writer.abort()
+                        # Keep writer closed only until widen_existing_ipc_file below
+                        writer = None  # type: ignore[assignment]
+                    if has_over53:
+                        widened_to_text_cols.add(c_idx)
+                        col_types[c_idx] = pa.string()
+                        if c_idx in col_unparsable:
+                            widen_text_overrides[c_idx] = col_unparsable.pop(c_idx)
+                    else:
+                        col_types[c_idx] = pa.float64()
                     auto_number_indices.discard(c_idx)
                     widen_needed = True
 
@@ -1167,14 +1402,26 @@ def _try_polars_fast_import(
                         widen_needed = True
 
         if widen_needed:
-            schema = pa.schema(
-                [
-                    pa.field(p_name, dtype)
-                    for p_name, dtype in zip(physical_names, col_types, strict=True)
-                ]
-            )
             if total_rows > 0:
-                writer.close()
+                if writer is not None:
+                    writer.close()
+                # Guard any Int64 -> Float64 widening against previously written |v| > 2^53 IDs
+                old_reader = temp_store.open_reader(ipc_path)
+                old_schema = old_reader.schema
+                for c_idx, new_t in enumerate(col_types):
+                    old_t = old_schema.field(c_idx).type
+                    if pa.types.is_float64(new_t) and pa.types.is_int64(old_t):
+                        if _ipc_column_has_over_53bit_int(ipc_path, c_idx, temp_store):
+                            col_types[c_idx] = pa.string()
+                            if c_idx in numeric_override_indices:
+                                widened_to_text_cols.add(c_idx)
+                            auto_infer_trimmed_indices.discard(c_idx)
+                schema = pa.schema(
+                    [
+                        pa.field(p_name, dtype)
+                        for p_name, dtype in zip(physical_names, col_types, strict=True)
+                    ]
+                )
                 ipc_path, writer = _widen_existing_ipc_file(
                     ipc_path,
                     schema,
@@ -1183,6 +1430,12 @@ def _try_polars_fast_import(
                     text_overrides=widen_text_overrides or None,
                 )
             else:
+                schema = pa.schema(
+                    [
+                        pa.field(p_name, dtype)
+                        for p_name, dtype in zip(physical_names, col_types, strict=True)
+                    ]
+                )
                 writer.abort()
                 ipc_path = temp_store.next_path("base")
                 writer = temp_store.create_writer(ipc_path, schema)
@@ -1194,17 +1447,22 @@ def _try_polars_fast_import(
                 raw_s = chunk_df[f"__raw_{idx_c}"]
                 col_override = cfg.column_types.get(idx_c, "auto")
                 if col_override == "number":
-                    as_int = (
-                        pl.when(
-                            s_c.is_not_null()
-                            & (s_c == s_c.floor())
-                            & (s_c >= -9_223_372_036_854_775_000.0)
-                            & (s_c <= 9_223_372_036_854_775_000.0)
-                        )
-                        .then(s_c.cast(pl.Int64, strict=False).cast(pl.String, strict=False))
-                        .otherwise(s_c.cast(pl.String, strict=False))
+                    int_col = pl.col(f"__int_{idx_c}")
+                    flt_col = pl.col(p_name)
+                    raw_col = pl.col(f"__raw_{idx_c}")
+                    is_ovf = int_col.is_null() & raw_col.str.strip_chars().str.contains(
+                        _INT_PATTERN
                     )
-                    merged_s = chunk_df.select(pl.coalesce([as_int, raw_s]).alias("_m"))["_m"]
+                    flt_str = (
+                        pl.when(is_ovf)
+                        .then(None)
+                        .otherwise(flt_col.cast(pl.String, strict=False))
+                    )
+                    merged_s = chunk_df.select(
+                        pl.coalesce(
+                            [int_col.cast(pl.String, strict=False), flt_str, raw_col]
+                        ).alias("_m")
+                    )["_m"]
                 else:
                     merged_s = chunk_df.select(
                         pl.coalesce([pl.col(p_name).cast(pl.String, strict=False), raw_s]).alias(
@@ -1231,7 +1489,19 @@ def _try_polars_fast_import(
                 )["_v"]
                 arr = num_s.to_arrow().cast(pa.float64())
             elif idx_c in auto_number_indices and pa.types.is_int64(pa_type):
-                arr = s_c.cast(pl.Int64, strict=False).to_arrow().cast(pa.int64())
+                arr = chunk_df[f"__int_{idx_c}"].to_arrow().cast(pa.int64())
+            elif (
+                cfg.column_types.get(idx_c, "auto") == "number"
+                and pa.types.is_float64(pa_type)
+            ):
+                # Mask out >64-bit integer literals so they stay null in Float64 (overlay keeps raw)
+                ovf_expr = pl.col(f"__int_{idx_c}").is_null() & pl.col(
+                    f"__raw_{idx_c}"
+                ).str.strip_chars().str.contains(_INT_PATTERN)
+                cleaned_flt = chunk_df.select(
+                    pl.when(ovf_expr).then(None).otherwise(pl.col(p_name)).alias("_f")
+                )["_f"]
+                arr = cleaned_flt.to_arrow().cast(pa.float64())
             else:
                 if pa.types.is_string(pa_type) and s_c.dtype == pl.String and s_c.len() > 0:
                     if bool(s_c.str.contains("\x00", literal=True).any()):
@@ -1646,7 +1916,13 @@ def import_row_iterator_to_ipc(
         if c_ov == "float":
             return pa.float64()
         if c_ov == "number":
-            has_frac = any(isinstance(parse_number_scalar(v), float) for v in col_vals)
+            parsed_probe = [parse_number_scalar(v) for v in col_vals]
+            has_frac = any(isinstance(x, float) for x in parsed_probe)
+            has_over53 = any(
+                isinstance(x, int) and abs(x) > _MAX_EXACT_FLOAT_INT for x in parsed_probe
+            )
+            if has_frac and has_over53:
+                return pa.string()
             return pa.float64() if has_frac else pa.int64()
         if c_ov in ("text", "date_dmy", "date_mdy", "date_ymd") or cfg.all_as_text:
             return pa.string()
@@ -1691,12 +1967,22 @@ def import_row_iterator_to_ipc(
 
             # col_override == "number"
             parsed_n = [parse_number_scalar(v) for v in col_vals]
-            if pa.types.is_int64(dtype) and any(
-                isinstance(x, float)
-                or (isinstance(x, int) and not (INT64_MIN <= x <= INT64_MAX))
-                for x in parsed_n
-            ):
+            has_frac_n = any(isinstance(x, float) for x in parsed_n)
+            has_over53_n = any(
+                isinstance(x, int) and abs(x) > _MAX_EXACT_FLOAT_INT for x in parsed_n
+            )
+            if pa.types.is_int64(dtype) and has_frac_n:
+                if has_over53_n:
+                    widened_to_text_cols.add(c_idx)
+                    if c_idx in col_unparsable:
+                        pending_text_overrides[c_idx] = col_unparsable.pop(c_idx)
+                    return None, pa.string()
                 return None, pa.float64()
+            if pa.types.is_float64(dtype) and has_over53_n:
+                widened_to_text_cols.add(c_idx)
+                if c_idx in col_unparsable:
+                    pending_text_overrides[c_idx] = col_unparsable.pop(c_idx)
+                return None, pa.string()
 
             for off, (raw_v, pv_n) in enumerate(zip(col_vals, parsed_n, strict=True)):
                 if pv_n is None and raw_v is not None and raw_v.strip():
@@ -1847,6 +2133,22 @@ def import_row_iterator_to_ipc(
 
         if base_needs_widening:
             assert ipc_path is not None
+            _close_base_writer()
+            # Guard any Int64 -> Float64 widening against previously written |v| > 2^53 IDs
+            for idx in range(base_num_cols):
+                if (
+                    pa.types.is_int64(col_types[idx])
+                    and pa.types.is_float64(new_base_types[idx])
+                    and _ipc_column_has_over_53bit_int(ipc_path, idx, temp_store)
+                ):
+                    new_base_types[idx] = pa.string()
+                    if cfg.column_types.get(idx, "auto") in ("integer", "float", "number"):
+                        widened_to_text_cols.add(idx)
+                        if idx in col_unparsable:
+                            pending_text_overrides[idx] = col_unparsable.pop(idx)
+                    base_arrays[idx], _, _ = _convert_with_retry(
+                        idx, col_lists[idx], pa.string(), batch_start_row, pending_text_overrides
+                    )
             col_types[:base_num_cols] = new_base_types
             schema = pa.schema(
                 [
@@ -1856,7 +2158,6 @@ def import_row_iterator_to_ipc(
                     )
                 ]
             )
-            _close_base_writer()
             base_text_ov = {
                 k: v for k, v in pending_text_overrides.items() if k < base_num_cols
             }
@@ -1878,9 +2179,22 @@ def import_row_iterator_to_ipc(
                 c_idx, col_lists[c_idx], col_types[c_idx], batch_start_row, oh_ov
             )
             if widened:
+                overhang_writers[c_idx].close()
+                if (
+                    pa.types.is_int64(col_types[c_idx])
+                    and pa.types.is_float64(effective_type)
+                    and _ipc_column_has_over_53bit_int(overhang_paths[c_idx], 0, temp_store)
+                ):
+                    effective_type = pa.string()
+                    if cfg.column_types.get(c_idx, "auto") in ("integer", "float", "number"):
+                        widened_to_text_cols.add(c_idx)
+                        if c_idx in col_unparsable:
+                            oh_ov[c_idx] = col_unparsable.pop(c_idx)
+                    arr, _, _ = _convert_with_retry(
+                        c_idx, col_lists[c_idx], pa.string(), batch_start_row, oh_ov
+                    )
                 col_types[c_idx] = effective_type
                 new_oh_schema = pa.schema([pa.field(physical_names[c_idx], effective_type)])
-                overhang_writers[c_idx].close()
                 remapped_ov = {0: oh_ov[c_idx]} if c_idx in oh_ov else None
                 new_oh_path, new_oh_writer = _widen_existing_ipc_file(
                     overhang_paths[c_idx],

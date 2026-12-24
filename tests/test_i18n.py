@@ -260,8 +260,8 @@ def test_engine_and_cli_messages_in_english(tmp_path: Path, capsys, monkeypatch)
     assert "## Import Settings" in prompt_md
     assert "## Export Settings" in prompt_md
 
-    # Headless CLI with POLARSGRID_LANG=en
-    monkeypatch.setenv("POLARSGRID_LANG", "en")
+    # Headless CLI with ARPOGRID_LANG=en
+    monkeypatch.setenv("ARPOGRID_LANG", "en")
     rc = cli_main(["run", str(tmp_path / "missing.csvrecipe.json"), "--input", str(simple_csv)])
     assert rc == 1
     captured = capsys.readouterr()

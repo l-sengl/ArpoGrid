@@ -13,6 +13,19 @@ on:
         required: false
         default: ""
         type: string
+    secrets:
+      APPLE_CERT_P12:
+        required: false
+      APPLE_CERT_PASSWORD:
+        required: false
+      APPLE_DEVELOPER_ID:
+        required: false
+      APPLE_ID:
+        required: false
+      APPLE_APP_PASSWORD:
+        required: false
+      APPLE_TEAM_ID:
+        required: false
   workflow_dispatch:
     inputs:
       arch:
@@ -39,16 +52,16 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up uv and Python 3.11
-        uses: astral-sh/setup-uv@v4
+        uses: astral-sh/setup-uv@e4db8464a088ece1b920f60402e813ea4de65b8f # v4
         with:
           enable-cache: true
           python-version: "3.11"
 
       - name: Install dependencies
-        run: uv sync --extra dev
+        run: uv sync --frozen --extra dev
 
       - name: Run ruff linter
         run: uv run ruff check .
@@ -68,12 +81,16 @@ jobs:
           APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
           APPLE_DEVELOPER_ID: ${{ secrets.APPLE_DEVELOPER_ID }}
         run: |
+          set -euo pipefail
+          umask 077
           if [[ -n "${APPLE_CERT_P12}" && -n "${APPLE_CERT_PASSWORD}" && -n "${APPLE_DEVELOPER_ID}" ]]; then
-            KEYCHAIN_PATH="${RUNNER_TEMP}/polarsgrid-signing.keychain-db"
+            KEYCHAIN_PATH="${RUNNER_TEMP}/arpogrid-signing.keychain-db"
             KEYCHAIN_PASS="$(uuidgen)"
             CERT_PATH="${RUNNER_TEMP}/developer_cert.p12"
+            trap 'rm -f "${CERT_PATH}"' EXIT
 
-            echo "${APPLE_CERT_P12}" | base64 --decode > "${CERT_PATH}"
+            printf '%s' "${APPLE_CERT_P12}" | base64 --decode > "${CERT_PATH}"
+            chmod 600 "${CERT_PATH}"
             security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
             security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
             security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
@@ -83,18 +100,17 @@ jobs:
               -k "${KEYCHAIN_PATH}"
             security set-key-partition-list -S apple-tool:,apple: -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
             security list-keychains -d user -s "${KEYCHAIN_PATH}" login.keychain-db
-            rm -f "${CERT_PATH}"
 
-            echo "keychain_path=${KEYCHAIN_PATH}" >> "${GITHUB_OUTPUT}"
+            printf 'keychain_path=%s\n' "${KEYCHAIN_PATH}" >> "${GITHUB_OUTPUT}"
             echo "Signing certificate imported into temporary keychain."
           else
             echo "No Apple signing secrets configured; building unsigned community DMG."
           fi
 
-      - name: Build PolarsGrid.app and .dmg
+      - name: Build ArpoGrid.app and .dmg
         env:
-          POLARSGRID_MACOS_ARCH: ${{ inputs.arch || 'arm64' }}
-          POLARSGRID_RELEASE_VERSION: ${{ inputs.release_version }}
+          ARPOGRID_MACOS_ARCH: ${{ inputs.arch || 'arm64' }}
+          ARPOGRID_RELEASE_VERSION: ${{ inputs.release_version }}
           APPLE_DEVELOPER_ID: ${{ secrets.APPLE_DEVELOPER_ID }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
@@ -108,10 +124,10 @@ jobs:
         run: security delete-keychain "${KEYCHAIN_PATH}" || true
 
       - name: Upload macOS DMG artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: PolarsGrid-macos-${{ inputs.arch || 'arm64' }}
+          name: ArpoGrid-macos-${{ inputs.arch || 'arm64' }}
           path: |
-            dist/PolarsGrid-*.dmg
-            dist/PolarsGrid-*.dmg.sha256
+            dist/ArpoGrid-*.dmg
+            dist/ArpoGrid-*.dmg.sha256
           if-no-files-found: error

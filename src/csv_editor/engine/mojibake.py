@@ -162,27 +162,80 @@ def _char_stats(text: str, target_set: frozenset[str]) -> tuple[int, int, int]:
     return expected, unexpected, control
 
 
+def _is_plausible_repaired_char(ch: str, target_set: frozenset[str]) -> bool:
+    """Return True if `ch` is plausible (ASCII, target charset, Latin/punct/currency)."""
+    code = ord(ch)
+    if code < 128 or ch in target_set:
+        return True
+    if ch == "\ufffd" or unicodedata.category(ch) in ("Cc", "Cs", "Co", "Cn"):
+        return False
+    # Latin-1 Supplement + Latin Extended-A/B + General Punctuation + Currency Symbols
+    if (
+        0x00A0 <= code <= 0x024F
+        or 0x1E00 <= code <= 0x1EFF
+        or 0x2000 <= code <= 0x20CF
+    ):
+        return True
+    # Allow Cyrillic / Greek when explicitly part of non-Latin target sets
+    return any(0x0370 <= ord(tc) <= 0x052F for tc in target_set) and (0x0370 <= code <= 0x052F)
+
+
+def _has_implausible_new_chars(orig: str, repaired: str, target_set: frozenset[str]) -> bool:
+    """Return True if `repaired` introduces non-ASCII chars outside plausible target scripts."""
+    orig_chars = set(orig)
+    for ch in repaired:
+        if (
+            ord(ch) >= 128
+            and ch not in orig_chars
+            and not _is_plausible_repaired_char(ch, target_set)
+        ):
+            return True
+    return False
+
+
 def _is_improvement(
     orig_stats: tuple[int, int, int],
     new_stats: tuple[int, int, int],
     orig_len: int = 0,
     new_len: int = 0,
+    *,
+    orig_text: str | None = None,
+    new_text: str | None = None,
+    target_set: frozenset[str] | None = None,
 ) -> bool:
-    """Return True if `new_stats` is strictly cleaner than `orig_stats`."""
+    """Return True if `new_stats` is strictly cleaner than `orig_stats` without corrupting text."""
     orig_exp, orig_unexp, orig_ctrl = orig_stats
     new_exp, new_unexp, new_ctrl = new_stats
     if new_ctrl > orig_ctrl:
+        return False
+    if (
+        orig_text is not None
+        and new_text is not None
+        and target_set is not None
+        and _has_implausible_new_chars(orig_text, new_text, target_set)
+    ):
         return False
     if new_exp > orig_exp and new_unexp <= orig_unexp:
         return True
     if new_unexp < orig_unexp and new_exp >= orig_exp:
         return True
-    if new_ctrl < orig_ctrl and new_unexp <= orig_unexp:
+    if new_ctrl < orig_ctrl and new_unexp <= orig_unexp and new_exp >= orig_exp:
         return True
-    # Multi-byte UTF-8 mojibake collapse (e.g. 'Ä°' -> 'İ', 'ÄŸ' -> 'ğ') where a
-    # UTF-8 lead byte like 0xC4 ('Ä') happened to be in target_chars:
+    # Multi-byte UTF-8 mojibake collapse (e.g. 'Ã‡aÄŸlar' -> 'Çağlar', 'Ä°stanbul' -> 'İstanbul'):
+    # only accept when length shrinks, unexpected chars do not increase, and either expected chars
+    # are preserved or the original had unexpected non-ASCII chars and all new chars are plausible
+    # Latin/target characters (non-Latin garbage like NKo from 'ß“' is already rejected above).
     if new_len > 0 and new_len < orig_len and new_unexp <= orig_unexp:
-        return True
+        if new_exp >= orig_exp:
+            return True
+        if (
+            orig_unexp > 0
+            and orig_text is not None
+            and new_text is not None
+            and target_set is not None
+            and not _has_implausible_new_chars(orig_text, new_text, target_set)
+        ):
+            return True
     return False
 
 
@@ -231,7 +284,15 @@ def repair_value(
         cur = nxt
         if only_suspicious:
             cur_stats = _char_stats(cur, target_set)
-            if _is_improvement(best_stats, cur_stats, orig_len=len(best), new_len=len(cur)):
+            if _is_improvement(
+                best_stats,
+                cur_stats,
+                orig_len=len(best),
+                new_len=len(cur),
+                orig_text=best,
+                new_text=cur,
+                target_set=target_set,
+            ):
                 best = cur
                 best_stats = cur_stats
                 if cur_stats[1] == 0 and cur_stats[2] == 0:
@@ -242,7 +303,15 @@ def repair_value(
     if only_suspicious:
         return (
             best
-            if _is_improvement(orig_stats, best_stats, orig_len=len(value), new_len=len(best))
+            if _is_improvement(
+                orig_stats,
+                best_stats,
+                orig_len=len(value),
+                new_len=len(best),
+                orig_text=value,
+                new_text=best,
+                target_set=target_set,
+            )
             else value
         )
     return best
@@ -302,7 +371,15 @@ def detect_mojibake_candidates(
             if repaired == s:
                 continue
             new_st = _char_stats(repaired, target_set)
-            if not _is_improvement(orig_st, new_st, orig_len=len(s), new_len=len(repaired)):
+            if not _is_improvement(
+                orig_st,
+                new_st,
+                orig_len=len(s),
+                new_len=len(repaired),
+                orig_text=s,
+                new_text=repaired,
+                target_set=target_set,
+            ):
                 continue
 
             changed += 1

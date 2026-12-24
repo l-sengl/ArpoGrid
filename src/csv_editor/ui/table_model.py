@@ -14,7 +14,7 @@ import logging
 import math
 import re
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from PySide6.QtCore import (
@@ -142,6 +142,7 @@ class VirtualCsvTableModel(QAbstractTableModel):
         self._engine = engine
         self._page_size = page_size
         self._max_cached_pages = max(1, max_cached_pages)
+        self._read_only: bool = False
         self._phantom_enabled: bool = bool(phantom_enabled)
         self._number_display_format: NumberDisplayFormat = (
             number_display_format
@@ -198,6 +199,19 @@ class VirtualCsvTableModel(QAbstractTableModel):
     def data_col_count(self) -> int:
         """Number of real CSV columns (excluding trailing phantom columns)."""
         return self._col_count
+
+    @property
+    def read_only(self) -> bool:
+        """Whether cell edits and phantom materialization are centrally blocked."""
+        return self._read_only
+
+    def set_read_only(self, read_only: bool) -> None:
+        """Enable or disable central read-only enforcement on the table model."""
+        new_ro = bool(read_only)
+        if new_ro == self._read_only:
+            return
+        self._read_only = new_ro
+        self.set_phantom_enabled(not new_ro)
 
     @property
     def phantom_enabled(self) -> bool:
@@ -473,6 +487,77 @@ class VirtualCsvTableModel(QAbstractTableModel):
             self._known_formulas = dict(cached_f)
         self.snapshot_changed.emit(snapshot)
 
+    def apply_snapshot_with_fill_patch(
+        self,
+        snapshot: TableSnapshot,
+        row_slice: slice,
+        col_ids: Sequence[str],
+        value: str,
+    ) -> None:
+        """Apply a same-structure rectangular fill snapshot, patching cached pages in-place."""
+        old_snap = self._snapshot
+        if (
+            old_snap is None
+            or value.startswith("=")
+            or self._known_formulas
+            or snapshot.active_filters
+            or snapshot.active_sorts
+            or old_snap.active_filters
+            or old_snap.active_sorts
+            or snapshot.visible_rows != self._row_count
+            or len(snapshot.columns) != self._col_count
+            or tuple(c.col_id for c in snapshot.columns) != self._col_ids
+            or tuple(c.dtype for c in snapshot.columns) != tuple(c.dtype for c in old_snap.columns)
+            or not self._page_cache
+        ):
+            self.apply_snapshot(snapshot)
+            return
+
+        # Only patch in-place for string columns or empty clears on numeric columns
+        col_dtype_by_id = {c.col_id: c.dtype for c in snapshot.columns}
+        fill_by_col: dict[str, Any] = {}
+        for cid in col_ids:
+            dt = col_dtype_by_id.get(cid)
+            if dt is None:
+                self.apply_snapshot(snapshot)
+                return
+            if dt.is_numeric() or str(dt) == "Boolean":
+                if value != "":
+                    self.apply_snapshot(snapshot)
+                    return
+                fill_by_col[cid] = None
+            else:
+                fill_by_col[cid] = value
+
+        self._snapshot = snapshot
+        self._generation += 1
+        self._fetcher.set_generation(self._generation)
+        start_r = max(0, row_slice.start or 0)
+        stop_r = min(self._row_count, row_slice.stop or 0)
+        first_page = start_r // self._page_size
+        last_page = (stop_r - 1) // self._page_size if stop_r > start_r else first_page - 1
+        for page_idx in range(first_page, last_page + 1):
+            page = self._page_cache.get(page_idx)
+            if page is None:
+                continue
+            p_start = page_idx * self._page_size
+            lo = max(start_r, p_start) - p_start
+            hi = min(stop_r, p_start + self._page_size) - p_start
+            for cid, fill_val in fill_by_col.items():
+                col_vals = page.get(cid)
+                if col_vals is not None:
+                    hi_clamped = min(hi, len(col_vals))
+                    for off in range(lo, hi_clamped):
+                        col_vals[off] = fill_val
+
+        if stop_r > start_r and self._col_count > 0:
+            self.dataChanged.emit(
+                self.index(start_r, 0),
+                self.index(stop_r - 1, self._col_count - 1),
+                [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole],
+            )
+        self.snapshot_changed.emit(snapshot)
+
     def invalidate_cache(self) -> None:
         """Clear cached pages without resetting the entire model structure."""
         self._generation += 1
@@ -549,11 +634,23 @@ class VirtualCsvTableModel(QAbstractTableModel):
     ) -> Qt.ItemFlag:
         if not index.isValid():
             return Qt.ItemFlag.NoItemFlags
-        return (
-            Qt.ItemFlag.ItemIsEnabled
-            | Qt.ItemFlag.ItemIsSelectable
-            | Qt.ItemFlag.ItemIsEditable
-        )
+        base_flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+        if self._read_only:
+            return base_flags
+        row = index.row()
+        col = index.column()
+        if 0 <= row < self._row_count and 0 <= col < self._col_count:
+            page_idx = row // self._page_size
+            if page_idx not in self._page_cache:
+                # Guard EditRole on cache miss: schedule fetch and prevent editing with stale ""
+                self._fetcher.request_page(
+                    page_idx,
+                    self._generation,
+                    self._max_page,
+                    self._page_cache.keys(),
+                )
+                return base_flags
+        return base_flags | Qt.ItemFlag.ItemIsEditable
 
     def data(
         self,
@@ -700,6 +797,7 @@ class VirtualCsvTableModel(QAbstractTableModel):
             self._col_is_numeric = new_col_is_numeric
             self._col_is_date = new_col_is_date
             self._header_labels = self._build_header_labels(new_snap)
+            self._header_tooltips = self._build_header_tooltips(new_snap)
             self._snapshot = new_snap
             self.endInsertColumns()
         else:
@@ -708,6 +806,7 @@ class VirtualCsvTableModel(QAbstractTableModel):
             self._col_is_numeric = new_col_is_numeric
             self._col_is_date = new_col_is_date
             self._header_labels = self._build_header_labels(new_snap)
+            self._header_tooltips = self._build_header_tooltips(new_snap)
             self._snapshot = new_snap
 
         if new_total_rows > old_total_rows:
@@ -725,6 +824,9 @@ class VirtualCsvTableModel(QAbstractTableModel):
             )
 
         self._filtered_col_ids = frozenset(f.col_id for f in new_snap.active_filters)
+        self._regex_filtered_col_ids = frozenset(
+            f.col_id for f in new_snap.active_filters if f.op in ("regex", "not_regex")
+        )
         self._sort_directions = {s.col_id: s.descending for s in new_snap.active_sorts}
 
         # Resolve display value (for formulas or numeric columns, read evaluated/coerced value)
@@ -814,7 +916,12 @@ class VirtualCsvTableModel(QAbstractTableModel):
         value: Any,
         role: int = Qt.ItemDataRole.EditRole,
     ) -> bool:
-        if role != Qt.ItemDataRole.EditRole or not index.isValid() or self._snapshot is None:
+        if (
+            self._read_only
+            or role != Qt.ItemDataRole.EditRole
+            or not index.isValid()
+            or self._snapshot is None
+        ):
             return False
 
         row = index.row()
@@ -854,6 +961,9 @@ class VirtualCsvTableModel(QAbstractTableModel):
         col_id = self._col_ids[col]
         new_snap = self._engine.set_cells([(row, col_id, value)])
         self._snapshot = new_snap
+        # Bump generation so any in-flight page fetch from before this edit is discarded
+        self._generation += 1
+        self._fetcher.set_generation(self._generation)
 
         if (isinstance(value, str) and value.startswith("=")) or self._col_is_numeric[col]:
             fetched = self._engine.fetch_page(row, 1, [col_id]).get(col_id)

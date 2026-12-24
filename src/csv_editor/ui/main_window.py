@@ -6,7 +6,6 @@ import datetime
 import faulthandler
 import os
 import sys
-import tempfile
 import time
 import traceback
 from collections.abc import Callable, Sequence
@@ -109,6 +108,7 @@ from csv_editor.i18n import (
     set_language,
     t,
 )
+from csv_editor.ui._text_safety import safe_plain_dialog_text, safe_tooltip
 from csv_editor.ui.dialogs.autofilter import AutoFilterDialog
 from csv_editor.ui.dialogs.column_type_dialog import ColumnTypeDialog
 from csv_editor.ui.dialogs.date_format_dialog import DateFormatDialog
@@ -418,6 +418,7 @@ class MainWindow(QMainWindow):
         self._active_export_template: CsvExportConfig | None = None
         self._lock_manager = DocumentLockManager()
         self._doc_open_mode: Literal["normal", "read_only", "working_copy"] = "normal"
+        self._lossy_save_confirmed: bool = False
         self._working_copy_source_name: str | None = None
         self._file_fingerprint: FileFingerprint | None = None
         self._last_lock_heartbeat: float = 0.0
@@ -428,6 +429,7 @@ class MainWindow(QMainWindow):
         )
         self._force_closing: bool = False
         self._active_tasks: list[tuple[TaskWorker, ProgressDialog]] = []
+        self._pending_external_opens: list[Path] = []
         self._find_dialog: FindReplaceDialog | None = None
         self._stats_generation: int = 0
         self._stats_cancel: CancelToken | None = None
@@ -906,6 +908,7 @@ class MainWindow(QMainWindow):
         if not self._confirm_unsaved_on_close or not self.is_dirty:
             return True
         box = QMessageBox(self)
+        box.setTextFormat(Qt.TextFormat.PlainText)
         box.setIcon(QMessageBox.Icon.Warning)
         box.setWindowTitle(t("dialogs.unsaved.title"))
         box.setText(t("dialogs.unsaved.before_restart"))
@@ -929,7 +932,7 @@ class MainWindow(QMainWindow):
         return False
 
     def _build_relaunch_command(self) -> tuple[str, list[str]]:
-        """Build `(program, arguments)` to spawn a fresh instance of PolarsGrid."""
+        """Build `(program, arguments)` to spawn a fresh instance of ArpoGrid."""
         args: list[str] = []
         if not getattr(sys, "frozen", False):
             args.extend(["-m", "csv_editor.main"])
@@ -981,6 +984,7 @@ class MainWindow(QMainWindow):
         display_name = lang_map[lang_code]
 
         box = QMessageBox(self)
+        box.setTextFormat(Qt.TextFormat.PlainText)
         box.setIcon(QMessageBox.Icon.Question)
         box.setWindowTitle(t("dialogs.language_restart.title"))
         box.setText(t("dialogs.language_restart.message", language=display_name))
@@ -1191,11 +1195,13 @@ class MainWindow(QMainWindow):
     def _update_ui_state(self) -> None:
         snap = self._model.snapshot
         has_doc = snap is not None
+        can_edit = has_doc and not self.is_read_only
         has_filters = snap is not None and bool(snap.active_filters)
         can_delete_filtered = has_filters and not self.is_read_only
-        can_undo = self._engine.can_undo()
-        can_redo = self._engine.can_redo()
+        can_undo = self._engine.can_undo() and not self.is_read_only
+        can_redo = self._engine.can_redo() and not self.is_read_only
 
+        self._model.set_read_only(self.is_read_only)
         self.action_save.setEnabled(has_doc)
         self.action_export.setEnabled(has_doc)
         self.action_undo.setEnabled(can_undo)
@@ -1203,33 +1209,32 @@ class MainWindow(QMainWindow):
         undo_desc = self._engine.undo_description if can_undo else None
         redo_desc = self._engine.redo_description if can_redo else None
         self.action_undo.setToolTip(
-            t("menu.actions.undo_tooltip_desc", desc=undo_desc)
+            safe_tooltip(t("menu.actions.undo_tooltip_desc", desc=undo_desc))
             if undo_desc
             else t("menu.actions.undo_tooltip")
         )
         self.action_redo.setToolTip(
-            t("menu.actions.redo_tooltip_desc", desc=redo_desc)
+            safe_tooltip(t("menu.actions.redo_tooltip_desc", desc=redo_desc))
             if redo_desc
             else t("menu.actions.redo_tooltip")
         )
         self.action_find.setEnabled(has_doc)
-        self.action_replace.setEnabled(has_doc)
+        self.action_replace.setEnabled(can_edit)
         self.action_sort.setEnabled(has_doc)
         self.action_reset_filters.setEnabled(has_filters)
         self.action_delete_visible_filtered.setEnabled(can_delete_filtered)
         self.action_keep_only_filtered.setEnabled(can_delete_filtered)
-        self.action_delete_every_nth.setEnabled(has_doc)
-        self.action_deduplicate.setEnabled(has_doc)
-        self.action_transform_text.setEnabled(has_doc)
-        self.action_text_to_cols.setEnabled(has_doc)
-        self.action_mojibake_repair.setEnabled(has_doc)
-        self.action_column_type.setEnabled(has_doc)
-        self.action_date_format.setEnabled(has_doc)
-        can_repair = has_doc and not self.is_read_only
-        self.action_collapse_overlong.setEnabled(can_repair)
-        self.action_merge_newline_row.setEnabled(can_repair)
-        self.action_python_calc.setEnabled(has_doc)
-        self._formula_bar.setEnabled(has_doc)
+        self.action_delete_every_nth.setEnabled(can_edit)
+        self.action_deduplicate.setEnabled(can_edit)
+        self.action_transform_text.setEnabled(can_edit)
+        self.action_text_to_cols.setEnabled(can_edit)
+        self.action_mojibake_repair.setEnabled(can_edit)
+        self.action_column_type.setEnabled(can_edit)
+        self.action_date_format.setEnabled(can_edit)
+        self.action_collapse_overlong.setEnabled(can_edit)
+        self.action_merge_newline_row.setEnabled(can_edit)
+        self.action_python_calc.setEnabled(can_edit)
+        self._formula_bar.setEnabled(can_edit)
         self.reset_filters_button.setVisible(has_filters)
 
         if snap is None:
@@ -1285,7 +1290,9 @@ class MainWindow(QMainWindow):
                     else:
                         tip_lines.append(t("status.active_filter_other", col=cname, op=f.op))
                 self.row_count_label.setToolTip(
-                    t("status.active_filters_header", lines="\n".join(tip_lines))
+                    safe_tooltip(
+                        t("status.active_filters_header", lines="\n".join(tip_lines))
+                    )
                 )
             else:
                 self.row_count_label.setText(
@@ -1320,6 +1327,9 @@ class MainWindow(QMainWindow):
             if task_entry in self._active_tasks:
                 self._active_tasks.remove(task_entry)
             dialog.deleteLater()
+            if not self._active_tasks and self._pending_external_opens:
+                next_ext = self._pending_external_opens.pop(0)
+                QTimer.singleShot(0, lambda p=next_ext: self.handle_external_file_open(p))
 
         def _handle_finished(result: Any) -> None:
             _cleanup()
@@ -1338,7 +1348,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(
                 self,
                 t("common.error"),
-                t("status.operation_failed", error=error_msg),
+                safe_plain_dialog_text(t("status.operation_failed", error=error_msg)),
             )
 
         worker.signals.progress.connect(
@@ -1360,6 +1370,7 @@ class MainWindow(QMainWindow):
         if not self._confirm_unsaved_on_close or not self.is_dirty:
             return True
         box = QMessageBox(self)
+        box.setTextFormat(Qt.TextFormat.PlainText)
         box.setIcon(QMessageBox.Icon.Warning)
         box.setWindowTitle(t("dialogs.unsaved.title"))
         box.setText(t("dialogs.unsaved.before_new"))
@@ -1468,6 +1479,7 @@ class MainWindow(QMainWindow):
         if not self._confirm_unsaved_on_close or not self.is_dirty:
             return True
         box = QMessageBox(self)
+        box.setTextFormat(Qt.TextFormat.PlainText)
         box.setIcon(QMessageBox.Icon.Warning)
         box.setWindowTitle(t("dialogs.unsaved.title"))
         box.setText(t("dialogs.unsaved.before_open"))
@@ -1510,18 +1522,29 @@ class MainWindow(QMainWindow):
 
     def _resolve_lock_for_open(
         self, file_path: Path
-    ) -> Literal["normal", "read_only", "working_copy"] | None:
-        """Acquire cooperative lockfile or prompt LibreOffice-style conflict resolution."""
-        res = self._lock_manager.acquire(file_path)
+    ) -> tuple[Literal["normal", "read_only", "working_copy"] | None, DocumentLockManager | None]:
+        """Acquire lockfile via a staged manager (preserving current lock until load)."""
+        resolved = Path(file_path).resolve()
+        if (
+            self._lock_manager.is_holding_lock
+            and self._lock_manager.locked_target_path == resolved
+        ):
+            res = self._lock_manager.acquire(file_path)
+            if res.acquired:
+                self._last_lock_heartbeat = time.monotonic()
+                return "normal", None
+        staged = DocumentLockManager()
+        res = staged.acquire(file_path)
         if res.acquired:
             self._last_lock_heartbeat = time.monotonic()
-            return "normal"
+            return "normal", staged
+        staged.release()
         if res.read_only_dir:
             self.statusBar().showMessage(
                 t("status.readonly_dir_notice", name=file_path.name),
                 6000,
             )
-            return "read_only"
+            return "read_only", None
 
         info = res.conflict
         owner = info.owner_user if info is not None else t("common.unknown")
@@ -1536,6 +1559,7 @@ class MainWindow(QMainWindow):
 
         details = f"{pid_part.lstrip(', ')}{since_part}"
         box = QMessageBox(self)
+        box.setTextFormat(Qt.TextFormat.PlainText)
         box.setIcon(QMessageBox.Icon.Warning)
         box.setWindowTitle(t("dialogs.lock.already_open_title"))
         box.setText(
@@ -1556,33 +1580,63 @@ class MainWindow(QMainWindow):
         box.exec()
         clicked = box.clickedButton()
         if clicked is btn_ro:
-            return "read_only"
+            return "read_only", None
         if clicked is btn_copy:
-            return "working_copy"
+            return "working_copy", None
         _ = btn_cancel
-        return None
+        return None, None
+
+    def _release_staged_lock(self, staged_lock: DocumentLockManager | None) -> None:
+        if staged_lock is not None and staged_lock is not self._lock_manager:
+            staged_lock.release()
+
+    def _commit_staged_lock(
+        self,
+        resolved_mode: Literal["normal", "read_only", "working_copy"],
+        staged_lock: DocumentLockManager | None,
+        file_path: Path,
+    ) -> None:
+        """Swap in `staged_lock` and release the previous lock ONLY after load succeeds."""
+        if staged_lock is not None and staged_lock is not self._lock_manager:
+            old_lock = self._lock_manager
+            self._lock_manager = staged_lock
+            old_lock.release()
+            self._last_lock_heartbeat = time.monotonic()
+        elif resolved_mode != "normal":
+            self._lock_manager.release()
+        elif self._lock_manager.locked_target_path != Path(file_path).resolve():
+            self._lock_manager.release()
 
     def _restore_previous_lock_state(
         self,
         prev_file: Path | None,
         prev_mode: Literal["normal", "read_only", "working_copy"],
+        staged_lock: DocumentLockManager | None = None,
     ) -> None:
-        """Restore the previous document's lockfile if opening a new CSV was cancelled/failed."""
-        self._lock_manager.release()
+        """Discard any staged lock and preserve/restore the previous document's lockfile."""
+        self._release_staged_lock(staged_lock)
         if prev_file is not None and prev_mode == "normal":
-            reacq = self._lock_manager.acquire(prev_file)
-            if reacq.acquired:
+            resolved_prev = Path(prev_file).resolve()
+            if (
+                self._lock_manager.is_holding_lock
+                and self._lock_manager.locked_target_path == resolved_prev
+            ):
+                self._lock_manager.refresh_heartbeat()
                 self._last_lock_heartbeat = time.monotonic()
             else:
-                self._doc_open_mode = "read_only"
+                reacq = self._lock_manager.acquire(prev_file)
+                if reacq.acquired:
+                    self._last_lock_heartbeat = time.monotonic()
+                else:
+                    self._doc_open_mode = "read_only"
         self._model.set_phantom_enabled(self._doc_open_mode != "read_only")
         self._update_ui_state()
 
     def _open_wizard_without_prompt(self, path: Path) -> None:
         prev_lock = (self._current_file, self._doc_open_mode)
-        resolved_mode = self._resolve_lock_for_open(path)
+        resolved_mode, staged_lock = self._resolve_lock_for_open(path)
         if resolved_mode is None:
-            self._restore_previous_lock_state(*prev_lock)
+            self._restore_previous_lock_state(*prev_lock, staged_lock=staged_lock)
             return
         try:
             wizard = ImportWizardDialog(
@@ -1593,21 +1647,30 @@ class MainWindow(QMainWindow):
                 config_path=self._config_path,
             )
         except Exception as exc:  # noqa: BLE001
-            self._restore_previous_lock_state(*prev_lock)
-            QMessageBox.critical(self, t("common.error"), str(exc))
+            self._restore_previous_lock_state(*prev_lock, staged_lock=staged_lock)
+            QMessageBox.critical(self, t("common.error"), safe_plain_dialog_text(str(exc)))
             return
         wizard.defaults_saved.connect(self._on_dialog_defaults_saved)
         if wizard.exec() != ImportWizardDialog.DialogCode.Accepted:
-            self._restore_previous_lock_state(*prev_lock)
+            self._restore_previous_lock_state(*prev_lock, staged_lock=staged_lock)
             return
         cfg = wizard.get_config()
         repair_cfg = wizard.get_repair_config()
         if repair_cfg is not None:
             self.load_csv_repaired_config(
-                cfg, repair_cfg, open_mode=resolved_mode, _prev_lock=prev_lock
+                cfg,
+                repair_cfg,
+                open_mode=resolved_mode,
+                _prev_lock=prev_lock,
+                _staged_lock=staged_lock,
             )
         else:
-            self.load_csv_config(cfg, open_mode=resolved_mode, _prev_lock=prev_lock)
+            self.load_csv_config(
+                cfg,
+                open_mode=resolved_mode,
+                _prev_lock=prev_lock,
+                _staged_lock=staged_lock,
+            )
 
     def load_csv_config(
         self,
@@ -1617,6 +1680,7 @@ class MainWindow(QMainWindow):
         _prev_lock: (
             tuple[Path | None, Literal["normal", "read_only", "working_copy"]] | None
         ) = None,
+        _staged_lock: DocumentLockManager | None = None,
     ) -> bool:
         """Stream-import `cfg` on a background thread with progress dialog & cancellation."""
         file_path = Path(cfg.path)
@@ -1625,15 +1689,19 @@ class MainWindow(QMainWindow):
             if _prev_lock is not None
             else (self._current_file, self._doc_open_mode)
         )
+        staged_lock = _staged_lock
         if open_mode is None:
-            resolved_mode = self._resolve_lock_for_open(file_path)
+            resolved_mode, staged_lock = self._resolve_lock_for_open(file_path)
             if resolved_mode is None:
-                self._restore_previous_lock_state(*prev_lock)
+                self._restore_previous_lock_state(*prev_lock, staged_lock=staged_lock)
                 return False
         else:
             resolved_mode = open_mode
-            if resolved_mode != "normal":
-                self._lock_manager.release()
+
+        # Capture file fingerprint BEFORE import begins so mid-import external edits are detected
+        pre_import_fp = (
+            None if resolved_mode == "working_copy" else capture_file_fingerprint(file_path)
+        )
 
         non_csv_source = is_non_csv_source(file_path, cfg.source_format)
         next_export_template: CsvExportConfig | None
@@ -1652,6 +1720,7 @@ class MainWindow(QMainWindow):
             )
 
         def _on_loaded(snapshot: TableSnapshot) -> None:
+            self._commit_staged_lock(resolved_mode, staged_lock, file_path)
             self._doc_open_mode = resolved_mode
             self._source_is_non_csv = non_csv_source
             self._remember_open_dir(file_path)
@@ -1662,11 +1731,12 @@ class MainWindow(QMainWindow):
             else:
                 self._current_file = file_path
                 self._working_copy_source_name = None
-                self._file_fingerprint = capture_file_fingerprint(file_path)
+                self._file_fingerprint = pre_import_fp
             self._active_export_template = next_export_template
+            self._lossy_save_confirmed = False
             self._clean_snapshot = snapshot
             self._table_view.show_all_columns()
-            self._model.set_phantom_enabled(resolved_mode != "read_only")
+            self._model.set_read_only(resolved_mode == "read_only")
             self._model.set_snapshot(snapshot)
             self._update_ui_state()
             mode_hint = (
@@ -1701,8 +1771,12 @@ class MainWindow(QMainWindow):
                 cfg, cancel=cancel, progress=progress
             ),
             on_finished=_on_loaded,
-            on_cancelled=lambda: self._restore_previous_lock_state(*prev_lock),
-            on_failed=lambda _err: self._restore_previous_lock_state(*prev_lock),
+            on_cancelled=lambda: self._restore_previous_lock_state(
+                *prev_lock, staged_lock=staged_lock
+            ),
+            on_failed=lambda _err: self._restore_previous_lock_state(
+                *prev_lock, staged_lock=staged_lock
+            ),
         )
         return True
 
@@ -1748,6 +1822,7 @@ class MainWindow(QMainWindow):
         if not lines:
             return
         box = QMessageBox(self)
+        box.setTextFormat(Qt.TextFormat.PlainText)
         box.setIcon(QMessageBox.Icon.Warning)
         box.setWindowTitle(t("dialogs.import_integrity_warning.title"))
         box.setText("\n\n".join(lines))
@@ -1766,6 +1841,7 @@ class MainWindow(QMainWindow):
     ) -> None:
         """Display the localized jagged-rows warning popup with 'Don't show again' & repair jump."""
         box = QMessageBox(self)
+        box.setTextFormat(Qt.TextFormat.PlainText)
         box.setIcon(QMessageBox.Icon.Warning)
         box.setWindowTitle(t("dialogs.jagged_warning.title"))
         box.setText(
@@ -1818,6 +1894,7 @@ class MainWindow(QMainWindow):
         _prev_lock: (
             tuple[Path | None, Literal["normal", "read_only", "working_copy"]] | None
         ) = None,
+        _staged_lock: DocumentLockManager | None = None,
     ) -> bool:
         """Stream-repair and import `cfg` via Weg 2 solver on a background thread."""
         file_path = Path(cfg.path)
@@ -1826,16 +1903,18 @@ class MainWindow(QMainWindow):
             if _prev_lock is not None
             else (self._current_file, self._doc_open_mode)
         )
+        staged_lock = _staged_lock
         if open_mode is None:
-            resolved_mode = self._resolve_lock_for_open(file_path)
+            resolved_mode, staged_lock = self._resolve_lock_for_open(file_path)
             if resolved_mode is None:
-                self._restore_previous_lock_state(*prev_lock)
+                self._restore_previous_lock_state(*prev_lock, staged_lock=staged_lock)
                 return False
         else:
             resolved_mode = open_mode
-            if resolved_mode != "normal":
-                self._lock_manager.release()
 
+        pre_import_fp = (
+            None if resolved_mode == "working_copy" else capture_file_fingerprint(file_path)
+        )
         concrete_eol = _detect_concrete_eol(file_path, cfg.line_terminator)
         next_export_template = CsvExportConfig(
             path=file_path,
@@ -1848,6 +1927,7 @@ class MainWindow(QMainWindow):
 
         def _on_repaired_loaded(result: tuple[TableSnapshot, JaggedRepairSummary]) -> None:
             snapshot, summary = result
+            self._commit_staged_lock(resolved_mode, staged_lock, file_path)
             self._doc_open_mode = resolved_mode
             self._source_is_non_csv = False
             self._remember_open_dir(file_path)
@@ -1858,11 +1938,16 @@ class MainWindow(QMainWindow):
             else:
                 self._current_file = file_path
                 self._working_copy_source_name = None
-                self._file_fingerprint = capture_file_fingerprint(file_path)
+                self._file_fingerprint = pre_import_fp
             self._active_export_template = next_export_template
-            self._clean_snapshot = snapshot
+            self._lossy_save_confirmed = False
+            # Repaired document differs from raw file on disk -> mark dirty when rows changed
+            repaired_modified = summary.repaired_count > 0 or (
+                summary.ambiguous_count > 0 and repair_cfg.ambiguity_policy == "first_match"
+            )
+            self._clean_snapshot = None if repaired_modified else snapshot
             self._table_view.show_all_columns()
-            self._model.set_phantom_enabled(resolved_mode != "read_only")
+            self._model.set_read_only(resolved_mode == "read_only")
             self._model.set_snapshot(snapshot)
             self._update_ui_state()
             mode_hint = (
@@ -1898,8 +1983,12 @@ class MainWindow(QMainWindow):
                 cfg, repair_cfg, cancel=cancel, progress=progress
             ),
             on_finished=_on_repaired_loaded,
-            on_cancelled=lambda: self._restore_previous_lock_state(*prev_lock),
-            on_failed=lambda _err: self._restore_previous_lock_state(*prev_lock),
+            on_cancelled=lambda: self._restore_previous_lock_state(
+                *prev_lock, staged_lock=staged_lock
+            ),
+            on_failed=lambda _err: self._restore_previous_lock_state(
+                *prev_lock, staged_lock=staged_lock
+            ),
         )
         return True
 
@@ -2069,6 +2158,7 @@ class MainWindow(QMainWindow):
                 else ""
             )
             box = QMessageBox(self)
+            box.setTextFormat(Qt.TextFormat.PlainText)
             box.setIcon(QMessageBox.Icon.Warning)
             box.setWindowTitle(t("dialogs.merge_newline.overwrite_title"))
             box.setText(
@@ -2137,8 +2227,10 @@ class MainWindow(QMainWindow):
                 on_saved_callback=on_saved_callback,
             )
 
+        overwrite_external_confirmed = False
         if has_external_modification(self._current_file, self._file_fingerprint):
             box = QMessageBox(self)
+            box.setTextFormat(Qt.TextFormat.PlainText)
             box.setIcon(QMessageBox.Icon.Warning)
             box.setWindowTitle(t("dialogs.lock.external_mod_title"))
             box.setText(t("dialogs.lock.external_mod_msg", name=self._current_file.name))
@@ -2160,10 +2252,11 @@ class MainWindow(QMainWindow):
             if clicked is not btn_overwrite:
                 _ = btn_cancel
                 return False
+            overwrite_external_confirmed = True
 
-        only_visible = False
         if snap.active_filters and snap.visible_rows < snap.total_rows:
             box = QMessageBox(self)
+            box.setTextFormat(Qt.TextFormat.PlainText)
             box.setIcon(QMessageBox.Icon.Question)
             box.setWindowTitle(t("dialogs.lock.filter_save_title"))
             box.setText(
@@ -2186,7 +2279,54 @@ class MainWindow(QMainWindow):
             clicked = box.clickedButton()
             if clicked is btn_cancel or clicked not in (btn_all, btn_vis):
                 return False
-            only_visible = clicked is btn_vis
+            if clicked is btn_vis:
+                # Never truncate the original file with a filtered subset: branch to Save As!
+                return self.export_file_dialog(
+                    close_after_save=close_after_save,
+                    on_saved_callback=on_saved_callback,
+                    default_only_visible=True,
+                )
+
+        # Warn before overwriting the original file if rows were skipped or import had warnings
+        if not self._lossy_save_confirmed:
+            last_cfg = self._engine.last_import_config
+            diag = self._engine.last_import_diagnostics
+            reasons: list[str] = []
+            if last_cfg is not None and last_cfg.skip_rows > 0:
+                reasons.append(f"skip_rows={last_cfg.skip_rows}")
+            if diag.has_integrity_warnings:
+                reasons.append(t("dialogs.import_integrity_warning.title"))
+            if reasons:
+                box = QMessageBox(self)
+                box.setTextFormat(Qt.TextFormat.PlainText)
+                box.setIcon(QMessageBox.Icon.Warning)
+                box.setWindowTitle(t("dialogs.lock.lossy_save_title"))
+                box.setText(
+                    t(
+                        "dialogs.lock.lossy_save_msg",
+                        name=self._current_file.name,
+                        reasons=", ".join(reasons),
+                    )
+                )
+                btn_save_as = box.addButton(
+                    t("dialogs.lock.save_as_dots"), QMessageBox.ButtonRole.AcceptRole
+                )
+                btn_overwrite = box.addButton(
+                    t("dialogs.lock.overwrite_anyway"), QMessageBox.ButtonRole.DestructiveRole
+                )
+                btn_cancel = box.addButton(t("common.cancel"), QMessageBox.ButtonRole.RejectRole)
+                box.setDefaultButton(btn_save_as)
+                box.exec()
+                clicked = box.clickedButton()
+                if clicked is btn_save_as:
+                    return self.export_file_dialog(
+                        close_after_save=close_after_save,
+                        on_saved_callback=on_saved_callback,
+                    )
+                if clicked is not btn_overwrite:
+                    _ = btn_cancel
+                    return False
+                self._lossy_save_confirmed = True
 
         if self._active_export_template is not None:
             tpl = self._active_export_template
@@ -2203,9 +2343,12 @@ class MainWindow(QMainWindow):
 
         self.export_csv_config(
             cfg,
-            only_visible=only_visible,
+            only_visible=False,
             close_after_save=close_after_save,
             on_saved_callback=on_saved_callback,
+            expected_fingerprint=(
+                None if overwrite_external_confirmed else self._file_fingerprint
+            ),
         )
         return True
 
@@ -2213,6 +2356,8 @@ class MainWindow(QMainWindow):
         self,
         close_after_save: bool = False,
         on_saved_callback: Callable[[], None] | None = None,
+        *,
+        default_only_visible: bool = False,
     ) -> bool:
         snap = self._model.snapshot
         if snap is None:
@@ -2221,6 +2366,8 @@ class MainWindow(QMainWindow):
         default_path = (
             self._current_file.with_name(f"{self._current_file.stem}.csv")
             if self._current_file is not None and self._source_is_non_csv
+            else self._current_file.with_name(f"{self._current_file.stem}_filtered.csv")
+            if self._current_file is not None and default_only_visible
             else self._current_file.with_name(f"{self._current_file.stem}_export.csv")
             if self._current_file is not None
             else Path.home() / t("common.untitled_csv")
@@ -2232,6 +2379,7 @@ class MainWindow(QMainWindow):
             initial_config=self._active_export_template,
             user_config=self._user_config,
             config_path=self._config_path,
+            default_only_visible=default_only_visible,
         )
         dialog.defaults_saved.connect(self._on_dialog_defaults_saved)
         if dialog.exec() != ExportDialog.DialogCode.Accepted:
@@ -2253,13 +2401,17 @@ class MainWindow(QMainWindow):
         only_visible: bool = False,
         close_after_save: bool = False,
         on_saved_callback: Callable[[], None] | None = None,
+        *,
+        expected_fingerprint: FileFingerprint | None = None,
     ) -> None:
         """Stream-export the current snapshot asynchronously with progress & cancellation."""
         target_path = Path(cfg.path)
+        exported_snapshot = self._model.snapshot
         foreign = self._lock_manager.check_foreign_lock(target_path)
         if foreign is not None:
             pid_part = t("dialogs.lock.pid_part", pid=foreign.pid) if foreign.pid > 0 else ""
             box = QMessageBox(self)
+            box.setTextFormat(Qt.TextFormat.PlainText)
             box.setIcon(QMessageBox.Icon.Warning)
             box.setWindowTitle(t("dialogs.lock.target_locked_title"))
             box.setText(
@@ -2282,46 +2434,63 @@ class MainWindow(QMainWindow):
 
         def _on_exported(_: Any) -> None:
             new_target = Path(cfg.path)
-            self._current_file = new_target
-            self._source_is_non_csv = False
-            self._working_copy_source_name = None
-            self._active_export_template = cfg
-            self._file_fingerprint = capture_file_fingerprint(new_target)
+            is_partial_export = bool(
+                only_visible
+                and exported_snapshot is not None
+                and exported_snapshot.visible_rows < exported_snapshot.total_rows
+            )
 
-            resolved_target = new_target.resolve()
-            if self._lock_manager.locked_target_path == resolved_target:
-                self._lock_manager.refresh_heartbeat()
-                self._last_lock_heartbeat = time.monotonic()
-                self._doc_open_mode = "normal"
-            else:
-                acq = self._lock_manager.acquire(new_target)
-                if acq.acquired:
+            if not is_partial_export:
+                self._current_file = new_target
+                self._source_is_non_csv = False
+                self._working_copy_source_name = None
+                self._active_export_template = cfg
+                self._file_fingerprint = capture_file_fingerprint(new_target)
+
+                resolved_target = new_target.resolve()
+                if self._lock_manager.locked_target_path == resolved_target:
+                    self._lock_manager.refresh_heartbeat()
                     self._last_lock_heartbeat = time.monotonic()
                     self._doc_open_mode = "normal"
                 else:
-                    self._doc_open_mode = "read_only"
+                    acq = self._lock_manager.acquire(new_target)
+                    if acq.acquired:
+                        self._last_lock_heartbeat = time.monotonic()
+                        self._doc_open_mode = "normal"
+                    else:
+                        self._doc_open_mode = "read_only"
 
-            cur_snap = self._model.snapshot
-            if not only_visible or (
-                cur_snap is not None and cur_snap.visible_rows == cur_snap.total_rows
-            ):
-                self._clean_snapshot = cur_snap
-            self._model.set_phantom_enabled(self._doc_open_mode != "read_only")
+                self._clean_snapshot = exported_snapshot
+                self._lossy_save_confirmed = True
+                self._model.set_read_only(self._doc_open_mode == "read_only")
+
             self._update_ui_state()
             self.statusBar().showMessage(
-                t("status.saved_as", name=self._current_file.name), 5000
+                t("status.saved_as", name=new_target.name), 5000
             )
-            if on_saved_callback is not None:
-                on_saved_callback()
-            if close_after_save:
-                self._force_closing = True
-                self.close()
+            # Only trigger destructive follow-up actions (close/open/new/restart) when the
+            # FULL current document snapshot is actually clean on disk!
+            full_doc_saved = (
+                not is_partial_export
+                and self._clean_snapshot is not None
+                and self._clean_snapshot is self._model.snapshot
+            )
+            if full_doc_saved:
+                if on_saved_callback is not None:
+                    on_saved_callback()
+                if close_after_save:
+                    self._force_closing = True
+                    self.close()
 
         self._run_background_task(
             title=t("tasks.save_title"),
             initial_message=t("tasks.save_init", name=Path(cfg.path).name),
             fn=lambda cancel, progress: self._engine.export_csv(
-                cfg, only_visible=only_visible, cancel=cancel, progress=progress
+                cfg,
+                only_visible=only_visible,
+                cancel=cancel,
+                progress=progress,
+                expected_fingerprint=expected_fingerprint,
             ),
             on_finished=_on_exported,
         )
@@ -2613,12 +2782,13 @@ class MainWindow(QMainWindow):
     ) -> None:
         if self._model.snapshot is None:
             return
+        if self.is_read_only:
+            if self._find_dialog is not None:
+                self._find_dialog.set_status(t("dialogs.find_replace.read_only_replace"))
+            return
         col_list = list(col_ids) if isinstance(col_ids, list) else None
         sel_blocks: list[tuple[slice, list[str]]] | None = None
         if self._find_dialog is not None and self._find_dialog.is_selection_only():
-            if self.is_read_only:
-                self._find_dialog.set_status(t("dialogs.find_replace.read_only_replace"))
-                return
             sel_blocks = self._table_view.get_selection_blocks()
             if not sel_blocks:
                 self._find_dialog.set_status(t("dialogs.find_replace.no_valid_selection"))
@@ -2769,7 +2939,7 @@ class MainWindow(QMainWindow):
 
     def open_delete_every_nth_dialog(self) -> None:
         snap = self._model.snapshot
-        if snap is None or snap.total_rows <= 0:
+        if snap is None or snap.total_rows <= 0 or self.is_read_only:
             return
         dlg = DeleteEveryNthDialog(
             total_rows=snap.total_rows,
@@ -2802,7 +2972,7 @@ class MainWindow(QMainWindow):
 
     def open_deduplicate_dialog(self) -> None:
         snap = self._model.snapshot
-        if snap is None or not snap.columns:
+        if snap is None or not snap.columns or self.is_read_only:
             return
         dlg = DeduplicateDialog(columns=snap.columns, parent=self)
         if dlg.exec() != DeduplicateDialog.DialogCode.Accepted:
@@ -2832,7 +3002,7 @@ class MainWindow(QMainWindow):
 
     def open_text_transform_dialog(self) -> None:
         snap = self._model.snapshot
-        if snap is None or not snap.columns:
+        if snap is None or not snap.columns or self.is_read_only:
             return
         dlg = TextTransformDialog(columns=snap.columns, parent=self)
         if dlg.exec() != TextTransformDialog.DialogCode.Accepted:
@@ -2862,7 +3032,7 @@ class MainWindow(QMainWindow):
 
     def open_text_to_columns_dialog(self) -> None:
         snap = self._model.snapshot
-        if snap is None or not snap.columns:
+        if snap is None or not snap.columns or self.is_read_only:
             return
         cur = self._table_view.currentIndex()
         initial_col = (
@@ -2905,7 +3075,7 @@ class MainWindow(QMainWindow):
     def open_mojibake_dialog(self, col_idx: int | None = None) -> None:
         """Analyze non-ASCII sample asynchronously and open the Anti-Mojibaker repair dialog."""
         snap = self._model.snapshot
-        if snap is None or not snap.columns:
+        if snap is None or not snap.columns or self.is_read_only:
             return
         explicit_col = col_idx is not None
         if col_idx is None:
@@ -2972,7 +3142,7 @@ class MainWindow(QMainWindow):
     def open_column_type_dialog(self, col_idx: int | None = None) -> None:
         """Open the post-import column type conversion dialog (`Text` <-> `Number`)."""
         snap = self._model.snapshot
-        if snap is None or not snap.columns:
+        if snap is None or not snap.columns or self.is_read_only:
             return
 
         initial_col_ids: list[str] = []
@@ -3028,7 +3198,7 @@ class MainWindow(QMainWindow):
     def open_date_format_dialog(self, col_idx: int | None = None) -> None:
         """Open the LibreOffice Calc-style date format conversion dialog."""
         snap = self._model.snapshot
-        if snap is None or not snap.columns:
+        if snap is None or not snap.columns or self.is_read_only:
             return
 
         initial_col_ids: list[str] = []
@@ -3173,7 +3343,7 @@ class MainWindow(QMainWindow):
 
     def _on_formula_bar_commit(self, mode: str, text: str) -> None:
         snap = self._model.snapshot
-        if snap is None:
+        if snap is None or self.is_read_only:
             return
         if mode == "py":
             self.open_python_calc_dialog(initial_mode="python", initial_expr=text)
@@ -3188,7 +3358,7 @@ class MainWindow(QMainWindow):
         self, mode: str, text: str, col_delta: int
     ) -> None:
         snap = self._model.snapshot
-        if snap is None:
+        if snap is None or self.is_read_only:
             return
         if mode == "py":
             self.open_python_calc_dialog(initial_mode="python", initial_expr=text)
@@ -3213,7 +3383,7 @@ class MainWindow(QMainWindow):
         initial_expr: str = "",
     ) -> None:
         snap = self._model.snapshot
-        if snap is None or not snap.columns:
+        if snap is None or not snap.columns or self.is_read_only:
             return
         dlg = PythonCalcDialog(
             engine=self._engine,
@@ -3250,10 +3420,15 @@ class MainWindow(QMainWindow):
             on_finished=_on_done,
         )
 
-    def open_recipe_panel(self, initial_recipe: Recipe | None = None) -> None:
+    def open_recipe_panel(
+        self,
+        initial_recipe: Recipe | None = None,
+        *,
+        is_external: bool = False,
+    ) -> None:
         """Open the Recipe & Automation dialog (1-click templates & Polars script export)."""
         recipe = initial_recipe if initial_recipe is not None else self._engine.get_active_recipe()
-        dlg = RecipePanelDialog(recipe=recipe, parent=self)
+        dlg = RecipePanelDialog(recipe=recipe, parent=self, is_external=is_external)
         dlg.run_recipe_requested.connect(self.execute_recipe_async)
         dlg.exec()
 
@@ -3337,14 +3512,14 @@ class MainWindow(QMainWindow):
         )
 
     def perform_undo(self) -> None:
-        if not self._engine.can_undo():
+        if self.is_read_only or not self._engine.can_undo():
             return
         snap = self._engine.undo()
         self._model.apply_snapshot(snap)
         self._update_ui_state()
 
     def perform_redo(self) -> None:
-        if not self._engine.can_redo():
+        if self.is_read_only or not self._engine.can_redo():
             return
         snap = self._engine.redo()
         self._model.apply_snapshot(snap)
@@ -3365,6 +3540,10 @@ class MainWindow(QMainWindow):
         resolved = Path(path)
         if not resolved.is_file() or not is_supported_open_file(resolved):
             return False
+        if self._active_tasks:
+            if resolved not in self._pending_external_opens:
+                self._pending_external_opens.append(resolved)
+            return True
         if self.isMinimized():
             self.showNormal()
         self.raise_()
@@ -3391,10 +3570,12 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(
                 self,
                 t("dialogs.run_template.invalid_recipe_title"),
-                t("dialogs.run_template.invalid_recipe_msg", name=path.name, error=exc),
+                safe_plain_dialog_text(
+                    t("dialogs.run_template.invalid_recipe_msg", name=path.name, error=exc)
+                ),
             )
             return
-        self.open_recipe_panel(recipe)
+        self.open_recipe_panel(recipe, is_external=True)
 
     def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
         mime = event.mimeData()
@@ -3413,6 +3594,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._confirm_unsaved_on_close and not self._force_closing and self.is_dirty:
             box = QMessageBox(self)
+            box.setTextFormat(Qt.TextFormat.PlainText)
             box.setIcon(QMessageBox.Icon.Warning)
             box.setWindowTitle(t("dialogs.unsaved.title"))
             box.setText(t("dialogs.unsaved.before_close"))
@@ -3450,8 +3632,44 @@ _FAULT_LOG_HANDLE: TextIO | None = None
 
 
 def get_crash_log_path() -> Path:
-    """Return the path to the persistent crash log file."""
-    return Path(tempfile.gettempdir()) / "csv_editor_crash.log"
+    """Return the path to the persistent crash log file in a private per-user directory."""
+    if sys.platform == "darwin":
+        base = Path.home() / "Library" / "Logs" / "ArpoGrid"
+    elif os.name == "nt":
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        base = (
+            Path(local_app_data) / "ArpoGrid" / "logs"
+            if local_app_data
+            else default_config_path().parent / "logs"
+        )
+    else:
+        xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
+        base = (
+            Path(xdg_state) / "ArpoGrid"
+            if xdg_state
+            else Path.home() / ".local" / "state" / "ArpoGrid"
+        )
+    return base / "csv_editor_crash.log"
+
+
+def _open_private_append(path: Path) -> TextIO:
+    """Open `path` for appending with private user-only permissions (`0o700` dir, `0o600` file)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        try:
+            os.chmod(path.parent, 0o700)
+        except OSError:
+            pass
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(str(path), flags, 0o600)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        return os.fdopen(fd, "a", encoding="utf-8")
+    return open(path, "a", encoding="utf-8")
 
 
 def install_exception_hook() -> None:
@@ -3460,7 +3678,7 @@ def install_exception_hook() -> None:
     log_path = get_crash_log_path()
     try:
         if _FAULT_LOG_HANDLE is None or _FAULT_LOG_HANDLE.closed:
-            _FAULT_LOG_HANDLE = open(log_path, "a", encoding="utf-8")
+            _FAULT_LOG_HANDLE = _open_private_append(log_path)
         faulthandler.enable(file=_FAULT_LOG_HANDLE, all_threads=True)
     except OSError:
         pass
@@ -3472,7 +3690,7 @@ def install_exception_hook() -> None:
         print(tb_text, file=sys.stderr)
         try:
             ts = datetime.datetime.now().isoformat(timespec="seconds")
-            with open(log_path, "a", encoding="utf-8") as fh:
+            with _open_private_append(log_path) as fh:
                 fh.write(f"\n=== Crash {ts} (PID {os.getpid()}) ===\n{tb_text}\n")
         except OSError:
             pass
@@ -3480,11 +3698,13 @@ def install_exception_hook() -> None:
             QMessageBox.critical(
                 None,
                 t("dialogs.crash.title"),
-                t(
-                    "dialogs.crash.msg",
-                    error=exc_value,
-                    log_path=log_path,
-                    traceback=tb_text[:1000],
+                safe_plain_dialog_text(
+                    t(
+                        "dialogs.crash.msg",
+                        error=exc_value,
+                        log_path=log_path,
+                        traceback=tb_text[:1000],
+                    )
                 ),
             )
 
@@ -3566,7 +3786,7 @@ class FileOpenEventController(QObject):
         return super().eventFilter(watched, event)
 
 
-class PolarsGridApplication(QApplication):
+class ArpoGridApplication(QApplication):
     """QApplication subclass routing macOS Finder/Dock `QFileOpenEvent` to `MainWindow`."""
 
     file_open_requested = Signal(Path)
@@ -3601,9 +3821,9 @@ def run_app(initial_file: Path | None = None) -> int:
         QApplication.setHighDpiScaleFactorRoundingPolicy(
             Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
         )
-        app = PolarsGridApplication(sys.argv)
+        app = ArpoGridApplication(sys.argv)
         app.setApplicationName(t("window.app_name"))
-        app.setApplicationDisplayName("PolarsGrid")
+        app.setApplicationDisplayName("ArpoGrid")
         app.setOrganizationName(SETTINGS_ORG)
         app.setStyle("Fusion")
         created_app = True
@@ -3612,7 +3832,7 @@ def run_app(initial_file: Path | None = None) -> int:
     install_exception_hook()
 
     window = MainWindow()
-    if isinstance(app, PolarsGridApplication):
+    if isinstance(app, ArpoGridApplication):
         app.attach_main_window(window)
     window.show()
 

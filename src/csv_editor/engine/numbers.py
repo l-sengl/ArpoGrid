@@ -18,6 +18,7 @@ import polars as pl
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from csv_editor.engine._arrow_utils import MAX_SAFE_FLOAT_INT, build_pid_membership
 from csv_editor.engine.exporter import read_columns_for_physical_ids, read_row_ids_slice
 from csv_editor.engine.overlay import EditOverlay
 from csv_editor.engine.temp_store import ManagedIpcWriter, TempStore
@@ -41,6 +42,68 @@ INT64_MAX: int = (1 << 63) - 1
 _INT_STR_RE = re.compile(r"^[+-]?\d+$")
 _DE_THOUSANDS_RE = re.compile(r"^[+-]?\d{1,3}(?:\.\d{3})+(?:,\d+)?$")
 _US_THOUSANDS_RE = re.compile(r"^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$")
+_DE_DEC_ONLY_RE = re.compile(r"^[+-]?\d+,(?:\d{1,2}|\d{4,})$")
+_US_DEC_ONLY_RE = re.compile(r"^[+-]?\d+\.(?:\d{1,2}|\d{4,})$")
+_DE_MULTI_THOUSANDS_RE = re.compile(r"^[+-]?\d{1,3}(?:\.\d{3}){2,}$")
+_US_MULTI_THOUSANDS_RE = re.compile(r"^[+-]?\d{1,3}(?:,\d{3}){2,}$")
+_AMBIG_COMMA_3_RE = re.compile(r"^[+-]?[1-9]\d{0,2},\d{3}$")
+_AMBIG_DOT_3_RE = re.compile(r"^[+-]?[1-9]\d{0,2}\.\d{3}$")
+
+
+def detect_column_decimal_separator(
+    samples: Sequence[Any],
+    requested: DecimalSeparatorMode = "auto",
+) -> DecimalSeparatorMode:
+    """Resolve column-wide decimal vs. thousands separator to prevent factor-1,000 corruption."""
+    if requested != "auto":
+        return requested
+
+    de_votes = 0
+    us_votes = 0
+    ambig_comma = 0
+    ambig_dot = 0
+    zero_comma = 0
+    zero_dot = 0
+
+    for val in samples:
+        if val is None or isinstance(val, (bool, int, float)):
+            continue
+        s = str(val).strip().replace("\u00a0", "").replace("\u202f", "")
+        if not s or "_" in s:
+            continue
+        if "," in s and "." in s:
+            if s.rfind(",") > s.rfind(".") and _DE_THOUSANDS_RE.match(s):
+                de_votes += 3
+            elif s.rfind(".") > s.rfind(",") and _US_THOUSANDS_RE.match(s):
+                us_votes += 3
+        elif "," in s:
+            if _US_MULTI_THOUSANDS_RE.match(s):
+                us_votes += 3
+            elif _DE_DEC_ONLY_RE.match(s):
+                de_votes += 2
+            elif _AMBIG_COMMA_3_RE.match(s):
+                ambig_comma += 1
+            elif s.startswith(("0,", "+0,", "-0,")):
+                zero_comma += 2
+        elif "." in s:
+            if _DE_MULTI_THOUSANDS_RE.match(s):
+                de_votes += 3
+            elif _US_DEC_ONLY_RE.match(s):
+                us_votes += 2
+            elif _AMBIG_DOT_3_RE.match(s):
+                ambig_dot += 1
+            elif s.startswith(("0.", "+0.", "-0.")):
+                zero_dot += 2
+
+    de_score = de_votes + zero_comma
+    us_score = us_votes + zero_dot
+    if de_score > us_score:
+        return "comma"
+    if us_score > de_score:
+        return "dot"
+    if ambig_comma > 0 and de_score == 0 and ambig_dot == 0:
+        return "dot"
+    return "auto"
 
 COLUMN_TARGET_TYPE_OPTIONS: tuple[tuple[str, ColumnTargetType], ...] = (
     ("Zahl — Automatisch (Ganz- oder Dezimalzahl)", "number"),
@@ -84,24 +147,30 @@ def get_decimal_separator_options() -> tuple[tuple[str, DecimalSeparatorMode], .
 def parse_number_scalar(
     value: Any,
     decimal_separator: DecimalSeparatorMode = "auto",
+    *,
+    allow_large_int_as_float: bool = False,
 ) -> int | float | None:
     """Parse a Python scalar or numeric string into `int` or `float`, or `None`."""
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, int):
-        return value if INT64_MIN <= value <= INT64_MAX else float(value)
+        if INT64_MIN <= value <= INT64_MAX:
+            return value
+        return float(value) if allow_large_int_as_float else None
     if isinstance(value, float):
         return value if math.isfinite(value) else None
     if not isinstance(value, str):
         return None
 
     s = value.strip().replace("\u00a0", "").replace("\u202f", "")
-    if not s:
+    if not s or "_" in s:
         return None
 
     if _INT_STR_RE.match(s):
         iv = int(s)
-        return iv if INT64_MIN <= iv <= INT64_MAX else float(iv)
+        if INT64_MIN <= iv <= INT64_MAX:
+            return iv
+        return float(iv) if allow_large_int_as_float else None
 
     if decimal_separator == "comma":
         if "." in s and not _DE_THOUSANDS_RE.match(s):
@@ -230,6 +299,8 @@ def coerce_value_for_column_dtype(value: Any, dtype: pl.DataType) -> Any:
 def build_parse_float_expr(
     col_expr: pl.Expr,
     decimal_separator: DecimalSeparatorMode = "auto",
+    *,
+    allow_large_int_as_float: bool = False,
 ) -> pl.Expr:
     """Build a vectorized Polars `Float64` parser handling dot and comma decimals."""
     cleaned = (
@@ -238,7 +309,11 @@ def build_parse_float_expr(
         .str.replace_all("\u202f", "", literal=True)
         .str.strip_chars()
     )
-    non_empty = pl.when(cleaned.str.len_chars() > 0).then(cleaned).otherwise(None)
+    non_empty = (
+        pl.when((cleaned.str.len_chars() > 0) & (~cleaned.str.contains("_", literal=True)))
+        .then(cleaned)
+        .otherwise(None)
+    )
 
     if decimal_separator == "comma":
         valid_dots = ~non_empty.str.contains(".", literal=True) | non_empty.str.contains(
@@ -294,6 +369,14 @@ def build_parse_float_expr(
         )
         raw_f = pl.when(has_comma).then(fallback).otherwise(direct)
 
+    if not allow_large_int_as_float:
+        oversize_int = (
+            (raw_f.abs() >= 9.223372036854774e18)
+            & non_empty.str.contains(r"^[+-]?\d+$", literal=False)
+            & non_empty.cast(pl.Int64, strict=False).is_null()
+        )
+        raw_f = pl.when(oversize_int).then(None).otherwise(raw_f)
+
     return pl.when(raw_f.is_finite()).then(raw_f).otherwise(None)
 
 
@@ -308,6 +391,7 @@ def build_parse_int_expr(
         .str.replace_all("\u202f", "", literal=True)
         .str.strip_chars()
     )
+    cleaned = pl.when(~cleaned.str.contains("_", literal=True)).then(cleaned).otherwise(None)
     direct_int = (
         pl.when(cleaned.str.contains(r"^[+-]?\d+$", literal=False))
         .then(cleaned.cast(pl.Int64, strict=False))
@@ -366,6 +450,30 @@ def widen_single_col_sidecar(
     return new_path, new_schema, new_writer
 
 
+def _sidecar_int64_has_over_53bit(
+    path: Path,
+    temp_store: TempStore,
+    cancel: CancelToken | None = None,
+) -> bool:
+    """Return True if an existing Int64 sidecar contains any `|v| > 2^53`."""
+    reader = temp_store.open_reader(path)
+    for b_idx in range(reader.num_record_batches):
+        if cancel is not None:
+            cancel.raise_if_cancelled()
+        arr = reader.get_batch(b_idx).column(0)
+        if not pa.types.is_int64(arr.type) or len(arr) == 0:
+            continue
+        mm = pc.min_max(arr).as_py()
+        if mm is not None:
+            lo = mm.get("min")
+            hi = mm.get("max")
+            if (lo is not None and abs(int(lo)) > MAX_SAFE_FLOAT_INT) or (
+                hi is not None and abs(int(hi)) > MAX_SAFE_FLOAT_INT
+            ):
+                return True
+    return False
+
+
 def safe_values_to_sidecar_batch(
     values: Sequence[Any],
     physical_name: str,
@@ -376,8 +484,9 @@ def safe_values_to_sidecar_batch(
     temp_store: TempStore,
     cancel: CancelToken | None = None,
 ) -> tuple[Path, pa.Schema, ManagedIpcWriter, pa.DataType]:
-    """Write `values` into `cur_writer`, widening `int64 -> float64 -> string` if needed."""
+    """Write `values` into `cur_writer`, widening `int64 -> float64 -> string` losslessly."""
     needed_type = cur_arrow_type
+    saw_large_int = False
     if not pa.types.is_string(needed_type):
         for v in values:
             if v is None:
@@ -387,14 +496,21 @@ def safe_values_to_sidecar_batch(
                     needed_type = pa.string()
                     break
                 if isinstance(v, int) and INT64_MIN <= v <= INT64_MAX:
+                    if abs(v) > MAX_SAFE_FLOAT_INT:
+                        saw_large_int = True
                     continue
                 if isinstance(v, float) and math.isfinite(v):
-                    needed_type = pa.float64()
+                    needed_type = pa.string() if saw_large_int else pa.float64()
+                    if pa.types.is_string(needed_type):
+                        break
                     continue
                 needed_type = pa.string()
                 break
             elif pa.types.is_float64(needed_type):
                 if isinstance(v, bool):
+                    needed_type = pa.string()
+                    break
+                if isinstance(v, int) and abs(v) > MAX_SAFE_FLOAT_INT:
                     needed_type = pa.string()
                     break
                 if isinstance(v, (int, float)) and math.isfinite(float(v)):
@@ -408,6 +524,10 @@ def safe_values_to_sidecar_batch(
                 break
 
     if needed_type != cur_arrow_type:
+        if pa.types.is_int64(cur_arrow_type) and pa.types.is_float64(needed_type):
+            cur_writer.close()
+            if saw_large_int or _sidecar_int64_has_over_53bit(cur_path, temp_store, cancel):
+                needed_type = pa.string()
         cur_path, cur_schema, cur_writer = widen_single_col_sidecar(
             old_path=cur_path,
             old_writer=cur_writer,
@@ -500,7 +620,15 @@ def safe_series_to_sidecar_batch(
     elif (pa.types.is_int64(cur_arrow_type) and pa.types.is_float64(batch_type)) or (
         pa.types.is_float64(cur_arrow_type) and pa.types.is_int64(batch_type)
     ):
-        needed_type = pa.float64()
+        over_53 = False
+        if pa.types.is_int64(batch_type):
+            non_null = series.drop_nulls()
+            if len(non_null) > 0:
+                over_53 = bool((non_null.cast(pl.Int64).abs() > MAX_SAFE_FLOAT_INT).any())
+        elif pa.types.is_int64(cur_arrow_type):
+            cur_writer.close()
+            over_53 = _sidecar_int64_has_over_53bit(cur_path, temp_store, cancel)
+        needed_type = pa.string() if over_53 else pa.float64()
     else:
         needed_type = pa.string()
 
@@ -572,13 +700,17 @@ def _convert_scalar_to_target(
         return (str(val) if on_unparsable == "keep_text" else None), True
 
     if target_type == "float":
-        fv = parse_number_scalar(val, decimal_separator=decimal_separator)
+        fv = parse_number_scalar(
+            val, decimal_separator=decimal_separator, allow_large_int_as_float=True
+        )
         if fv is not None:
             return float(fv), False
         return (str(val) if on_unparsable == "keep_text" else None), True
 
     # target_type == "number"
-    num = parse_number_scalar(val, decimal_separator=decimal_separator)
+    num = parse_number_scalar(
+        val, decimal_separator=decimal_separator, allow_large_int_as_float=False
+    )
     if num is not None:
         return num, False
     return (str(val) if on_unparsable == "keep_text" else None), True
@@ -631,12 +763,13 @@ def preview_column_type_conversion_from_snapshot(
                 break
         offset += take
 
+    eff_sep = detect_column_decimal_separator(samples, config.decimal_separator)
     pairs: list[tuple[Any, Any]] = []
     for raw in samples:
         conv, _ = _convert_scalar_to_target(
             raw,
             target_type=config.target_type,
-            decimal_separator=config.decimal_separator,
+            decimal_separator=eff_sep,
             on_unparsable=config.on_unparsable,
         )
         pairs.append((raw, conv))
@@ -660,6 +793,17 @@ def apply_column_type_conversion_op(
 
     phys_count = snapshot.physical_row_count
     num_batches = (phys_count + BATCH_SIZE - 1) // BATCH_SIZE if phys_count > 0 else 0
+
+    live_phys_mask = None
+    live_inserted_set: set[int] | None = None
+    if snapshot.base_row_ids_path is not None:
+        live_phys_mask, live_inserted_set = build_pid_membership(
+            snapshot.base_row_ids_path,
+            snapshot.total_rows,
+            phys_count,
+            temp_store,
+            cancel=cancel,
+        )
 
     existing_col_ids = {c.col_id for c in snapshot.columns}
     existing_names = {c.name for c in snapshot.columns}
@@ -703,19 +847,54 @@ def apply_column_type_conversion_op(
         edits_by_batch: dict[int, list[tuple[int, Any]]] = {}
         inserted_updates: dict[int, Any] = {}
 
+        eff_sep = config.decimal_separator
+        if eff_sep == "auto" and config.target_type != "text":
+            col_sample: list[Any] = []
+            for pid, val in col_edits.items():
+                if (
+                    live_phys_mask is not None
+                    and 0 <= pid < phys_count
+                    and not live_phys_mask[pid]
+                ):
+                    continue
+                if (
+                    live_inserted_set is not None
+                    and pid >= INSERTED_ROW_BIT
+                    and pid not in live_inserted_set
+                ):
+                    continue
+                if val is not None:
+                    col_sample.append(val)
+                if len(col_sample) >= 512:
+                    break
+            if len(col_sample) < 512 and col.ipc_path is not None and phys_count > 0:
+                s_reader = temp_store.open_reader(col.ipc_path)
+                if s_reader.num_record_batches > 0:
+                    b0 = temp_store.get_column_batch(col.ipc_path, 0, col.physical_name)
+                    take_n = min(len(b0), min(phys_count, 2048))
+                    for off, v in enumerate(b0.slice(0, take_n).to_pylist()):
+                        if live_phys_mask is not None and not live_phys_mask[off]:
+                            continue
+                        if v is not None:
+                            col_sample.append(v)
+                        if len(col_sample) >= 512:
+                            break
+            eff_sep = detect_column_decimal_separator(col_sample, "auto")
+
         for pid, val in col_edits.items():
             if 0 <= pid < phys_count:
                 b_idx = pid // BATCH_SIZE
                 b_off = pid % BATCH_SIZE
                 edits_by_batch.setdefault(b_idx, []).append((b_off, val))
             elif pid >= INSERTED_ROW_BIT:
+                is_live_ins = live_inserted_set is None or pid in live_inserted_set
                 conv_ins, bad_ins = _convert_scalar_to_target(
                     val,
                     target_type=config.target_type,
-                    decimal_separator=config.decimal_separator,
+                    decimal_separator=eff_sep,
                     on_unparsable=config.on_unparsable,
                 )
-                if bad_ins:
+                if bad_ins and is_live_ins:
                     total_unparsable += 1
                 inserted_updates[pid] = conv_ins
 
@@ -801,17 +980,36 @@ def apply_column_type_conversion_op(
                         arr = out_s.to_arrow().cast(pa.string())
                         writer.write_batch(pa.RecordBatch.from_arrays([arr], schema=schema))
                     else:
-                        df_b = pl.DataFrame({physical_name: in_series})
+                        if live_phys_mask is not None:
+                            b_start = b_idx * BATCH_SIZE
+                            sub_live_s = pl.Series(
+                                "_live", live_phys_mask[b_start : b_start + expected_rows]
+                            )
+                            df_b = pl.DataFrame({physical_name: in_series, "_live": sub_live_s})
+                            live_expr = pl.col("_live")
+                        else:
+                            df_b = pl.DataFrame({physical_name: in_series})
+                            live_expr = pl.lit(True)
+
                         orig_str = pl.col(physical_name).cast(pl.String, strict=False)
-                        non_blank = orig_str.is_not_null() & (
-                            orig_str.str.strip_chars().str.len_chars() > 0
+                        non_blank = (
+                            live_expr
+                            & orig_str.is_not_null()
+                            & (orig_str.str.strip_chars().str.len_chars() > 0)
                         )
+                        allow_large_f = config.target_type == "float"
                         f_expr = build_parse_float_expr(
-                            pl.col(physical_name), decimal_separator=config.decimal_separator
+                            pl.col(physical_name),
+                            decimal_separator=eff_sep,
+                            allow_large_int_as_float=allow_large_f,
                         )
                         i_expr = build_parse_int_expr(
-                            pl.col(physical_name), decimal_separator=config.decimal_separator
+                            pl.col(physical_name), decimal_separator=eff_sep
                         )
+                        if live_phys_mask is not None:
+                            f_expr = pl.when(live_expr).then(f_expr).otherwise(None)
+                            i_expr = pl.when(live_expr).then(i_expr).otherwise(None)
+                            orig_str = pl.when(live_expr).then(orig_str).otherwise(None)
 
                         if config.target_type == "integer":
                             res_df = df_b.select(
@@ -906,15 +1104,21 @@ def apply_column_type_conversion_op(
                                 )
 
                         else:
-                            # config.target_type == "number": Int64 while all integral, else Float64
+                            # target_type == "number": Int64 while integral, else Float64/String
                             res_df = df_b.select(
                                 i_expr.alias("_i"),
                                 f_expr.alias("_f"),
                                 orig_str.alias("_s"),
                                 (f_expr.is_not_null() & i_expr.is_null()).any().alias("_has_frac"),
-                                (non_blank & f_expr.is_null()).sum().alias("_bad"),
+                                (
+                                    i_expr.is_not_null() & (i_expr.abs() > MAX_SAFE_FLOAT_INT)
+                                ).any().alias("_has_over53"),
+                                (
+                                    non_blank & f_expr.is_null() & i_expr.is_null()
+                                ).sum().alias("_bad"),
                             )
                             has_frac = bool(res_df.get_column("_has_frac")[0])
+                            has_over53 = bool(res_df.get_column("_has_over53")[0])
                             bad_cnt = int(res_df.get_column("_bad")[0] or 0)
                             total_unparsable += bad_cnt
 
@@ -940,19 +1144,82 @@ def apply_column_type_conversion_op(
                                         cancel=cancel,
                                     )
                                 )
+                            elif pa.types.is_string(cur_arrow_type):
+                                str_vals = [
+                                    (iv if iv is not None else fv)
+                                    for iv, fv in zip(
+                                        res_df.get_column("_i").to_list(),
+                                        res_df.get_column("_f").to_list(),
+                                        strict=True,
+                                    )
+                                ]
+                                sidecar_path, schema, writer, cur_arrow_type = (
+                                    safe_values_to_sidecar_batch(
+                                        str_vals,
+                                        physical_name,
+                                        sidecar_path,
+                                        schema,
+                                        writer,
+                                        cur_arrow_type,
+                                        temp_store,
+                                        cancel=cancel,
+                                    )
+                                )
                             elif has_frac or pa.types.is_float64(cur_arrow_type):
+                                widen_to_str = has_over53
                                 if pa.types.is_int64(cur_arrow_type):
+                                    if not widen_to_str and b_idx > 0:
+                                        writer.close()
+                                        widen_to_str = _sidecar_int64_has_over_53bit(
+                                            sidecar_path, temp_store, cancel
+                                        )
+                                    target_t = pa.string() if widen_to_str else pa.float64()
                                     sidecar_path, schema, writer = widen_single_col_sidecar(
                                         old_path=sidecar_path,
                                         old_writer=writer,
                                         physical_name=physical_name,
-                                        new_arrow_type=pa.float64(),
+                                        new_arrow_type=target_t,
                                         temp_store=temp_store,
                                         cancel=cancel,
                                     )
-                                    cur_arrow_type = pa.float64()
-                                arr = res_df.get_column("_f").to_arrow().cast(pa.float64())
-                                writer.write_batch(pa.RecordBatch.from_arrays([arr], schema=schema))
+                                    cur_arrow_type = target_t
+                                elif widen_to_str:
+                                    sidecar_path, schema, writer = widen_single_col_sidecar(
+                                        old_path=sidecar_path,
+                                        old_writer=writer,
+                                        physical_name=physical_name,
+                                        new_arrow_type=pa.string(),
+                                        temp_store=temp_store,
+                                        cancel=cancel,
+                                    )
+                                    cur_arrow_type = pa.string()
+
+                                if pa.types.is_string(cur_arrow_type):
+                                    str_vals = [
+                                        (iv if iv is not None else fv)
+                                        for iv, fv in zip(
+                                            res_df.get_column("_i").to_list(),
+                                            res_df.get_column("_f").to_list(),
+                                            strict=True,
+                                        )
+                                    ]
+                                    sidecar_path, schema, writer, cur_arrow_type = (
+                                        safe_values_to_sidecar_batch(
+                                            str_vals,
+                                            physical_name,
+                                            sidecar_path,
+                                            schema,
+                                            writer,
+                                            cur_arrow_type,
+                                            temp_store,
+                                            cancel=cancel,
+                                        )
+                                    )
+                                else:
+                                    arr = res_df.get_column("_f").to_arrow().cast(pa.float64())
+                                    writer.write_batch(
+                                        pa.RecordBatch.from_arrays([arr], schema=schema)
+                                    )
                             else:
                                 arr = res_df.get_column("_i").to_arrow().cast(pa.int64())
                                 writer.write_batch(pa.RecordBatch.from_arrays([arr], schema=schema))

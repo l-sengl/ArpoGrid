@@ -12,7 +12,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 def _load_icon_module() -> object:
     gen_script = REPO_ROOT / "packaging" / "macos" / "generate_icon.py"
-    spec = importlib.util.spec_from_file_location("polarsgrid_gen_icon_multi", gen_script)
+    spec = importlib.util.spec_from_file_location("arpogrid_gen_icon_multi", gen_script)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -37,8 +37,8 @@ def _assert_valid_ico(path: Path) -> None:
 
 
 def test_windows_ico_and_linux_png_assets(tmp_path: Path) -> None:
-    ico_path = REPO_ROOT / "packaging" / "windows" / "PolarsGrid.ico"
-    png_path = REPO_ROOT / "packaging" / "linux" / "PolarsGrid.png"
+    ico_path = REPO_ROOT / "packaging" / "windows" / "ArpoGrid.ico"
+    png_path = REPO_ROOT / "packaging" / "linux" / "ArpoGrid.png"
     assert ico_path.is_file()
     assert png_path.is_file()
     _assert_valid_ico(ico_path)
@@ -55,7 +55,7 @@ def test_windows_ico_and_linux_png_assets(tmp_path: Path) -> None:
 
 
 def test_windows_and_linux_pyinstaller_specs_and_scripts() -> None:
-    for rel in ("packaging/windows/PolarsGrid.spec", "packaging/linux/PolarsGrid.spec"):
+    for rel in ("packaging/windows/ArpoGrid.spec", "packaging/linux/ArpoGrid.spec"):
         spec_path = REPO_ROOT / rel
         text = spec_path.read_text(encoding="utf-8")
         ast.parse(text, filename=str(spec_path))
@@ -66,7 +66,7 @@ def test_windows_and_linux_pyinstaller_specs_and_scripts() -> None:
             "pyarrow",
             "xml_importer",
             "json_importer",
-            'name="PolarsGrid"',
+            'name="ArpoGrid"',
         ):
             assert token in text, f"Missing {token!r} in {rel}"
 
@@ -74,12 +74,12 @@ def test_windows_and_linux_pyinstaller_specs_and_scripts() -> None:
         encoding="utf-8"
     )
     for token in (
-        "PolarsGrid.spec",
-        "PolarsGrid.exe",
+        "ArpoGrid.spec",
+        "ArpoGrid.exe",
         "QT_QPA_PLATFORM",
         "Compress-Archive",
         "Get-FileHash",
-        "POLARSGRID_RELEASE_VERSION",
+        "ARPOGRID_RELEASE_VERSION",
     ):
         assert token in win_script
 
@@ -88,19 +88,19 @@ def test_windows_and_linux_pyinstaller_specs_and_scripts() -> None:
     linux_script = linux_script_raw.decode("utf-8")
     assert linux_script.startswith("#!/usr/bin/env bash\n")
     for token in (
-        "PolarsGrid.spec",
+        "ArpoGrid.spec",
         "QT_QPA_PLATFORM",
         "tar -czf",
         "sha256sum",
-        "POLARSGRID_RELEASE_VERSION",
+        "ARPOGRID_RELEASE_VERSION",
     ):
         assert token in linux_script
 
-    desktop_raw = (REPO_ROOT / "packaging" / "linux" / "polarsgrid.desktop").read_bytes()
+    desktop_raw = (REPO_ROOT / "packaging" / "linux" / "arpogrid.desktop").read_bytes()
     assert b"\r\n" not in desktop_raw
     desktop_text = desktop_raw.decode("utf-8")
     assert "[Desktop Entry]" in desktop_text
-    assert "Name=PolarsGrid" in desktop_text
+    assert "Name=ArpoGrid" in desktop_text
     assert "text/csv" in desktop_text
 
 

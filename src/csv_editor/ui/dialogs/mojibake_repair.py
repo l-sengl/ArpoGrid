@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QThreadPool
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QCloseEvent, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -62,6 +62,7 @@ class MojibakeRepairDialog(QDialog):
         self._candidates: list[MojibakeCandidate] = []
         self._updating_controls = False
         self._sample_workers: set[TaskWorker] = set()
+        self._active_cancel_tokens: set[CancelToken] = set()
         self._sample_generation = 0
         self._ok_btn: QPushButton | None = None
 
@@ -262,8 +263,22 @@ class MojibakeRepairDialog(QDialog):
         elif isinstance(col_id, str) and col_id:
             self._fetch_samples_async([col_id])
 
-    def _fetch_samples_async(self, col_ids: list[str]) -> None:
+    def _cancel_active_sample_workers(self) -> None:
         self._sample_generation += 1
+        for tok in list(self._active_cancel_tokens):
+            tok.cancel()
+        self._active_cancel_tokens.clear()
+
+    def done(self, result: int) -> None:
+        self._cancel_active_sample_workers()
+        super().done(result)
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self._cancel_active_sample_workers()
+        super().closeEvent(event)
+
+    def _fetch_samples_async(self, col_ids: list[str]) -> None:
+        self._cancel_active_sample_workers()
         gen = self._sample_generation
         if not col_ids:
             self._samples = []
@@ -273,16 +288,19 @@ class MojibakeRepairDialog(QDialog):
         self.candidate_list.clear()
         self.preview_table.setRowCount(0)
 
+        tok = CancelToken()
+        self._active_cancel_tokens.add(tok)
         worker = TaskWorker(
-            fn=lambda tok, _prog: self._engine.sample_non_ascii_values_multi(
-                col_ids, max_samples=200, max_scan_batches=20, cancel_token=tok
+            fn=lambda cancel_tok, _prog: self._engine.sample_non_ascii_values_multi(
+                col_ids, max_samples=200, max_scan_batches=20, cancel_token=cancel_tok
             ),
-            cancel_token=CancelToken(),
+            cancel_token=tok,
         )
         self._sample_workers.add(worker)
 
         def _cleanup() -> None:
             self._sample_workers.discard(worker)
+            self._active_cancel_tokens.discard(tok)
 
         def _on_loaded(result: object) -> None:
             _cleanup()

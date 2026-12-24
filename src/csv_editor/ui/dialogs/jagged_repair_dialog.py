@@ -53,6 +53,7 @@ from csv_editor.engine.jagged_repair import (
 )
 from csv_editor.engine.types import CancelToken, CsvImportConfig, excel_col_name
 from csv_editor.i18n import t
+from csv_editor.ui._text_safety import escape_html
 from csv_editor.ui.workers import TaskWorker
 
 PREVIEW_MIN_SCAN_ROWS = 100
@@ -310,12 +311,13 @@ class JaggedRepairDialog(QDialog):
             )
         )
 
+        self.header_info_label.setTextFormat(Qt.TextFormat.RichText)
         self.header_info_label.setText(
             t(
                 "dialogs.jagged_repair.header_info",
-                path=self._import_cfg.path,
-                delim=self._import_cfg.delimiter,
-                enc=self._import_cfg.encoding,
+                path=escape_html(self._import_cfg.path),
+                delim=escape_html(self._import_cfg.delimiter),
+                enc=escape_html(self._import_cfg.encoding),
                 cols=len(self._headers),
             )
         )
@@ -531,7 +533,7 @@ class JaggedRepairDialog(QDialog):
 
     def _on_live_preview_toggled(self, checked: bool) -> None:
         if not checked:
-            self._refresh_timer.stop()
+            self._cancel_active_preview()
         elif not self._updating_ui:
             self.start_async_preview()
 

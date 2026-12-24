@@ -40,8 +40,8 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
 
 @pytest.fixture(autouse=True)
 def _isolate_user_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Ensure tests never read from or overwrite the user's real PolarsGrid config.json."""
-    monkeypatch.setenv("POLARSGRID_CONFIG_PATH", str(tmp_path / "_test_user_config.json"))
+    """Ensure tests never read from or overwrite the user's real ArpoGrid config.json."""
+    monkeypatch.setenv("ARPOGRID_CONFIG_PATH", str(tmp_path / "_test_user_config.json"))
 
 
 @pytest.fixture(autouse=True)

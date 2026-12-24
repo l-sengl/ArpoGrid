@@ -53,11 +53,45 @@ _WESTERN_CP1252_CANDIDATES = frozenset(
         "iso-8859-1",
         "iso8859_15",
         "iso-8859-15",
+    }
+)
+_WESTERN_LANGUAGES = frozenset(
+    {
+        "German",
+        "English",
+        "French",
+        "Spanish",
+        "Italian",
+        "Dutch",
+        "Portuguese",
+        "Swedish",
+        "Danish",
+        "Norwegian",
+        "Finnish",
+        "Icelandic",
+        "Unknown",
+    }
+)
+_DISTINCT_SINGLE_BYTE_ENCODINGS = frozenset(
+    {
         "cp1250",
+        "cp1251",
+        "cp1253",
         "cp1254",
+        "cp1255",
+        "cp1256",
         "cp1257",
-        "cp850",
-        "mac_roman",
+        "cp1258",
+        "koi8-r",
+        "koi8-u",
+        "iso-8859-2",
+        "iso-8859-5",
+        "iso-8859-7",
+        "iso-8859-8",
+        "iso-8859-9",
+        "mac-cyrillic",
+        "mac-greek",
+        "mac-turkish",
     }
 )
 
@@ -77,7 +111,7 @@ def _normalize_encoding_name(enc: str) -> str:
     return lower
 
 
-def _detect_encoding(raw: bytes) -> str:
+def _detect_encoding(raw: bytes, *, is_truncated: bool = False) -> str:
     """Detect encoding using BOM, incremental UTF-8, and charset-normalizer."""
     if not raw:
         return "utf-8"
@@ -94,14 +128,14 @@ def _detect_encoding(raw: bytes) -> str:
     if raw.startswith(codecs.BOM_UTF16_BE):
         return "utf-16-be"
 
-    # 2. Incremental UTF-8 check (final=False prevents false negatives on split multi-byte chars)
+    # 2. Incremental UTF-8 check (final=False only when truncated at the sample boundary)
     try:
-        codecs.getincrementaldecoder("utf-8")().decode(raw, final=False)
+        codecs.getincrementaldecoder("utf-8")().decode(raw, final=not is_truncated)
         return "utf-8"
     except UnicodeDecodeError:
         pass
 
-    # 3. Fallback to charset-normalizer with preference for cp1252 on Western-European 0x80-0x9F
+    # 3. Fallback to charset-normalizer without overwriting confident Central/Eastern encodings
     has_western_ext = _WESTERN_EXT_RE.search(raw) is not None
     matches = cn_from_bytes(raw)
     best = matches.best()
@@ -112,21 +146,38 @@ def _detect_encoding(raw: bytes) -> str:
     if best_norm in {"utf-16-le", "utf-16-be", "utf-16", "utf-32-le", "utf-32-be", "utf-32"}:
         return best_norm
 
-    if has_western_ext:
-        # Prefer cp1252 over exotic single-byte codepages for Western-European 0x80-0x9F bytes
-        if best_norm in _WESTERN_CP1252_CANDIDATES or best.encoding in _WESTERN_CP1252_CANDIDATES:
-            return "cp1252"
-        # Also check if cp1252 is among reasonable candidates or if best is a single-byte codepage
-        for m in matches:
-            if _normalize_encoding_name(m.encoding) == "cp1252":
+    if best_norm in _DISTINCT_SINGLE_BYTE_ENCODINGS and (
+        best.language != "Unknown" or best.coherence > 0.0
+    ):
+        # German/Western CP1252 bytes (äöüß€) overlap heavily with CP1250; prefer CP1252 when
+        # charset-normalizer picks CP1250 for a Western language or when CP1252 has lower chaos.
+        if best_norm == "cp1250":
+            cp1252_match = next(
+                (m for m in matches if _normalize_encoding_name(m.encoding) == "cp1252"),
+                None,
+            )
+            if cp1252_match is not None and (
+                best.language in _WESTERN_LANGUAGES
+                or (
+                    cp1252_match.chaos <= best.chaos
+                    and cp1252_match.coherence >= best.coherence
+                )
+                or (
+                    cp1252_match.chaos < best.chaos
+                    and cp1252_match.coherence >= best.coherence - 0.05
+                )
+            ):
                 return "cp1252"
-        # If raw has no UTF-16/CJK multi-byte structure, cp1252 is safer for 0x80-0x9F
+        return best_norm
+
+    if best_norm in _WESTERN_CP1252_CANDIDATES or best.encoding in _WESTERN_CP1252_CANDIDATES:
+        return "cp1252"
+
+    if has_western_ext and best.language == "Unknown" and best.coherence == 0.0:
+        # Short Western snippets with 0x80-0x9F (e.g. '€') often yield 0-coherence cp775/cp850
         multibyte_prefixes = ("utf", "gb", "big5", "shift_jis", "euc_", "cp932", "cp949")
         if not best.encoding.startswith(multibyte_prefixes):
             return "cp1252"
-
-    if best_norm in {"iso-8859-1", "latin-1"}:
-        return "cp1252"
 
     return best_norm
 
@@ -274,10 +325,14 @@ def advance_quote_state(
     quote_char: str,
     in_quotes: bool = False,
     at_field_start: bool = True,
+    *,
+    line_terminator: str = "auto",
 ) -> tuple[bool, bool]:
     """Advance RFC-4180 quote state across `text`, returning `(in_quotes, at_field_start)`."""
     n = len(text)
     i = 0
+    is_auto = line_terminator == "auto"
+    eol_len = len(line_terminator) if not is_auto else 0
     while i < n:
         ch = text[i]
         if in_quotes:
@@ -291,17 +346,36 @@ def advance_quote_state(
             if at_field_start and ch == quote_char:
                 in_quotes = True
                 at_field_start = False
-            elif ch == delimiter or ch == "\n" or ch == "\r":
+            elif ch == delimiter:
                 at_field_start = True
+            elif is_auto and (ch == "\n" or ch == "\r"):
+                at_field_start = True
+            elif (
+                not is_auto
+                and eol_len > 0
+                and ch == line_terminator[0]
+                and text.startswith(line_terminator, i)
+            ):
+                at_field_start = True
+                i += eol_len
+                continue
             else:
                 at_field_start = False
         i += 1
     return in_quotes, at_field_start
 
 
-def _record_ends_in_quotes(record: str, delimiter: str, quote_char: str) -> bool:
+def _record_ends_in_quotes(
+    record: str,
+    delimiter: str,
+    quote_char: str,
+    *,
+    line_terminator: str = "auto",
+) -> bool:
     """Return True if `record` ends inside an unclosed quoted field."""
-    in_quotes, _ = advance_quote_state(record, delimiter, quote_char)
+    in_quotes, _ = advance_quote_state(
+        record, delimiter, quote_char, line_terminator=line_terminator
+    )
     return in_quotes
 
 
@@ -319,41 +393,76 @@ def iter_csv_rows_explicit_eol(
     Other newline characters (such as '\\n' when `line_terminator == '\\r'`) are preserved
     as literal characters inside cells instead of terminating rows.
     """
-    buf = ""
-    pending_record: str | None = None
+    buf_parts: list[str] = []
+    pending_parts: list[str] = []
+    pending_in_quotes = False
+    pending_at_start = False
     row_count = 0
+    eol_first = line_terminator[0]
 
     for chunk in chunks:
         if cancel is not None:
             cancel.raise_if_cancelled()
         if not chunk:
             continue
-        buf += chunk
+        # Only join buffered chunks when the terminator can actually appear
+        if not buf_parts and line_terminator not in chunk:
+            buf_parts.append(chunk)
+            continue
+        if (
+            buf_parts
+            and line_terminator not in chunk
+            and not (
+                len(line_terminator) == 2
+                and buf_parts[-1].endswith(eol_first)
+                and chunk.startswith(line_terminator[1])
+            )
+        ):
+            buf_parts.append(chunk)
+            continue
+
+        buf = ("".join(buf_parts) + chunk) if buf_parts else chunk
+        buf_parts.clear()
         if line_terminator not in buf:
+            buf_parts.append(buf)
             continue
 
         parts = buf.split(line_terminator)
-        buf = parts.pop()
+        rem = parts.pop()
+        if rem:
+            buf_parts.append(rem)
 
         for seg in parts:
             if (row_count & 4095) == 0 and cancel is not None:
                 cancel.raise_if_cancelled()
 
-            if pending_record is not None:
-                candidate = pending_record + line_terminator + seg
-                if quote_char is not None and _record_ends_in_quotes(
-                    candidate, delimiter, quote_char
-                ):
-                    pending_record = candidate
-                    continue
-                pending_record = None
+            if pending_parts:
+                pending_parts.append(seg)
+                if quote_char is not None:
+                    pending_in_quotes, pending_at_start = advance_quote_state(
+                        seg,
+                        delimiter,
+                        quote_char,
+                        pending_in_quotes,
+                        pending_at_start,
+                        line_terminator=line_terminator,
+                    )
+                    if pending_in_quotes:
+                        continue
+                full_record = line_terminator.join(pending_parts)
+                pending_parts.clear()
                 row_count += 1
-                yield _parse_csv_record(candidate, delimiter, quote_char)
+                yield _parse_csv_record(full_record, delimiter, quote_char)
                 continue
 
             if quote_char is not None and quote_char in seg:
-                if _record_ends_in_quotes(seg, delimiter, quote_char):
-                    pending_record = seg
+                in_q, at_start = advance_quote_state(
+                    seg, delimiter, quote_char, False, True, line_terminator=line_terminator
+                )
+                if in_q:
+                    pending_parts.append(seg)
+                    pending_in_quotes = True
+                    pending_at_start = at_start
                     continue
                 row_count += 1
                 yield _parse_csv_record(seg, delimiter, quote_char)
@@ -362,23 +471,32 @@ def iter_csv_rows_explicit_eol(
                 yield [] if not seg else seg.split(delimiter)
 
     # Flush remaining tail at EOF
-    if pending_record is not None:
-        tail = pending_record + (line_terminator + buf if buf else "")
+    tail_buf = "".join(buf_parts)
+    if pending_parts:
+        if tail_buf:
+            pending_parts.append(tail_buf)
+            if quote_char is not None:
+                pending_in_quotes, pending_at_start = advance_quote_state(
+                    tail_buf,
+                    delimiter,
+                    quote_char,
+                    pending_in_quotes,
+                    pending_at_start,
+                    line_terminator=line_terminator,
+                )
+        if on_unclosed_quote is not None and quote_char is not None and pending_in_quotes:
+            on_unclosed_quote()
+        yield _parse_csv_record(line_terminator.join(pending_parts), delimiter, quote_char)
+    elif tail_buf:
         if (
             on_unclosed_quote is not None
             and quote_char is not None
-            and _record_ends_in_quotes(tail, delimiter, quote_char)
+            and _record_ends_in_quotes(
+                tail_buf, delimiter, quote_char, line_terminator=line_terminator
+            )
         ):
             on_unclosed_quote()
-        yield _parse_csv_record(tail, delimiter, quote_char)
-    elif buf:
-        if (
-            on_unclosed_quote is not None
-            and quote_char is not None
-            and _record_ends_in_quotes(buf, delimiter, quote_char)
-        ):
-            on_unclosed_quote()
-        yield _parse_csv_record(buf, delimiter, quote_char)
+        yield _parse_csv_record(tail_buf, delimiter, quote_char)
 
 
 def _make_csv_reader(
@@ -689,7 +807,7 @@ def sniff_csv(
     if override is not None and override.encoding and override.encoding.lower() != "auto":
         encoding = _normalize_encoding_name(override.encoding)
     else:
-        encoding = _detect_encoding(raw)
+        encoding = _detect_encoding(raw, is_truncated=is_truncated)
 
     decoded_text, had_replacements = _decode_sample(raw, encoding, is_truncated=is_truncated)
     trim_eol: LineTerminatorOption = override.line_terminator if override is not None else "auto"

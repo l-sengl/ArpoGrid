@@ -19,6 +19,7 @@ import gc
 import inspect
 import math
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Literal
 
@@ -43,16 +44,22 @@ from csv_editor.i18n import t
 ECO_OOC_KEY_BUDGET_CAP_BYTES: int = 32 * 1024 * 1024
 ECO_RUN_MERGE_TARGET_BYTES: int = 24 * 1024 * 1024
 RUN_MERGE_BATCH_ROWS: int = 32_768
+MAX_MERGE_FAN_IN: int = 32
 MIN_OOC_KEY_BUDGET_BYTES: int = 1 * 1024 * 1024
 
-_SCAN_IPC_SUPPORTS_MMAP: bool = "memory_map" in inspect.signature(pl.scan_ipc).parameters
+_SCAN_IPC_PARAMS = inspect.signature(pl.scan_ipc).parameters
+_SCAN_IPC_SUPPORTS_MMAP: bool = "memory_map" in _SCAN_IPC_PARAMS
+_SCAN_IPC_SUPPORTS_GLOB: bool = "glob" in _SCAN_IPC_PARAMS
 
 
 def scan_ipc_no_mmap(path: Path) -> pl.LazyFrame:
-    """Open an Arrow IPC file lazily without memory-mapping (Windows `[WinError 32]` safe)."""
+    """Open an Arrow IPC file lazily without mmap or glob expansion (Windows-safe)."""
+    kwargs: dict[str, Any] = {}
     if _SCAN_IPC_SUPPORTS_MMAP:
-        return pl.scan_ipc(path, memory_map=False)  # type: ignore[call-arg]
-    return pl.scan_ipc(path)
+        kwargs["memory_map"] = False
+    if _SCAN_IPC_SUPPORTS_GLOB:
+        kwargs["glob"] = False
+    return pl.scan_ipc(path, **kwargs)
 
 
 def compute_ooc_key_budget_bytes(
@@ -419,6 +426,113 @@ def _write_sorted_run_to_disk(
     return run_path, pa_schema
 
 
+def _iter_merged_run_frames(
+    run_paths: Sequence[Path],
+    key_names: Sequence[str],
+    desc_flags: Sequence[bool],
+    nl_flags: Sequence[bool],
+    temp_store: TempStore,
+    cancel: CancelToken | None = None,
+) -> Iterator[pl.DataFrame]:
+    """Stream sorted `pl.DataFrame` blocks from `<= MAX_MERGE_FAN_IN` sorted Arrow IPC runs."""
+    full_keys = [*key_names, "__seq__"]
+    full_desc = [*desc_flags, False]
+    full_nl = [*nl_flags, True]
+    n_runs = len(run_paths)
+    if n_runs == 0:
+        return
+
+    readers = [temp_store.open_reader(p) for p in run_paths]
+    next_batch = [0] * n_runs
+    bufs: list[pl.DataFrame | None] = [None] * n_runs
+
+    def _refill(r: int) -> None:
+        if next_batch[r] < readers[r].num_record_batches:
+            rb = readers[r].get_batch(next_batch[r])
+            next_batch[r] += 1
+            df_b = pl.from_arrow(rb)
+            bufs[r] = df_b if isinstance(df_b, pl.DataFrame) else None
+        else:
+            bufs[r] = None
+            _safe_remove_temp_file(temp_store, run_paths[r])
+
+    for r in range(n_runs):
+        if cancel is not None:
+            cancel.raise_if_cancelled()
+        _refill(r)
+
+    first_non_empty = next((b for b in bufs if b is not None and b.height > 0), None)
+    if first_non_empty is None:
+        return
+    full_dtypes = [first_non_empty.schema[c] for c in full_keys]
+
+    while True:
+        if cancel is not None:
+            cancel.raise_if_cancelled()
+        active = [
+            r
+            for r in range(n_runs)
+            if (buf := bufs[r]) is not None and buf.height > 0
+        ]
+        if not active:
+            break
+        if len(active) == 1:
+            r0 = active[0]
+            b0 = bufs[r0]
+            assert b0 is not None
+            yield b0
+            _refill(r0)
+            continue
+
+        tail_frames: list[pl.DataFrame] = []
+        for r in active:
+            buf_r = bufs[r]
+            if buf_r is not None:
+                tail_frames.append(
+                    buf_r.tail(1).with_columns(pl.lit(r, dtype=pl.Int32).alias("__run__"))
+                )
+        tails = pl.concat(tail_frames)
+        winner_df = tails.sort(
+            by=full_keys,
+            descending=full_desc,
+            nulls_last=full_nl,
+        ).head(1)
+        win_r = int(winner_df["__run__"][0])
+        win_row = {c: winner_df[c][0] for c in full_keys}
+        mask_expr = _build_le_cutoff_expr(full_keys, full_dtypes, full_desc, full_nl, win_row)
+
+        parts: list[pl.DataFrame] = []
+        for r in active:
+            buf_r = bufs[r]
+            assert buf_r is not None
+            if r == win_r:
+                parts.append(buf_r)
+                _refill(r)
+            else:
+                # O(1) skip if run head is already strictly greater than cutoff
+                if not bool(buf_r.head(1).select(mask_expr).item()):
+                    continue
+                take_len = int(buf_r.select(mask_expr.sum()).item())
+                if take_len > 0:
+                    parts.append(buf_r.head(take_len))
+                    if take_len >= buf_r.height:
+                        _refill(r)
+                    else:
+                        bufs[r] = buf_r.slice(take_len)
+
+        if len(parts) == 1:
+            yield parts[0]
+        else:
+            merged = pl.concat(parts, rechunk=False).sort(
+                by=full_keys,
+                descending=full_desc,
+                nulls_last=full_nl,
+            )
+            yield merged
+            del merged
+        del parts
+
+
 def _merge_sorted_runs_to_row_ids(
     run_paths: list[Path],
     key_names: Sequence[str],
@@ -427,108 +541,70 @@ def _merge_sorted_runs_to_row_ids(
     temp_store: TempStore,
     write_row_ids_fn: Callable[[Iterable[np.ndarray]], tuple[Path, int]],
     cancel: CancelToken | None = None,
+    max_fan_in: int = MAX_MERGE_FAN_IN,
 ) -> tuple[Path, int]:
-    """Min-Max Block Merge over `K` sorted Arrow IPC runs with bounded O(BATCH_SIZE) RAM."""
-    full_keys = [*key_names, "__seq__"]
-    full_desc = [*desc_flags, False]
-    full_nl = [*nl_flags, True]
-
-    def _merged_chunks() -> Iterator[np.ndarray]:
-        n_runs = len(run_paths)
-        readers = [temp_store.open_reader(p) for p in run_paths]
-        next_batch = [0] * n_runs
-        bufs: list[pl.DataFrame | None] = [None] * n_runs
-
-        def _refill(r: int) -> None:
-            if next_batch[r] < readers[r].num_record_batches:
-                rb = readers[r].get_batch(next_batch[r])
-                next_batch[r] += 1
-                df_b = pl.from_arrow(rb)
-                bufs[r] = df_b if isinstance(df_b, pl.DataFrame) else None
-            else:
-                bufs[r] = None
-                _safe_remove_temp_file(temp_store, run_paths[r])
-
-        for r in range(n_runs):
-            if cancel is not None:
-                cancel.raise_if_cancelled()
-            _refill(r)
-
-        first_non_empty = next((b for b in bufs if b is not None and b.height > 0), None)
-        if first_non_empty is None:
-            return
-        full_dtypes = [first_non_empty.schema[c] for c in full_keys]
-
-        while True:
-            if cancel is not None:
-                cancel.raise_if_cancelled()
-            active = [
-                r
-                for r in range(n_runs)
-                if (buf := bufs[r]) is not None and buf.height > 0
-            ]
-            if not active:
-                break
-            if len(active) == 1:
-                r0 = active[0]
-                b0 = bufs[r0]
-                assert b0 is not None
-                yield b0["__row_id__"].to_numpy().astype(np.uint32, copy=False)
-                _refill(r0)
-                continue
-
-            tail_frames: list[pl.DataFrame] = []
-            for r in active:
-                buf_r = bufs[r]
-                if buf_r is not None:
-                    tail_frames.append(
-                        buf_r.tail(1).with_columns(pl.lit(r, dtype=pl.Int32).alias("__run__"))
-                    )
-            tails = pl.concat(tail_frames)
-            winner_df = tails.sort(
-                by=full_keys,
-                descending=full_desc,
-                nulls_last=full_nl,
-            ).head(1)
-            win_r = int(winner_df["__run__"][0])
-            win_row = {c: winner_df[c][0] for c in full_keys}
-            mask_expr = _build_le_cutoff_expr(full_keys, full_dtypes, full_desc, full_nl, win_row)
-
-            parts: list[pl.DataFrame] = []
-            for r in active:
-                buf_r = bufs[r]
-                assert buf_r is not None
-                if r == win_r:
-                    parts.append(buf_r)
-                    _refill(r)
-                else:
-                    # O(1) skip if run head is already strictly greater than cutoff
-                    if not bool(buf_r.head(1).select(mask_expr).item()):
-                        continue
-                    take_len = int(buf_r.select(mask_expr.sum()).item())
-                    if take_len > 0:
-                        parts.append(buf_r.head(take_len))
-                        if take_len >= buf_r.height:
-                            _refill(r)
-                        else:
-                            bufs[r] = buf_r.slice(take_len)
-
-            if len(parts) == 1:
-                yield parts[0]["__row_id__"].to_numpy().astype(np.uint32, copy=False)
-            else:
-                merged = pl.concat(parts, rechunk=False).sort(
-                    by=full_keys,
-                    descending=full_desc,
-                    nulls_last=full_nl,
-                )
-                yield merged["__row_id__"].to_numpy().astype(np.uint32, copy=False)
-                del merged
-            del parts
+    """Multi-pass Min-Max Block Merge over `K` sorted Arrow IPC runs with bounded fan-in & RAM."""
+    fan_in = max(2, int(max_fan_in))
+    active_runs: list[Path] = list(run_paths)
+    intermediate_paths: list[Path] = []
 
     try:
-        return write_row_ids_fn(_merged_chunks())
+        with ExitStack() as pin_stack:
+            if active_runs:
+                pin_stack.enter_context(temp_store.pin_paths(*active_runs))
+
+            # Reduce run fan-in in multi-pass batches so open FD & RAM stay bounded
+            while len(active_runs) > fan_in:
+                next_runs: list[Path] = []
+                for start in range(0, len(active_runs), fan_in):
+                    group = active_runs[start : start + fan_in]
+                    if len(group) == 1:
+                        next_runs.append(group[0])
+                        continue
+                    out_path = temp_store.next_path(prefix="sort_run", suffix=".arrow")
+                    intermediate_paths.append(out_path)
+                    pin_stack.enter_context(temp_store.pin_paths(out_path))
+                    writer: ManagedIpcWriter | None = None
+                    out_schema: pa.Schema | None = None
+                    try:
+                        for frame in _iter_merged_run_frames(
+                            group, key_names, desc_flags, nl_flags, temp_store, cancel=cancel
+                        ):
+                            if frame.height == 0:
+                                continue
+                            tbl = frame.to_arrow()
+                            if writer is None:
+                                out_schema = tbl.schema
+                                writer = temp_store.create_writer(
+                                    out_path, out_schema, force_disk=True
+                                )
+                            elif out_schema is not None and tbl.schema != out_schema:
+                                tbl = tbl.cast(out_schema)
+                            for rb in tbl.to_batches(max_chunksize=RUN_MERGE_BATCH_ROWS):
+                                writer.write_batch(rb)
+                        if writer is not None:
+                            writer.close()
+                            writer = None
+                            next_runs.append(out_path)
+                    except BaseException:
+                        if writer is not None:
+                            writer.abort()
+                        raise
+                    finally:
+                        for gp in group:
+                            _safe_remove_temp_file(temp_store, gp)
+                active_runs = next_runs
+
+            def _merged_chunks() -> Iterator[np.ndarray]:
+                for frame in _iter_merged_run_frames(
+                    active_runs, key_names, desc_flags, nl_flags, temp_store, cancel=cancel
+                ):
+                    if frame.height > 0:
+                        yield frame["__row_id__"].to_numpy().astype(np.uint32, copy=False)
+
+            return write_row_ids_fn(_merged_chunks())
     finally:
-        for rp in run_paths:
+        for rp in (*run_paths, *intermediate_paths):
             _safe_remove_temp_file(temp_store, rp)
         pa.default_memory_pool().release_unused()
 
@@ -589,9 +665,10 @@ def sort_key_batches_hybrid(
             return False
         if ooc_strategy == "auto" and temp_store.memory_mode != "eco":
             return False
-        # Require non-empty samples (or non-string cols) so date sort mode is settled before run 0
+        # Require a full 200-value sample in auto/eco mode so date sort detection matches RAM path
+        min_samples = 200 if ooc_strategy == "auto" else 1
         for cid in string_sort_col_ids:
-            if not date_samples[cid]:
+            if len(date_samples[cid]) < min_samples:
                 return False
         return True
 
@@ -753,40 +830,41 @@ def sort_key_batches_hybrid(
     lf: pl.LazyFrame | None = None
     query: pl.LazyFrame | None = None
     try:
-        sort_exprs, desc_flags, nl_flags = _build_sort_expressions(
-            sorts, col_map, final_schema, date_samples
-        )
-        lf = scan_ipc_no_mmap(keys_path)
-        query = lf.sort(
-            by=sort_exprs,
-            descending=desc_flags,
-            nulls_last=nl_flags,
-            maintain_order=True,
-        ).select("__row_id__")
-
-        progress(90, t("engine.operations.writing_sorted_index"))
-
-        def _ooc_sorted_chunks() -> Iterator[np.ndarray]:
-            assert query is not None
-            batch_iter = iter(
-                query.collect_batches(
-                    chunk_size=BATCH_SIZE,
-                    maintain_order=True,
-                    lazy=True,
-                    engine="streaming",
-                )
+        with temp_store.pin_paths(keys_path):
+            sort_exprs, desc_flags, nl_flags = _build_sort_expressions(
+                sorts, col_map, final_schema, date_samples
             )
-            try:
-                for out_df in batch_iter:
-                    if cancel is not None:
-                        cancel.raise_if_cancelled()
-                    if out_df.height > 0:
-                        yield out_df["__row_id__"].to_numpy().astype(np.uint32, copy=False)
-            finally:
-                del batch_iter
+            lf = scan_ipc_no_mmap(keys_path)
+            query = lf.sort(
+                by=sort_exprs,
+                descending=desc_flags,
+                nulls_last=nl_flags,
+                maintain_order=True,
+            ).select("__row_id__")
 
-        view_path, visible_count = write_row_ids_fn(_ooc_sorted_chunks())
-        return view_path, visible_count, True
+            progress(90, t("engine.operations.writing_sorted_index"))
+
+            def _ooc_sorted_chunks() -> Iterator[np.ndarray]:
+                assert query is not None
+                batch_iter = iter(
+                    query.collect_batches(
+                        chunk_size=BATCH_SIZE,
+                        maintain_order=True,
+                        lazy=True,
+                        engine="streaming",
+                    )
+                )
+                try:
+                    for out_df in batch_iter:
+                        if cancel is not None:
+                            cancel.raise_if_cancelled()
+                        if out_df.height > 0:
+                            yield out_df["__row_id__"].to_numpy().astype(np.uint32, copy=False)
+                finally:
+                    del batch_iter
+
+            view_path, visible_count = write_row_ids_fn(_ooc_sorted_chunks())
+            return view_path, visible_count, True
     finally:
         query = None
         lf = None
@@ -899,37 +977,38 @@ def deduplicate_key_batches_hybrid(
     lf: pl.LazyFrame | None = None
     query: pl.LazyFrame | None = None
     try:
-        lf = scan_ipc_no_mmap(keys_path)
-        query = lf.unique(
-            subset=list(target_ids),
-            keep=keep,
-            maintain_order=True,
-        ).select("__row_id__")
+        with temp_store.pin_paths(keys_path):
+            lf = scan_ipc_no_mmap(keys_path)
+            query = lf.unique(
+                subset=list(target_ids),
+                keep=keep,
+                maintain_order=True,
+            ).select("__row_id__")
 
-        def _ooc_unique_chunks() -> Iterator[np.ndarray]:
-            assert query is not None
-            batch_iter = iter(
-                query.collect_batches(
-                    chunk_size=BATCH_SIZE,
-                    maintain_order=True,
-                    lazy=True,
-                    engine="streaming",
+            def _ooc_unique_chunks() -> Iterator[np.ndarray]:
+                assert query is not None
+                batch_iter = iter(
+                    query.collect_batches(
+                        chunk_size=BATCH_SIZE,
+                        maintain_order=True,
+                        lazy=True,
+                        engine="streaming",
+                    )
                 )
-            )
-            try:
-                for out_df in batch_iter:
-                    if cancel is not None:
-                        cancel.raise_if_cancelled()
-                    if out_df.height > 0:
-                        yield out_df["__row_id__"].to_numpy().astype(np.uint32, copy=False)
-            finally:
-                del batch_iter
+                try:
+                    for out_df in batch_iter:
+                        if cancel is not None:
+                            cancel.raise_if_cancelled()
+                        if out_df.height > 0:
+                            yield out_df["__row_id__"].to_numpy().astype(np.uint32, copy=False)
+                finally:
+                    del batch_iter
 
-        new_base_path, written_base = write_row_ids_fn(_ooc_unique_chunks())
-        if written_base == total_base:
-            _safe_remove_temp_file(temp_store, new_base_path)
-            return None, written_base, True
-        return new_base_path, written_base, True
+            new_base_path, written_base = write_row_ids_fn(_ooc_unique_chunks())
+            if written_base == total_base:
+                _safe_remove_temp_file(temp_store, new_base_path)
+                return None, written_base, True
+            return new_base_path, written_base, True
     finally:
         query = None
         lf = None

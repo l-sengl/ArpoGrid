@@ -17,8 +17,10 @@ from pathlib import Path
 from typing import Any
 
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from csv_editor.engine._arrow_utils import (
+    MAX_SAFE_FLOAT_INT,
     arrow_to_polars_type,
     coerce_for_arrow,
     polars_to_arrow_type,
@@ -107,19 +109,13 @@ class EditOverlay(Mapping[str, Mapping[int, Any]]):
         threshold: int = OVERLAY_PROMOTION_THRESHOLD,
         physical_row_count: int | None = None,
     ) -> list[str]:
-        """Return `col_id`s whose overlay entry count exceeds `threshold`.
-
-        When `physical_row_count` is supplied, only columns that actually have
-        promotable physical-row edits (`0 <= pid < physical_row_count`) are returned.
-        """
+        """Return `col_id`s whose promotable overlay entry count exceeds `threshold`."""
         result: list[str] = []
         for col_id, col_map in self._data.items():
-            if len(col_map) <= threshold:
-                continue
             if physical_row_count is not None:
-                if any(0 <= pid < physical_row_count for pid in col_map):
+                if self.physical_edit_count(col_id, physical_row_count) > threshold:
                     result.append(col_id)
-            else:
+            elif len(col_map) > threshold:
                 result.append(col_id)
         return result
 
@@ -219,6 +215,33 @@ def promote_overlay_column(
         (val for bucket in edits_by_batch.values() for _, val in bucket),
     )
 
+    # Guard against Int64 -> Float64 precision loss for existing >53-bit IDs in IPC column
+    if (
+        pa.types.is_int64(base_arrow_type)
+        and pa.types.is_float64(target_arrow_type)
+        and col_ref.ipc_path is not None
+    ):
+        probe_reader = temp_store.open_reader(col_ref.ipc_path)
+        for pb_idx in range(probe_reader.num_record_batches):
+            if cancel is not None:
+                cancel.raise_if_cancelled()
+            p_arr = temp_store.get_column_batch(
+                col_ref.ipc_path, pb_idx, col_ref.physical_name
+            )
+            if pa.types.is_int64(p_arr.type) and len(p_arr) > 0:
+                mm = pc.min_max(p_arr).as_py()
+                if mm is not None:
+                    lo, hi = mm.get("min"), mm.get("max")
+                    if (lo is not None and abs(int(lo)) > MAX_SAFE_FLOAT_INT) or (
+                        hi is not None and abs(int(hi)) > MAX_SAFE_FLOAT_INT
+                    ):
+                        target_arrow_type = pa.string()
+                        break
+
+    # Use pa.large_string() for string sidecars to avoid 32-bit 2 GiB Arrow offset overflow
+    if pa.types.is_string(target_arrow_type):
+        target_arrow_type = pa.large_string()
+
     physical_name = col_ref.physical_name or col_ref.col_id
     schema = pa.schema([pa.field(physical_name, target_arrow_type)])
     sidecar_path: Path = temp_store.next_path(prefix="sidecar", suffix=".arrow")
@@ -256,10 +279,21 @@ def promote_overlay_column(
                     src_col = src_col.slice(0, expected_rows)
                 if (
                     not batch_edits
-                    and src_col.type == target_arrow_type
+                    and (
+                        src_col.type == target_arrow_type
+                        or (
+                            pa.types.is_large_string(target_arrow_type)
+                            and pa.types.is_string(src_col.type)
+                        )
+                    )
                     and len(src_col) == expected_rows
                 ):
-                    arr = src_col
+                    arr = (
+                        pc.cast(src_col, pa.large_string())
+                        if pa.types.is_large_string(target_arrow_type)
+                        and pa.types.is_string(src_col.type)
+                        else src_col
+                    )
                 else:
                     values = src_col.to_pylist()
                     if len(values) < expected_rows:
@@ -308,18 +342,26 @@ def promote_oversized_columns(
         return columns, overlay
 
     updated_cols: list[ColumnRef] = []
+    created_paths: list[Path] = []
     cur_overlay = overlay
-    for col in columns:
-        if col.col_id in oversized:
-            new_col, cur_overlay = promote_overlay_column(
-                col_ref=col,
-                physical_row_count=physical_row_count,
-                overlay=cur_overlay,
-                temp_store=temp_store,
-                cancel=cancel,
-                progress=progress,
-            )
-            updated_cols.append(new_col)
-        else:
-            updated_cols.append(col)
+    try:
+        for col in columns:
+            if col.col_id in oversized:
+                new_col, cur_overlay = promote_overlay_column(
+                    col_ref=col,
+                    physical_row_count=physical_row_count,
+                    overlay=cur_overlay,
+                    temp_store=temp_store,
+                    cancel=cancel,
+                    progress=progress,
+                )
+                if new_col.ipc_path is not None and new_col.ipc_path != col.ipc_path:
+                    created_paths.append(new_col.ipc_path)
+                updated_cols.append(new_col)
+            else:
+                updated_cols.append(col)
+    except BaseException:
+        for p in created_paths:
+            temp_store.remove_file(p)
+        raise
     return tuple(updated_cols), cur_overlay

@@ -1,8 +1,8 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec for building the portable Windows `PolarsGrid` bundle.
+"""PyInstaller spec for building the portable Linux `ArpoGrid` bundle.
 
-Usage (from repository root on Windows):
-    uv run pyinstaller --noconfirm --clean packaging/windows/PolarsGrid.spec
+Usage (from repository root on Linux):
+    uv run pyinstaller --noconfirm --clean packaging/linux/ArpoGrid.spec
 """
 
 from __future__ import annotations
@@ -15,7 +15,6 @@ SPEC_DIR = Path(SPECPATH).resolve()
 REPO_ROOT = SPEC_DIR.parent.parent
 SRC_DIR = REPO_ROOT / "src"
 LOCALES_DIR = SRC_DIR / "csv_editor" / "locales"
-ICON_PATH = SPEC_DIR / "PolarsGrid.ico"
 
 datas: list[tuple[str, str]] = [
     (str(LOCALES_DIR), "csv_editor/locales"),
@@ -56,14 +55,13 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name="PolarsGrid",
+    name="ArpoGrid",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
     console=False,
     disable_windowed_traceback=False,
-    icon=str(ICON_PATH) if ICON_PATH.is_file() else None,
 )
 
 coll = COLLECT(
@@ -74,5 +72,5 @@ coll = COLLECT(
     strip=False,
     upx=False,
     upx_exclude=[],
-    name="PolarsGrid",
+    name="ArpoGrid",
 )

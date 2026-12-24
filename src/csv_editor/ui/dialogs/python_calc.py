@@ -119,6 +119,7 @@ class PythonCalcDialog(QDialog):
 
         # --- Status / Error feedback ---
         self.error_label = QLabel("", self)
+        self.error_label.setTextFormat(Qt.TextFormat.PlainText)
         self.error_label.setWordWrap(True)
         self.error_label.setStyleSheet(
             "color: #FFFFFF; background-color: #B71C1C; padding: 4px 6px; "

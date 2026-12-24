@@ -27,16 +27,16 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up uv and Python 3.11
-        uses: astral-sh/setup-uv@v4
+        uses: astral-sh/setup-uv@e4db8464a088ece1b920f60402e813ea4de65b8f # v4
         with:
           enable-cache: true
           python-version: "3.11"
 
       - name: Install dependencies
-        run: uv sync --extra dev
+        run: uv sync --frozen --extra dev
 
       - name: Run ruff linter
         run: uv run ruff check .
@@ -52,15 +52,15 @@ jobs:
       - name: Build Windows portable bundle (.zip)
         shell: pwsh
         env:
-          POLARSGRID_RELEASE_VERSION: ${{ inputs.release_version }}
-          POLARSGRID_WINDOWS_ARCH: x64
+          ARPOGRID_RELEASE_VERSION: ${{ inputs.release_version }}
+          ARPOGRID_WINDOWS_ARCH: x64
         run: ./packaging/windows/build_windows.ps1
 
       - name: Upload Windows ZIP artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: PolarsGrid-windows-x64
+          name: ArpoGrid-windows-x64
           path: |
-            dist/PolarsGrid-*.zip
-            dist/PolarsGrid-*.zip.sha256
+            dist/ArpoGrid-*.zip
+            dist/ArpoGrid-*.zip.sha256
           if-no-files-found: error

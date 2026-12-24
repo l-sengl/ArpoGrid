@@ -13,6 +13,7 @@ import codecs
 import json
 import os
 import sys
+import time
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -27,7 +28,7 @@ from csv_editor.engine.types import (
 )
 
 CONFIG_SCHEMA_VERSION: int = 1
-CONFIG_ENV_VAR: str = "POLARSGRID_CONFIG_PATH"
+CONFIG_ENV_VAR: str = "ARPOGRID_CONFIG_PATH"
 
 _VALID_MEMORY_MODES: frozenset[str] = frozenset({"eco", "auto", "turbo"})
 _VALID_NUMBER_FORMATS: frozenset[str] = frozenset(
@@ -55,11 +56,22 @@ FORBIDDEN_IMPORT_DIALECT_KEYS: frozenset[str] = frozenset(
 )
 
 
-def _is_valid_encoding(name: str) -> bool:
+def _is_text_encoding(name: str) -> bool:
+    """Return True only for text codecs (rejecting binary codecs like hex/base64/zlib/rot_13)."""
     try:
-        codecs.lookup(name)
-        return True
+        info = codecs.lookup(name)
     except LookupError:
+        return False
+    if not getattr(info, "_is_text_encoding", True):
+        return False
+    # Double-check actual str -> bytes -> str round-trip (catches rot_13 which returns str)
+    try:
+        encoded = info.encode("a")[0]
+        if not isinstance(encoded, (bytes, bytearray)):
+            return False
+        decoded = info.decode(encoded)[0]
+        return isinstance(decoded, str)
+    except (TypeError, ValueError, UnicodeError):
         return False
 
 
@@ -146,7 +158,7 @@ class UserConfig:
         raw_enc = data.get("export_encoding")
         export_encoding = (
             raw_enc.strip()
-            if isinstance(raw_enc, str) and raw_enc.strip() and _is_valid_encoding(raw_enc.strip())
+            if isinstance(raw_enc, str) and raw_enc.strip() and _is_text_encoding(raw_enc.strip())
             else defaults.export_encoding
         )
 
@@ -158,6 +170,10 @@ class UserConfig:
             and raw_quote not in ("\r", "\n")
             else defaults.export_quote_char
         )
+        if export_quote_char and export_quote_char == export_delimiter:
+            export_quote_char = (
+                defaults.export_quote_char if defaults.export_quote_char != export_delimiter else ""
+            )
 
         raw_eol = data.get("export_line_terminator")
         export_line_terminator: ConcreteLineTerminator = (
@@ -256,16 +272,16 @@ def _legacy_unix_config_path() -> Path:
     """Return the XDG / `~/.config` path used on Linux (and legacy macOS installs)."""
     xdg_home = os.environ.get("XDG_CONFIG_HOME", "").strip()
     base = Path(xdg_home) if xdg_home else (Path.home() / ".config")
-    return base / "PolarsGrid" / "config.json"
+    return base / "ArpoGrid" / "config.json"
 
 
 def default_config_path() -> Path:
-    """Return the platform-specific default path to PolarsGrid's `config.json`.
+    """Return the platform-specific default path to ArpoGrid's `config.json`.
 
-    - If environment variable `POLARSGRID_CONFIG_PATH` is set (e.g. in tests), uses that path.
-    - On Windows: `%APPDATA%\\PolarsGrid\\config.json` (fallback: `~/AppData/Roaming/...`).
-    - On macOS: `~/Library/Application Support/PolarsGrid/config.json`.
-    - On Linux: `$XDG_CONFIG_HOME/PolarsGrid/config.json` (fallback: `~/.config/...`).
+    - If environment variable `ARPOGRID_CONFIG_PATH` is set (e.g. in tests), uses that path.
+    - On Windows: `%APPDATA%\\ArpoGrid\\config.json` (fallback: `~/AppData/Roaming/...`).
+    - On macOS: `~/Library/Application Support/ArpoGrid/config.json`.
+    - On Linux: `$XDG_CONFIG_HOME/ArpoGrid/config.json` (fallback: `~/.config/...`).
     """
     override = os.environ.get(CONFIG_ENV_VAR, "").strip()
     if override:
@@ -274,10 +290,10 @@ def default_config_path() -> Path:
     if sys.platform == "win32":
         appdata = os.environ.get("APPDATA", "").strip()
         base = Path(appdata) if appdata else (Path.home() / "AppData" / "Roaming")
-        return base / "PolarsGrid" / "config.json"
+        return base / "ArpoGrid" / "config.json"
 
     if sys.platform == "darwin":
-        return Path.home() / "Library" / "Application Support" / "PolarsGrid" / "config.json"
+        return Path.home() / "Library" / "Application Support" / "ArpoGrid" / "config.json"
 
     return _legacy_unix_config_path()
 
@@ -285,9 +301,9 @@ def default_config_path() -> Path:
 def load_user_config(path: Path | None = None) -> UserConfig:
     """Load `UserConfig` from JSON fault-tolerantly (never raises on missing or corrupt files).
 
-    On macOS (`darwin`), when no explicit `path` or `POLARSGRID_CONFIG_PATH` override is set
-    and the native `~/Library/Application Support/PolarsGrid/config.json` does not exist yet,
-    falls back to reading a legacy `~/.config/PolarsGrid/config.json` (or `$XDG_CONFIG_HOME`)
+    On macOS (`darwin`), when no explicit `path` or `ARPOGRID_CONFIG_PATH` override is set
+    and the native `~/Library/Application Support/ArpoGrid/config.json` does not exist yet,
+    falls back to reading a legacy `~/.config/ArpoGrid/config.json` (or `$XDG_CONFIG_HOME`)
     if present.
     """
     target = Path(path) if path is not None else default_config_path()
@@ -298,7 +314,7 @@ def load_user_config(path: Path | None = None) -> UserConfig:
             and not os.environ.get(CONFIG_ENV_VAR, "").strip()
         ):
             legacy_candidates = [_legacy_unix_config_path()]
-            dot_config = Path.home() / ".config" / "PolarsGrid" / "config.json"
+            dot_config = Path.home() / ".config" / "ArpoGrid" / "config.json"
             if dot_config not in legacy_candidates:
                 legacy_candidates.append(dot_config)
             found_legacy = next((cand for cand in legacy_candidates if cand.is_file()), None)
@@ -332,7 +348,19 @@ def save_user_config(cfg: UserConfig, path: Path | None = None) -> Path:
                 os.fsync(fh.fileno())
             except OSError:
                 pass
-        os.replace(part_path, target)
+        if os.name == "posix":
+            try:
+                os.chmod(part_path, 0o600)
+            except OSError:
+                pass
+        for attempt in range(5):
+            try:
+                os.replace(part_path, target)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 4:
+                    raise
+                time.sleep(0.015 * (attempt + 1))
     except BaseException:
         try:
             part_path.unlink(missing_ok=True)

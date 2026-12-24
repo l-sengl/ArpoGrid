@@ -1029,6 +1029,8 @@ class SpreadsheetTableView(QTableView):
         right_col: int,
         copy_only: bool = False,
     ) -> None:
+        if self._is_read_only():
+            return
         engine = self._get_engine()
         model = self._get_virtual_model()
         if engine is None or model is None or model.snapshot is None:
@@ -1431,6 +1433,61 @@ class SpreadsheetTableView(QTableView):
             return 0, start_col
         return None
 
+    def _is_read_only(self) -> bool:
+        model = self._get_virtual_model()
+        return bool(model is not None and model.read_only)
+
+    @staticmethod
+    def _scan_ctrl_arrow_vertical(
+        engine: CsvEngine,
+        col_id: str,
+        start_row: int,
+        start_col: int,
+        n_rows: int,
+        step: int,
+        stay_filled: bool,
+        cancel: CancelToken | None = None,
+        progress: Callable[[int, str], None] = noop_progress,
+    ) -> tuple[int, int]:
+        """Pure-engine vertical `Ctrl+Arrow` scan (100% safe to run on background threads)."""
+        if step > 0:
+            pos = start_row + 4_096
+            total_span = max(1, n_rows - start_row)
+            while pos < n_rows:
+                if cancel is not None:
+                    cancel.raise_if_cancelled()
+                take = min(65_536, n_rows - pos)
+                vals = engine.fetch_page(pos, take, [col_id])[col_id]
+                for offset, v in enumerate(vals):
+                    is_f = SpreadsheetTableView._is_cell_filled(v)
+                    if stay_filled and not is_f:
+                        return pos + offset - 1, start_col
+                    if not stay_filled and is_f:
+                        return pos + offset, start_col
+                pos += take
+                pct = min(99, int(((pos - start_row) * 100) // total_span))
+                progress(pct, t("table.jump_end_progress", pct=pct))
+            return n_rows - 1, start_col
+
+        pos = start_row - 4_096 + 1
+        total_span = max(1, start_row)
+        while pos > 0:
+            if cancel is not None:
+                cancel.raise_if_cancelled()
+            take = min(65_536, pos)
+            chunk_start = pos - take
+            vals = engine.fetch_page(chunk_start, take, [col_id])[col_id]
+            for idx in range(len(vals) - 1, -1, -1):
+                is_f = SpreadsheetTableView._is_cell_filled(vals[idx])
+                if stay_filled and not is_f:
+                    return chunk_start + idx + 1, start_col
+                if not stay_filled and is_f:
+                    return chunk_start + idx, start_col
+            pos = chunk_start
+            pct = min(99, int(((start_row - pos) * 100) // total_span))
+            progress(pct, t("table.jump_start_progress", pct=pct))
+        return 0, start_col
+
     def _calc_ctrl_arrow_target(
         self,
         start_row: int,
@@ -1454,48 +1511,15 @@ class SpreadsheetTableView(QTableView):
         n_rows = snap.visible_rows
         col_id = snap.columns[start_col].col_id
         step = 1 if dr > 0 else -1
-
         if step > 0:
             pair = engine.fetch_page(start_row, 2, [col_id])[col_id]
             stay_filled = self._is_cell_filled(pair[0]) and self._is_cell_filled(pair[1])
-            pos = start_row + 4_096
-            total_span = max(1, n_rows - start_row)
-            while pos < n_rows:
-                if cancel is not None:
-                    cancel.raise_if_cancelled()
-                take = min(65_536, n_rows - pos)
-                vals = engine.fetch_page(pos, take, [col_id])[col_id]
-                for offset, v in enumerate(vals):
-                    is_f = self._is_cell_filled(v)
-                    if stay_filled and not is_f:
-                        return pos + offset - 1, start_col
-                    if not stay_filled and is_f:
-                        return pos + offset, start_col
-                pos += take
-                pct = min(99, int(((pos - start_row) * 100) // total_span))
-                progress(pct, t("table.jump_end_progress", pct=pct))
-            return n_rows - 1, start_col
-
-        pair = engine.fetch_page(start_row - 1, 2, [col_id])[col_id]
-        stay_filled = self._is_cell_filled(pair[-1]) and self._is_cell_filled(pair[-2])
-        pos = start_row - 4_096 + 1
-        total_span = max(1, start_row)
-        while pos > 0:
-            if cancel is not None:
-                cancel.raise_if_cancelled()
-            take = min(65_536, pos)
-            chunk_start = pos - take
-            vals = engine.fetch_page(chunk_start, take, [col_id])[col_id]
-            for idx in range(len(vals) - 1, -1, -1):
-                is_f = self._is_cell_filled(vals[idx])
-                if stay_filled and not is_f:
-                    return chunk_start + idx + 1, start_col
-                if not stay_filled and is_f:
-                    return chunk_start + idx, start_col
-            pos = chunk_start
-            pct = min(99, int(((start_row - pos) * 100) // total_span))
-            progress(pct, t("table.jump_start_progress", pct=pct))
-        return 0, start_col
+        else:
+            pair = engine.fetch_page(start_row - 1, 2, [col_id])[col_id]
+            stay_filled = self._is_cell_filled(pair[-1]) and self._is_cell_filled(pair[-2])
+        return self._scan_ctrl_arrow_vertical(
+            engine, col_id, start_row, start_col, n_rows, step, stay_filled, cancel, progress
+        )
 
     def _navigate_to_cell(
         self,
@@ -1664,16 +1688,50 @@ class SpreadsheetTableView(QTableView):
                             )
                             self._navigate_to_cell(tgt_r, tgt_c, extend_selection=has_shift)
                         else:
-                            self._task_runner(
-                                t("table.jump_end_title"),
-                                t("table.jump_end_init"),
-                                lambda cancel, prog: self._calc_ctrl_arrow_target(
-                                    cur_row, cur_col, dr, dc, cancel=cancel, progress=prog
-                                ),
-                                lambda res: self._navigate_to_cell(
-                                    res[0], res[1], extend_selection=has_shift
-                                ),
-                            )
+                            # Capture all Qt/model state on main thread before spawning worker
+                            engine_bg = self._get_engine()
+                            snap_bg = model.snapshot
+                            if (
+                                engine_bg is not None
+                                and snap_bg is not None
+                                and 0 <= cur_col < len(snap_bg.columns)
+                                and dr != 0
+                            ):
+                                col_id_bg = snap_bg.columns[cur_col].col_id
+                                n_rows_bg = snap_bg.visible_rows
+                                step_bg = 1 if dr > 0 else -1
+                                if step_bg > 0:
+                                    pair_bg = engine_bg.fetch_page(cur_row, 2, [col_id_bg])[
+                                        col_id_bg
+                                    ]
+                                    stay_bg = self._is_cell_filled(
+                                        pair_bg[0]
+                                    ) and self._is_cell_filled(pair_bg[1])
+                                else:
+                                    pair_bg = engine_bg.fetch_page(cur_row - 1, 2, [col_id_bg])[
+                                        col_id_bg
+                                    ]
+                                    stay_bg = self._is_cell_filled(
+                                        pair_bg[-1]
+                                    ) and self._is_cell_filled(pair_bg[-2])
+                                self._task_runner(
+                                    t("table.jump_end_title"),
+                                    t("table.jump_end_init"),
+                                    lambda cancel, prog: self._scan_ctrl_arrow_vertical(
+                                        engine_bg,
+                                        col_id_bg,
+                                        cur_row,
+                                        cur_col,
+                                        n_rows_bg,
+                                        step_bg,
+                                        stay_bg,
+                                        cancel=cancel,
+                                        progress=prog,
+                                    ),
+                                    lambda res: self._navigate_to_cell(
+                                        res[0], res[1], extend_selection=has_shift
+                                    ),
+                                )
                         event.accept()
                         return
                     if not has_shift:
@@ -1823,6 +1881,8 @@ class SpreadsheetTableView(QTableView):
 
     def fill_selection_with_value(self, value: str) -> None:
         """Write `value` into all selected cells (single Undo step for rectangular ranges)."""
+        if self._is_read_only():
+            return
         engine = self._get_engine()
         model = self._get_virtual_model()
         if engine is None or model is None or model.snapshot is None:
@@ -1855,14 +1915,20 @@ class SpreadsheetTableView(QTableView):
                     return
                 row_slice = slice(top, bottom + 1)
                 est_cells = (bottom - top + 1) * len(col_ids)
-                self._execute_engine_op(
-                    title=t("table.fill_selection_title"),
-                    message=t("table.fill_selection_msg", count=est_cells),
-                    estimated_cells=est_cells,
-                    fn=lambda cancel, progress: engine.fill_selection(
-                        row_slice, col_ids, value, cancel=cancel, progress=progress
-                    ),
-                )
+                if self._task_runner is None or est_cells < ASYNC_CELL_THRESHOLD:
+                    new_snap = engine.fill_selection(
+                        row_slice, col_ids, value, cancel=CancelToken(), progress=noop_progress
+                    )
+                    model.apply_snapshot_with_fill_patch(new_snap, row_slice, col_ids, value)
+                else:
+                    self._execute_engine_op(
+                        title=t("table.fill_selection_title"),
+                        message=t("table.fill_selection_msg", count=est_cells),
+                        estimated_cells=est_cells,
+                        fn=lambda cancel, progress: engine.fill_selection(
+                            row_slice, col_ids, value, cancel=cancel, progress=progress
+                        ),
+                    )
                 return
 
             # Non-empty rectangular fill extending into phantom rows/columns
@@ -1954,7 +2020,17 @@ class SpreadsheetTableView(QTableView):
             return False
 
         row_count = bottom - top + 1
-        if row_count > COPY_ROW_WARNING_THRESHOLD:
+        est_cells = row_count * len(col_indices)
+        max_copy_cells = 2_000_000
+        if est_cells > max_copy_cells:
+            QMessageBox.warning(
+                self,
+                t("table.copy_too_large_title"),
+                t("table.copy_too_large_msg", cells=est_cells, limit=max_copy_cells),
+            )
+            return False
+
+        if row_count > COPY_ROW_WARNING_THRESHOLD or est_cells > 250_000:
             reply = QMessageBox.question(
                 self,
                 t("table.copy_many_title"),
@@ -1966,41 +2042,67 @@ class SpreadsheetTableView(QTableView):
                 return False
 
         col_ids = [snap.columns[c].col_id for c in col_indices]
-        buf = io.StringIO(newline="")
-        writer = csv.writer(
-            buf,
-            delimiter="\t",
-            quotechar='"',
-            quoting=csv.QUOTE_MINIMAL,
-            lineterminator="\n",
-        )
 
-        # Fetch in bounded chunks so copying never loads excessive data at once
-        chunk_size = 8_192
-        cur_row = top
-        while cur_row <= bottom:
-            take = min(chunk_size, bottom - cur_row + 1)
-            page = engine.fetch_page(cur_row, take, col_ids=col_ids)
-            ordered = [page[cid] for cid in col_ids]
-            actual = len(ordered[0]) if ordered else 0
-            for i in range(actual):
-                writer.writerow(
-                    [
-                        "" if col_vals[i] is None else (
-                            col_vals[i] if isinstance(col_vals[i], str) else str(col_vals[i])
-                        )
-                        for col_vals in ordered
-                    ]
-                )
-            cur_row += take
+        def _build_tsv(
+            cancel: CancelToken | None = None,
+            progress: Callable[[int, str], None] = noop_progress,
+        ) -> str:
+            buf = io.StringIO(newline="")
+            writer = csv.writer(
+                buf,
+                delimiter="\t",
+                quotechar='"',
+                quoting=csv.QUOTE_MINIMAL,
+                lineterminator="\n",
+            )
+            chunk_size = 8_192
+            cur_row = top
+            written = 0
+            while cur_row <= bottom:
+                if cancel is not None:
+                    cancel.raise_if_cancelled()
+                take = min(chunk_size, bottom - cur_row + 1)
+                page = engine.fetch_page(cur_row, take, col_ids=col_ids)
+                ordered = [page[cid] for cid in col_ids]
+                actual = len(ordered[0]) if ordered else 0
+                for i in range(actual):
+                    writer.writerow(
+                        [
+                            ""
+                            if col_vals[i] is None
+                            else (
+                                col_vals[i] if isinstance(col_vals[i], str) else str(col_vals[i])
+                            )
+                            for col_vals in ordered
+                        ]
+                    )
+                cur_row += take
+                written += actual
+                pct = min(99, int((written * 100) // max(row_count, 1)))
+                progress(pct, t("table.copy_async_msg", count=row_count))
+            return buf.getvalue()
 
-        clipboard = QApplication.clipboard()
-        if clipboard is not None:
-            clipboard.setText(buf.getvalue())
+        def _set_clip(text: str) -> None:
+            clipboard = QApplication.clipboard()
+            if clipboard is not None:
+                clipboard.setText(text)
+
+        if est_cells > 50_000 and self._task_runner is not None:
+            self._task_runner(
+                t("table.copy_async_title"),
+                t("table.copy_async_msg", count=row_count),
+                lambda cancel, progress: _build_tsv(cancel=cancel, progress=progress),
+                lambda text: _set_clip(str(text)),
+            )
+            return True
+
+        _set_clip(_build_tsv())
         return True
 
     def cut_selection(self) -> bool:
         """Copy selection as RFC-4180 TSV and clear the selected cells."""
+        if self._is_read_only():
+            return False
         if not self.copy_selection():
             return False
         self.clear_selection()
@@ -2008,6 +2110,8 @@ class SpreadsheetTableView(QTableView):
 
     def paste_from_clipboard(self) -> bool:
         """Paste RFC-4180 TSV text from clipboard starting at the current cell."""
+        if self._is_read_only():
+            return False
         clipboard = QApplication.clipboard()
         if clipboard is None:
             return False
@@ -2016,6 +2120,8 @@ class SpreadsheetTableView(QTableView):
 
     def paste_tsv(self, tsv_text: str) -> bool:
         """Paste RFC-4180 TSV text at the current index (auto-growing rows past EOF)."""
+        if self._is_read_only():
+            return False
         engine = self._get_engine()
         model = self._get_virtual_model()
         if engine is None or model is None or model.snapshot is None or not tsv_text:
@@ -2024,6 +2130,10 @@ class SpreadsheetTableView(QTableView):
         cur = self.currentIndex()
         start_row = cur.row() if cur.isValid() else 0
         start_col = cur.column() if cur.isValid() else 0
+        snap = model.snapshot
+        visible_targets = [
+            c for c in range(start_col, len(snap.columns)) if not self.isColumnHidden(c)
+        ]
 
         est_cells = tsv_text.count("\t") + tsv_text.count("\n") + 1
         self._execute_engine_op(
@@ -2031,7 +2141,12 @@ class SpreadsheetTableView(QTableView):
             message=t("table.paste_tsv_msg"),
             estimated_cells=est_cells,
             fn=lambda cancel, progress: engine.paste_tsv_block(
-                start_row, start_col, tsv_text, cancel=cancel, progress=progress
+                start_row,
+                start_col,
+                tsv_text,
+                cancel=cancel,
+                progress=progress,
+                target_col_indices=visible_targets if self._hidden_columns else None,
             ),
         )
         return True
@@ -2129,42 +2244,43 @@ class SpreadsheetTableView(QTableView):
         act_sort_desc = menu.addAction(t("table.menu_sort_desc"))
         act_sort_desc.setEnabled(not is_phantom)
         callbacks[act_sort_desc] = lambda: self.sort_direction_requested.emit(col_idx, True)
+        is_ro = self._is_read_only()
         act_mojibake = menu.addAction(t("table.menu_mojibake"))
-        act_mojibake.setEnabled(not is_phantom)
+        act_mojibake.setEnabled(not is_phantom and not is_ro)
         callbacks[act_mojibake] = lambda: self.mojibake_requested.emit(col_idx)
         act_col_type = menu.addAction(t("table.menu_col_type"))
-        act_col_type.setEnabled(not is_phantom)
+        act_col_type.setEnabled(not is_phantom and not is_ro)
         callbacks[act_col_type] = lambda: self.column_type_requested.emit(col_idx)
         act_date_fmt = menu.addAction(t("table.menu_date_fmt"))
-        act_date_fmt.setEnabled(not is_phantom)
+        act_date_fmt.setEnabled(not is_phantom and not is_ro)
         callbacks[act_date_fmt] = lambda: self.date_format_requested.emit(col_idx)
         menu.addSeparator()
 
-        if not is_phantom:
+        if not is_phantom and not is_ro:
             self._add_duplicate_and_move_submenus(menu, col_idx, callbacks)
             menu.addSeparator()
 
         act_rename = menu.addAction(t("table.menu_rename_col"))
-        act_rename.setEnabled(not is_phantom)
+        act_rename.setEnabled(not is_phantom and not is_ro)
         callbacks[act_rename] = lambda: self.rename_column_interactive(col_idx)
         act_insert_left = menu.addAction(t("table.menu_insert_col_left"))
-        act_insert_left.setEnabled(not is_phantom)
+        act_insert_left.setEnabled(not is_phantom and not is_ro)
         callbacks[act_insert_left] = lambda: self.insert_column_interactive(col_idx)
         act_insert_right = menu.addAction(t("table.menu_insert_col_right"))
-        act_insert_right.setEnabled(not is_phantom)
+        act_insert_right.setEnabled(not is_phantom and not is_ro)
         callbacks[act_insert_right] = lambda: self.insert_column_interactive(col_idx + 1)
         menu.addSeparator()
 
         act_clear = menu.addAction(t("table.menu_clear_contents"))
-        act_clear.setEnabled(not is_phantom)
+        act_clear.setEnabled(not is_phantom and not is_ro)
         callbacks[act_clear] = self.clear_selection
-        if not is_phantom:
+        if not is_phantom and not is_ro:
             self._add_delete_cell_submenu(menu, callbacks, fallback_col=col_idx)
         act_del_row = menu.addAction(t("table.menu_delete_row"))
-        act_del_row.setEnabled(not is_phantom)
+        act_del_row.setEnabled(not is_phantom and not is_ro)
         callbacks[act_del_row] = self.delete_selected_rows
         act_delete = menu.addAction(t("table.menu_delete_col"))
-        act_delete.setEnabled(not is_phantom)
+        act_delete.setEnabled(not is_phantom and not is_ro)
         callbacks[act_delete] = lambda: self.delete_column_at(col_idx)
         menu.addSeparator()
 
@@ -2195,41 +2311,43 @@ class SpreadsheetTableView(QTableView):
         is_phantom_row = self._is_phantom_row(row_idx)
         is_phantom_cell = is_phantom_col or is_phantom_row
 
+        is_ro = self._is_read_only()
         act_copy = menu.addAction(t("table.menu_copy_shortcut"))
         act_copy.setEnabled(not is_phantom_cell)
         callbacks[act_copy] = self.copy_selection
         act_cut = menu.addAction(t("table.menu_cut_shortcut"))
-        act_cut.setEnabled(not is_phantom_cell)
+        act_cut.setEnabled(not is_phantom_cell and not is_ro)
         callbacks[act_cut] = self.cut_selection
         act_paste = menu.addAction(t("table.menu_paste_shortcut"))
+        act_paste.setEnabled(not is_ro)
         callbacks[act_paste] = self.paste_from_clipboard
         menu.addSeparator()
 
-        if not is_phantom_col:
+        if not is_phantom_col and not is_ro:
             self._add_duplicate_and_move_submenus(menu, col_idx, callbacks)
             menu.addSeparator()
 
         act_clear = menu.addAction(t("table.menu_clear_contents_shortcut"))
-        act_clear.setEnabled(not is_phantom_cell)
+        act_clear.setEnabled(not is_phantom_cell and not is_ro)
         callbacks[act_clear] = self.clear_selection
-        if not is_phantom_cell:
+        if not is_phantom_cell and not is_ro:
             self._add_delete_cell_submenu(
                 menu, callbacks, fallback_row=row_idx, fallback_col=col_idx
             )
         act_del_row = menu.addAction(t("table.menu_delete_row"))
-        act_del_row.setEnabled(not is_phantom_row)
+        act_del_row.setEnabled(not is_phantom_row and not is_ro)
         callbacks[act_del_row] = lambda: self.delete_selected_rows(fallback_row=row_idx)
         act_del_col = menu.addAction(t("table.menu_delete_col"))
-        act_del_col.setEnabled(not is_phantom_col)
+        act_del_col.setEnabled(not is_phantom_col and not is_ro)
         callbacks[act_del_col] = lambda: self.delete_column_at(col_idx)
 
         menu.addSeparator()
         repair_sub = menu.addMenu(t("table.menu_repair_structure"))
         act_collapse = repair_sub.addAction(t("table.menu_collapse_overlong"))
-        act_collapse.setEnabled(not is_phantom_cell)
+        act_collapse.setEnabled(not is_phantom_cell and not is_ro)
         callbacks[act_collapse] = lambda: self.collapse_overlong_requested.emit(row_idx, col_idx)
         act_merge_nl = repair_sub.addAction(t("table.menu_merge_newline_row"))
-        act_merge_nl.setEnabled(not is_phantom_cell)
+        act_merge_nl.setEnabled(not is_phantom_cell and not is_ro)
         callbacks[act_merge_nl] = lambda: self.merge_newline_row_requested.emit(row_idx, col_idx)
 
         return menu, callbacks
@@ -2305,6 +2423,8 @@ class SpreadsheetTableView(QTableView):
         self, col_idx: int, direction: str | None = None
     ) -> None:
         """Duplicate column `col_idx` in O(1) (`right`, `left`, `end`, `start`)."""
+        if self._is_read_only():
+            return
         model = self._get_virtual_model()
         engine = self._get_engine()
         if model is None or engine is None or model.snapshot is None:
@@ -2334,6 +2454,8 @@ class SpreadsheetTableView(QTableView):
         self, col_idx: int, direction: str | None = None
     ) -> None:
         """Move column `col_idx` in O(1) (`right`, `left`, `end`, `start`)."""
+        if self._is_read_only():
+            return
         model = self._get_virtual_model()
         engine = self._get_engine()
         if model is None or engine is None or model.snapshot is None:
@@ -2367,6 +2489,8 @@ class SpreadsheetTableView(QTableView):
         fallback_col: int | None = None,
     ) -> None:
         """Delete selected cells and shift neighboring cells (`up`, `down`, `left`, `right`)."""
+        if self._is_read_only():
+            return
         engine = self._get_engine()
         model = self._get_virtual_model()
         if engine is None or model is None or model.snapshot is None:
@@ -2387,6 +2511,24 @@ class SpreadsheetTableView(QTableView):
             bottom = max(r.bottom() for r in ranges)
             left = min(r.left() for r in ranges)
             right = max(r.right() for r in ranges)
+            if len(ranges) > 1:
+                # Never collapse disjoint selections into a bounding box deleting unselected cells
+                covered_cells: set[tuple[int, int]] = set()
+                bbox_area = (bottom - top + 1) * (right - left + 1)
+                is_contiguous = False
+                if bbox_area <= 50_000:
+                    for rng in ranges:
+                        for rr in range(rng.top(), rng.bottom() + 1):
+                            for cc in range(rng.left(), rng.right() + 1):
+                                covered_cells.add((rr, cc))
+                    is_contiguous = len(covered_cells) == bbox_area
+                if not is_contiguous:
+                    QMessageBox.information(
+                        self,
+                        t("table.disjoint_delete_cells_title"),
+                        t("table.disjoint_delete_cells_msg"),
+                    )
+                    return
         elif fallback_row is not None and fallback_col is not None:
             top = bottom = fallback_row
             left = right = fallback_col
@@ -2431,6 +2573,8 @@ class SpreadsheetTableView(QTableView):
         )
 
     def rename_column_interactive(self, col_idx: int) -> None:
+        if self._is_read_only():
+            return
         model = self._get_virtual_model()
         engine = self._get_engine()
         if model is None or engine is None or model.snapshot is None:
@@ -2449,6 +2593,8 @@ class SpreadsheetTableView(QTableView):
             self._apply_snapshot_to_model(snap)
 
     def insert_column_interactive(self, at_idx: int) -> None:
+        if self._is_read_only():
+            return
         model = self._get_virtual_model()
         engine = self._get_engine()
         if model is None or engine is None or model.snapshot is None:
@@ -2465,6 +2611,8 @@ class SpreadsheetTableView(QTableView):
             self._apply_snapshot_to_model(snap)
 
     def delete_column_at(self, col_idx: int) -> None:
+        if self._is_read_only():
+            return
         model = self._get_virtual_model()
         engine = self._get_engine()
         if model is None or engine is None or model.snapshot is None:
@@ -2498,17 +2646,18 @@ class SpreadsheetTableView(QTableView):
         menu = QMenu(self)
         callbacks: dict[QAction, Callable[[], None]] = {}
 
+        is_ro = self._is_read_only()
         act_insert_above = menu.addAction(t("table.menu_insert_rows_above"))
-        act_insert_above.setEnabled(not is_phantom)
+        act_insert_above.setEnabled(not is_phantom and not is_ro)
         callbacks[act_insert_above] = lambda: self.insert_rows_interactive(row_idx)
 
         act_insert_below = menu.addAction(t("table.menu_insert_rows_below"))
-        act_insert_below.setEnabled(not is_phantom)
+        act_insert_below.setEnabled(not is_phantom and not is_ro)
         callbacks[act_insert_below] = lambda: self.insert_rows_interactive(row_idx + 1)
 
         menu.addSeparator()
         act_delete = menu.addAction(t("table.menu_delete_selected_rows"))
-        act_delete.setEnabled(not is_phantom)
+        act_delete.setEnabled(not is_phantom and not is_ro)
         callbacks[act_delete] = lambda: self.delete_selected_rows(fallback_row=row_idx)
         return menu, callbacks
 
@@ -2526,6 +2675,8 @@ class SpreadsheetTableView(QTableView):
             callbacks[chosen]()
 
     def insert_rows_interactive(self, at_row: int) -> None:
+        if self._is_read_only():
+            return
         engine = self._get_engine()
         if engine is None:
             return
@@ -2543,6 +2694,8 @@ class SpreadsheetTableView(QTableView):
 
     def insert_rows_above_selection(self) -> None:
         """Insert N empty rows above the topmost selected row (N = selected row count, Ctrl++)."""
+        if self._is_read_only():
+            return
         engine = self._get_engine()
         model = self._get_virtual_model()
         if engine is None or model is None or model.snapshot is None:
@@ -2569,6 +2722,8 @@ class SpreadsheetTableView(QTableView):
 
     def fill_down_selection(self) -> None:
         """LibreOffice Calc Ctrl+D: fill top row of selection down (or copy row above if 1 row)."""
+        if self._is_read_only():
+            return
         engine = self._get_engine()
         model = self._get_virtual_model()
         if engine is None or model is None or model.snapshot is None:
@@ -2617,6 +2772,8 @@ class SpreadsheetTableView(QTableView):
 
     def fill_right_selection(self) -> None:
         """LibreOffice Calc Ctrl+R: fill leftmost column right (or copy column left if 1 col)."""
+        if self._is_read_only():
+            return
         engine = self._get_engine()
         model = self._get_virtual_model()
         if engine is None or model is None or model.snapshot is None:
@@ -2711,6 +2868,8 @@ class SpreadsheetTableView(QTableView):
         return True
 
     def delete_selected_rows(self, fallback_row: int | None = None) -> None:
+        if self._is_read_only():
+            return
         engine = self._get_engine()
         model = self._get_virtual_model()
         if engine is None or model is None or model.snapshot is None:

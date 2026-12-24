@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import shlex
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
@@ -24,8 +26,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from csv_editor.engine.recipe import Recipe, RecipeStep, format_recipe_as_prompt
+from csv_editor.engine.recipe import (
+    Recipe,
+    RecipeStep,
+    format_recipe_as_prompt,
+    sanitize_recipe_filename,
+)
 from csv_editor.i18n import t
+from csv_editor.ui._text_safety import escape_html, safe_plain_dialog_text
 
 
 class RecipeCodeWarningDialog(QDialog):
@@ -44,11 +52,12 @@ class RecipeCodeWarningDialog(QDialog):
         banner = QLabel(
             t(
                 "dialogs.recipe_security.warning_banner",
-                name=recipe.name,
+                name=escape_html(recipe.name),
                 count=len(recipe.code_steps()),
             ),
             self,
         )
+        banner.setTextFormat(Qt.TextFormat.RichText)
         banner.setWordWrap(True)
         banner.setStyleSheet(
             "QLabel { background-color: #FFF3CD; color: #5C3D00; "
@@ -57,6 +66,7 @@ class RecipeCodeWarningDialog(QDialog):
         root.addWidget(banner)
 
         intro = QLabel(t("dialogs.recipe_security.intro"), self)
+        intro.setTextFormat(Qt.TextFormat.PlainText)
         intro.setWordWrap(True)
         root.addWidget(intro)
 
@@ -67,6 +77,7 @@ class RecipeCodeWarningDialog(QDialog):
         root.addWidget(self.code_preview, 1)
 
         note = QLabel(t("dialogs.recipe_security.sandbox_note"), self)
+        note.setTextFormat(Qt.TextFormat.PlainText)
         note.setWordWrap(True)
         note.setStyleSheet("QLabel { color: palette(mid); font-size: 11px; }")
         root.addWidget(note)
@@ -145,10 +156,13 @@ class RecipePanelDialog(QDialog):
         self,
         recipe: Recipe,
         parent: QWidget | None = None,
+        *,
+        is_external: bool = False,
     ) -> None:
         super().__init__(parent)
         self._base_recipe = recipe
         self._steps: list[RecipeStep] = list(recipe.steps)
+        self._is_external_template = bool(is_external)
 
         self.setWindowTitle(t("dialogs.recipe_panel.title"))
         self.resize(960, 660)
@@ -174,10 +188,12 @@ class RecipePanelDialog(QDialog):
 
         # Import / Export summary line
         self.io_summary_label = QLabel("", self)
+        self.io_summary_label.setTextFormat(Qt.TextFormat.RichText)
         root.addWidget(self.io_summary_label)
 
         # Security notice banner when recipe contains Python/Polars expressions
         self.code_warning_label = QLabel("", self)
+        self.code_warning_label.setTextFormat(Qt.TextFormat.PlainText)
         self.code_warning_label.setWordWrap(True)
         self.code_warning_label.setStyleSheet(
             "QLabel { background-color: #FFF3CD; color: #5C3D00; "
@@ -283,8 +299,8 @@ class RecipePanelDialog(QDialog):
             self.io_summary_label.setText(
                 t(
                     "dialogs.recipe_panel.io_summary",
-                    imp=imp_desc,
-                    exp=exp_desc,
+                    imp=escape_html(imp_desc),
+                    exp=escape_html(exp_desc),
                     steps=len(self._steps),
                 )
             )
@@ -328,9 +344,14 @@ class RecipePanelDialog(QDialog):
         )
 
     def _build_cli_command(self, recipe: Recipe) -> str:
-        safe_name = recipe.name.replace('"', "").replace(" ", "_")
-        cmd = f'csv-editor run "{safe_name}.csvrecipe.json" --input input.csv --output output.csv'
-        if recipe.contains_code_steps():
+        safe_name = sanitize_recipe_filename(recipe.name)
+        filename = f"{safe_name}.csvrecipe.json"
+        if os.name == "nt":
+            quoted = "'" + filename.replace("'", "''") + "'"
+        else:
+            quoted = shlex.quote(filename)
+        cmd = f"csv-editor run {quoted} --input input.csv --output output.csv"
+        if recipe.contains_code_steps() and not self._is_external_template:
             cmd += " --allow-code"
         return cmd
 
@@ -358,7 +379,8 @@ class RecipePanelDialog(QDialog):
             cb.setText(self.spec_preview.toPlainText())
 
     def _on_save_template(self) -> None:
-        default_name = f"{self.build_recipe().name.replace(' ', '_')}.csvrecipe.json"
+        safe_stem = sanitize_recipe_filename(self.build_recipe().name)
+        default_name = f"{safe_stem}.csvrecipe.json"
         filename, _ = QFileDialog.getSaveFileName(
             self,
             t("dialogs.recipe_panel.save_dialog_title"),
@@ -374,7 +396,9 @@ class RecipePanelDialog(QDialog):
         QMessageBox.information(
             self,
             t("dialogs.recipe_panel.saved_title"),
-            t("dialogs.recipe_panel.saved_msg", path=path, name=path.name),
+            safe_plain_dialog_text(
+                t("dialogs.recipe_panel.saved_msg", path=path, name=path.name)
+            ),
         )
 
     def _on_load_template(self) -> None:
@@ -392,17 +416,30 @@ class RecipePanelDialog(QDialog):
             QMessageBox.critical(
                 self,
                 t("dialogs.recipe_panel.load_error_title"),
-                t("dialogs.recipe_panel.load_error_msg", error=exc),
+                safe_plain_dialog_text(
+                    t("dialogs.recipe_panel.load_error_msg", error=exc)
+                ),
             )
             return
         self._base_recipe = loaded
         self._steps = list(loaded.steps)
+        self._is_external_template = True
         self.name_edit.setText(loaded.name)
         self._populate_steps()
         self._refresh_previews()
 
     def _on_csv_dropped(self, input_path: Path) -> None:
         default_out = input_path.with_name(f"{input_path.stem}_processed.csv")
+        if default_out.exists():
+            reply = QMessageBox.question(
+                self,
+                t("dialogs.export.overwrite_title"),
+                safe_plain_dialog_text(t("dialogs.export.overwrite_msg", name=default_out.name)),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
         self.run_recipe_requested.emit(self.build_recipe(), input_path, default_out)
 
     def _on_run_on_csv(self) -> None:

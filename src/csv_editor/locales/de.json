@@ -156,7 +156,7 @@
       "recipe_panel": "Rezept && Automatisierung...",
       "settings": "Standard-Konfiguration...",
       "settings_tooltip": "Persistente Nutzer-Standards für Import, Export, Ansicht und Werkzeuge verwalten",
-      "about": "Über PolarsGrid..."
+      "about": "Über ArpoGrid..."
     }
   },
   "toolbar": {
@@ -291,6 +291,12 @@
     "fill_selection_msg": "Fülle {count:,} Zellen...",
     "copy_many_title": "Viele Zeilen kopieren",
     "copy_many_msg": "Wirklich {count:,} Zeilen in die Zwischenablage kopieren?",
+    "copy_too_large_title": "Auswahl zu groß für die Zwischenablage",
+    "copy_too_large_msg": "Die Auswahl enthält {cells:,} Zellen (Maximum: {limit:,}). Bitte nutzen Sie stattdessen „Exportieren“.",
+    "copy_async_title": "In Zwischenablage kopieren",
+    "copy_async_msg": "Erstelle TSV-Daten für {count:,} Zeilen...",
+    "disjoint_delete_cells_title": "Mehrfachauswahl nicht unterstützt",
+    "disjoint_delete_cells_msg": "„Zellen löschen & verschieben“ unterstützt nur einen einzelnen zusammenhängenden Zellbereich.",
     "paste_tsv_title": "Einfügen (TSV)",
     "paste_tsv_msg": "Füge Daten aus der Zwischenablage ein...",
     "dir_right": "Nach rechts",
@@ -378,7 +384,9 @@
       "save_all_rows": "Alle Zeilen speichern",
       "save_filtered_only": "Nur gefilterte Zeilen speichern",
       "target_locked_title": "Zieldatei gesperrt",
-      "target_locked_msg": "Die Datei ‚{name}‘ wird aktuell von {owner} auf {host}{pid_part} bearbeitet.\n\nMöchten Sie sie trotzdem überschreiben?"
+      "target_locked_msg": "Die Datei ‚{name}‘ wird aktuell von {owner} auf {host}{pid_part} bearbeitet.\n\nMöchten Sie sie trotzdem überschreiben?",
+      "lossy_save_title": "Originaldatei überschreiben?",
+      "lossy_save_msg": "Beim Einlesen von ‚{name}‘ wurden Zeilen übersprungen oder Daten-Integritätswarnungen festgestellt ({reasons}).\n\nEin direktes Überschreiben würde diese Originaldaten entfernen. Möchten Sie stattdessen unter neuem Namen speichern?"
     },
     "turbo_memory": {
       "title": "Turbo-Speichermodus",
@@ -408,8 +416,8 @@
       "msg": "{error}\n\nCrash-Log: {log_path}\n\n{traceback}"
     },
     "about": {
-      "title": "Über PolarsGrid",
-      "msg": "PolarsGrid {version}\n\nHigh-Performance CSV- & Tabellen-Editor für 1M–10M+ Zeilen (Python, PySide6, Polars, PyArrow)."
+      "title": "Über ArpoGrid",
+      "msg": "ArpoGrid {version}\n\nHigh-Performance CSV- & Tabellen-Editor für 1M–10M+ Zeilen (Python, PySide6, Polars, PyArrow)."
     },
     "import_wizard": {
       "title": "CSV-Import-Assistent — {name}",
@@ -471,6 +479,10 @@
       "eol": "Zeilenende:",
       "include_header": "Spaltenköpfe einschließen",
       "only_visible": "Nur sichtbare (gefilterte) Zeilen exportieren",
+      "sanitize_formulas": "Formel-Präfixe (=, +, -, @) beim Export mit ' neutralisieren (Excel-Schutz)",
+      "sanitize_formulas_tooltip": "Optionaler Schutz gegen CSV-/Excel-Formel-Injection. Standardmäßig deaktiviert für 100 % unveränderte Rohdaten.",
+      "overwrite_title": "Zieldatei überschreiben?",
+      "overwrite_msg": "Die Datei ‚{name}‘ existiert bereits.\nMöchten Sie sie wirklich überschreiben?",
       "save_default_tooltip": "Speichert Trennzeichen, Encoding, Texttrenner, Zeilenende und Spaltenkopf-Option als Standard für neue Exporte.",
       "save_default_done": "Export-Standards gespeichert",
       "export_btn": "Exportieren",
@@ -707,7 +719,7 @@
       "title": "Sicherheitswarnung: Rezept enthält ausführbaren Code",
       "warning_banner": "<b>Achtung:</b> Das Rezept „{name}“ enthält {count} Schritt(e) mit ausführbaren Python-/Polars-Ausdrücken. Führen Sie solche Rezepte nur aus vertrauenswürdigen Quellen aus!",
       "intro": "Folgende Ausdrücke werden bei der Ausführung ausgewertet:",
-      "sandbox_note": "Hinweis: Gefährliche Python-Builtins (wie __import__, open, eval, exec) sind standardmäßig deaktiviert. Dies dient der Härtung, ersetzt aber keine vollständige VM-Sandbox – prüfen Sie fremde Rezepte vor dem Ausführen.",
+      "sandbox_note": "Sicherheitshinweis (Vertrauensgrenze = Ihre Freigabe): Python-/Polars-Ausdrücke laufen mit eingeschränkten Allowlist-Proxies und AST-Prüfung, aber innerhalb desselben Prozesses (keine VM-Sandbox). Führen Sie fremde Rezepte nur aus, wenn Sie dem angezeigten Code vollständig vertrauen.",
       "confirm_run": "Vertrauen && ausführen"
     },
     "settings": {

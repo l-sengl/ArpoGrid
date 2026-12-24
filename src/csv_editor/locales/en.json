@@ -156,7 +156,7 @@
       "recipe_panel": "Recipe && Automation...",
       "settings": "Default Configuration...",
       "settings_tooltip": "Manage persistent user defaults for import, export, view, and tools",
-      "about": "About PolarsGrid..."
+      "about": "About ArpoGrid..."
     }
   },
   "toolbar": {
@@ -291,6 +291,12 @@
     "fill_selection_msg": "Filling {count:,} cells...",
     "copy_many_title": "Copy Many Rows",
     "copy_many_msg": "Really copy {count:,} rows to the clipboard?",
+    "copy_too_large_title": "Selection Too Large for Clipboard",
+    "copy_too_large_msg": "The selection contains {cells:,} cells (maximum: {limit:,}). Please use 'Export' instead.",
+    "copy_async_title": "Copy to Clipboard",
+    "copy_async_msg": "Building TSV data for {count:,} rows...",
+    "disjoint_delete_cells_title": "Disjoint Selection Not Supported",
+    "disjoint_delete_cells_msg": "'Delete Cells & Shift' only supports a single contiguous rectangular selection.",
     "paste_tsv_title": "Paste (TSV)",
     "paste_tsv_msg": "Pasting data from clipboard...",
     "dir_right": "To Right",
@@ -378,7 +384,9 @@
       "save_all_rows": "Save All Rows",
       "save_filtered_only": "Save Filtered Rows Only",
       "target_locked_title": "Target File Locked",
-      "target_locked_msg": "The file '{name}' is currently being edited by {owner} on {host}{pid_part}.\n\nDo you want to overwrite it anyway?"
+      "target_locked_msg": "The file '{name}' is currently being edited by {owner} on {host}{pid_part}.\n\nDo you want to overwrite it anyway?",
+      "lossy_save_title": "Overwrite Original File?",
+      "lossy_save_msg": "Opening '{name}' skipped header rows or triggered data integrity warnings ({reasons}).\n\nOverwriting directly would lose those original bytes/rows. Save under a new file name instead?"
     },
     "turbo_memory": {
       "title": "Turbo Memory Mode",
@@ -408,8 +416,8 @@
       "msg": "{error}\n\nCrash log: {log_path}\n\n{traceback}"
     },
     "about": {
-      "title": "About PolarsGrid",
-      "msg": "PolarsGrid {version}\n\nHigh-performance CSV & tabular data editor for 1M–10M+ rows (Python, PySide6, Polars, PyArrow)."
+      "title": "About ArpoGrid",
+      "msg": "ArpoGrid {version}\n\nHigh-performance CSV & tabular data editor for 1M–10M+ rows (Python, PySide6, Polars, PyArrow)."
     },
     "import_wizard": {
       "title": "CSV Import Wizard — {name}",
@@ -471,6 +479,10 @@
       "eol": "Line Ending:",
       "include_header": "Include column headers",
       "only_visible": "Export only visible (filtered) rows",
+      "sanitize_formulas": "Neutralize formula prefixes (=, +, -, @) with ' on export (Excel safety)",
+      "sanitize_formulas_tooltip": "Optional protection against CSV/Excel formula injection. Disabled by default to preserve 100% raw data fidelity.",
+      "overwrite_title": "Overwrite Existing File?",
+      "overwrite_msg": "The file '{name}' already exists.\nDo you want to overwrite it?",
       "save_default_tooltip": "Saves delimiter, encoding, quote, line ending, and header option as defaults for new exports.",
       "save_default_done": "Export defaults saved",
       "export_btn": "Export",
@@ -707,7 +719,7 @@
       "title": "Security Warning: Recipe Contains Executable Code",
       "warning_banner": "<b>Warning:</b> Recipe \"{name}\" contains {count} step(s) with executable Python/Polars expressions. Only run recipes from trusted sources!",
       "intro": "The following expressions will be evaluated when running this recipe:",
-      "sandbox_note": "Note: Dangerous Python builtins (such as __import__, open, eval, exec) are disabled by default. This provides practical hardening, not a full VM sandbox — always review untrusted recipes before running.",
+      "sandbox_note": "Security notice (trust boundary = your approval): Python/Polars expressions run with restricted allowlist proxies and AST validation, but inside this process (not a VM sandbox). Only run external recipes if you fully trust the code shown above.",
       "confirm_run": "Trust && Run"
     },
     "settings": {

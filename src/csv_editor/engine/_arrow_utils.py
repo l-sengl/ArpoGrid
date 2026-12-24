@@ -9,6 +9,7 @@ No PySide6 / Qt imports are permitted in this module.
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,11 @@ from csv_editor.engine.types import (
 from csv_editor.i18n import t
 
 ROW_ID_SCHEMA: pa.Schema = pa.schema([pa.field("row_id", pa.uint32())])
+INT64_MIN: int = -(1 << 63)
+INT64_MAX: int = (1 << 63) - 1
+MAX_SAFE_FLOAT_INT: int = 1 << 53
+_DE_THOUSANDS_RE = re.compile(r"^[+-]?\d{1,3}(?:\.\d{3})+(?:,\d+)?$")
+_US_THOUSANDS_RE = re.compile(r"^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$")
 
 
 # ---------------------------------------------------------------------------
@@ -68,18 +74,27 @@ def resolve_target_arrow_type(
 
     if pa.types.is_int64(base_arrow_type):
         saw_float = False
+        saw_large_int = False
         for v in values:
             if v is None:
                 continue
             if isinstance(v, bool):
                 return pa.string()
             if isinstance(v, int):
+                if not (INT64_MIN <= v <= INT64_MAX):
+                    return pa.string()
+                if abs(v) > MAX_SAFE_FLOAT_INT:
+                    saw_large_int = True
                 continue
             if isinstance(v, float):
+                if not math.isfinite(v):
+                    return pa.string()
                 saw_float = True
                 continue
             return pa.string()
-        return pa.float64() if saw_float else pa.int64()
+        if saw_float:
+            return pa.string() if saw_large_int else pa.float64()
+        return pa.int64()
 
     if pa.types.is_float64(base_arrow_type):
         for v in values:
@@ -87,7 +102,13 @@ def resolve_target_arrow_type(
                 continue
             if isinstance(v, bool):
                 return pa.string()
-            if isinstance(v, (int, float)):
+            if isinstance(v, int):
+                if abs(v) > MAX_SAFE_FLOAT_INT:
+                    return pa.string()
+                continue
+            if isinstance(v, float):
+                if not math.isfinite(v):
+                    return pa.string()
                 continue
             return pa.string()
         return pa.float64()
@@ -107,21 +128,30 @@ def infer_arrow_type_from_sample(values: Sequence[Any]) -> pa.DataType:
     saw_int = False
     saw_float = False
     saw_bool = False
+    saw_large_int = False
     for v in values:
         if v is None:
             continue
         if isinstance(v, bool):
             saw_bool = True
         elif isinstance(v, int):
+            if not (INT64_MIN <= v <= INT64_MAX):
+                return pa.string()
+            if abs(v) > MAX_SAFE_FLOAT_INT:
+                saw_large_int = True
             saw_int = True
         elif isinstance(v, float):
+            if not math.isfinite(v):
+                return pa.string()
             saw_float = True
         else:
             return pa.string()
-    if saw_bool and not (saw_int or saw_float):
+    if saw_bool and (saw_int or saw_float):
+        return pa.string()
+    if saw_bool:
         return pa.bool_()
     if saw_float:
-        return pa.float64()
+        return pa.string() if saw_large_int else pa.float64()
     if saw_int:
         return pa.int64()
     return pa.string()
@@ -131,7 +161,7 @@ def coerce_for_arrow(value: Any, target_type: pa.DataType) -> Any:
     """Coerce a Python scalar for `pa.array(..., target_type)`."""
     if value is None:
         return None
-    if pa.types.is_string(target_type):
+    if pa.types.is_string(target_type) or pa.types.is_large_string(target_type):
         return value if isinstance(value, str) else str(value)
     if pa.types.is_float64(target_type):
         return float(value)
@@ -151,26 +181,33 @@ def try_parse_float(value: Any) -> float | None:
         return f if math.isfinite(f) else None
     if isinstance(value, str):
         s = value.strip()
-        if not s:
+        if not s or "_" in s:
             return None
-        try:
-            f = float(s)
-            return f if math.isfinite(f) else None
-        except ValueError:
-            pass
-        # Handle German decimal comma ("12,50") and optional thousands dot ("1.234,56")
-        if "," in s:
-            if "." in s and s.rfind(",") > s.rfind("."):
-                candidate = s.replace(".", "").replace(",", ".")
-            elif "." not in s and s.count(",") == 1:
-                candidate = s.replace(",", ".")
-            else:
-                return None
+        if "," not in s:
             try:
-                f = float(candidate)
+                f = float(s)
                 return f if math.isfinite(f) else None
             except ValueError:
                 return None
+        # Handle German decimal comma ("12,50"), DE ("1.234,56") & US ("1,234.56") thousands
+        if "." in s:
+            if s.rfind(",") > s.rfind(".") and _DE_THOUSANDS_RE.match(s):
+                candidate = s.replace(".", "").replace(",", ".")
+            elif s.rfind(".") > s.rfind(",") and _US_THOUSANDS_RE.match(s):
+                candidate = s.replace(",", "")
+            else:
+                return None
+        elif s.count(",") == 1:
+            candidate = s.replace(",", ".")
+        elif _US_THOUSANDS_RE.match(s):
+            candidate = s.replace(",", "")
+        else:
+            return None
+        try:
+            f = float(candidate)
+            return f if math.isfinite(f) else None
+        except ValueError:
+            return None
     return None
 
 

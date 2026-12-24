@@ -17,11 +17,15 @@ No PySide6 / Qt imports are permitted in this module.
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 
 from csv_editor.engine.types import excel_col_name, parse_excel_col_name
 from csv_editor.i18n import t
+
+MAX_FORMULA_PARSE_DEPTH: int = 64
+MAX_INT_LITERAL_DIGITS: int = 4_000
 
 # ---------------------------------------------------------------------------
 # Standard LibreOffice Calc Error Codes
@@ -332,10 +336,17 @@ def tokenize_calc_formula(formula: str) -> list[Token]:
                     has_dot = True  # force float parsing
             raw = src[start:pos]
             norm = raw.replace(",", ".") if has_comma_dec else raw
-            if has_dot or has_comma_dec:
-                num_val: int | float = float(norm)
-            else:
-                num_val = int(norm)
+            try:
+                if has_dot or has_comma_dec:
+                    num_val: int | float = float(norm)
+                    if not math.isfinite(num_val):
+                        raise CalcError(ERR_NUM, t("engine.formulas.err_invalid_num"))
+                else:
+                    if len(norm) > MAX_INT_LITERAL_DIGITS:
+                        raise CalcError(ERR_NUM, t("engine.formulas.err_invalid_num"))
+                    num_val = int(norm)
+            except (ValueError, OverflowError) as exc:
+                raise CalcError(ERR_NUM, t("engine.formulas.err_invalid_num")) from exc
             tokens.append(Token("NUMBER", raw, start, pos, num_val))
             continue
 
@@ -454,7 +465,10 @@ def _parse_cell_token(raw: str) -> CellRefNode:
     abs_c = m.group(1) == "$"
     col_idx = parse_excel_col_name(m.group(2))
     abs_r = m.group(3) == "$"
-    row_num = int(m.group(4))
+    row_digits = m.group(4)
+    if len(row_digits) > 12:
+        raise CalcError(ERR_REF, t("engine.formulas.err_invalid_ref"))
+    row_num = int(row_digits)
     # Row 0 (e.g. `A0`) gets row_idx = -1 which evaluates to `#REF!`
     return CellRefNode(col_idx=col_idx, row_idx=row_num - 1, abs_col=abs_c, abs_row=abs_r)
 
@@ -472,6 +486,15 @@ class _CalcParser:
     def __init__(self, tokens: list[Token]) -> None:
         self._tokens = tokens
         self._pos = 0
+        self._depth = 0
+
+    def _enter_depth(self) -> None:
+        self._depth += 1
+        if self._depth > MAX_FORMULA_PARSE_DEPTH:
+            raise CalcError(ERR_SYNTAX, t("engine.formulas.err_unexpected_token", token="..."))
+
+    def _leave_depth(self) -> None:
+        self._depth -= 1
 
     @property
     def _cur(self) -> Token:
@@ -540,9 +563,13 @@ class _CalcParser:
 
     def _parse_unary(self) -> CalcNode:
         if self._cur.kind == "OP" and self._cur.text in ("+", "-"):
-            op = self._advance().text
-            operand = self._parse_unary()
-            return UnaryOpNode(op=op, operand=operand)
+            self._enter_depth()
+            try:
+                op = self._advance().text
+                operand = self._parse_unary()
+                return UnaryOpNode(op=op, operand=operand)
+            finally:
+                self._leave_depth()
         return self._parse_postfix()
 
     def _parse_postfix(self) -> CalcNode:
@@ -571,12 +598,16 @@ class _CalcParser:
             return ErrorNode(tok.value)
 
         if tok.kind == "LPAREN":
-            self._advance()
-            inner = self._parse_comparison()
-            if self._cur.kind != "RPAREN":
-                raise CalcError(ERR_SYNTAX, t("engine.formulas.err_missing_paren"))
-            self._advance()
-            return inner
+            self._enter_depth()
+            try:
+                self._advance()
+                inner = self._parse_comparison()
+                if self._cur.kind != "RPAREN":
+                    raise CalcError(ERR_SYNTAX, t("engine.formulas.err_missing_paren"))
+                self._advance()
+                return inner
+            finally:
+                self._leave_depth()
 
         if tok.kind == "CELL":
             self._advance()
@@ -623,26 +654,30 @@ class _CalcParser:
         if tok.kind == "IDENT":
             # 1. Function call `NAME(...)`
             if self._peek().kind == "LPAREN":
-                fname = self._advance().text
-                self._advance()  # consume `(`
-                args: list[CalcNode] = []
-                if self._cur.kind != "RPAREN":
-                    while True:
-                        if self._cur.kind in ("SEP", "RPAREN"):
-                            args.append(OmittedArgNode())
-                        else:
-                            args.append(self._parse_comparison())
-                        if self._cur.kind == "SEP":
-                            self._advance()
-                            if self._cur.kind == "RPAREN":
+                self._enter_depth()
+                try:
+                    fname = self._advance().text
+                    self._advance()  # consume `(`
+                    args: list[CalcNode] = []
+                    if self._cur.kind != "RPAREN":
+                        while True:
+                            if self._cur.kind in ("SEP", "RPAREN"):
                                 args.append(OmittedArgNode())
-                                break
-                            continue
-                        break
-                if self._cur.kind != "RPAREN":
-                    raise CalcError(ERR_SYNTAX, t("engine.formulas.err_missing_paren"))
-                self._advance()  # consume `)`
-                return FuncCallNode(name=fname, args=tuple(args))
+                            else:
+                                args.append(self._parse_comparison())
+                            if self._cur.kind == "SEP":
+                                self._advance()
+                                if self._cur.kind == "RPAREN":
+                                    args.append(OmittedArgNode())
+                                    break
+                                continue
+                            break
+                    if self._cur.kind != "RPAREN":
+                        raise CalcError(ERR_SYNTAX, t("engine.formulas.err_missing_paren"))
+                    self._advance()  # consume `)`
+                    return FuncCallNode(name=fname, args=tuple(args))
+                finally:
+                    self._leave_depth()
 
             # 2. Whole-column range `B:B` or `B:$D`
             if self._peek().kind == "COLON":
@@ -687,7 +722,10 @@ class _CalcParser:
 def parse_calc_formula(formula: str) -> CalcNode:
     """Parse a Calc formula string (`=...`) into a typed `CalcNode` AST."""
     tokens = tokenize_calc_formula(formula)
-    return _CalcParser(tokens).parse()
+    try:
+        return _CalcParser(tokens).parse()
+    except RecursionError as exc:
+        raise CalcError(ERR_SYNTAX, t("engine.formulas.err_unexpected_token", token="...")) from exc
 
 
 # ---------------------------------------------------------------------------

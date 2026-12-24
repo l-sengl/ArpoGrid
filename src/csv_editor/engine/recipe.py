@@ -8,9 +8,13 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
+import re
+import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from csv_editor.engine.mojibake import CHARSET_PRESETS, MojibakeRepairConfig
 from csv_editor.engine.types import (
@@ -28,6 +32,13 @@ from csv_editor.engine.types import (
 from csv_editor.i18n import t
 
 RECIPE_SCHEMA_VERSION: int = 1
+MAX_RECIPE_FILE_BYTES: int = 5 * 1024 * 1024  # 5 MiB limit against untrusted JSON OOM
+
+_RECIPE_FILENAME_DISALLOWED_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|.)")
+_BIDI_CONTROL_CHARS = frozenset(
+    "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u200e\u200f"
+)
 
 RecipeStepKind = Literal[
     "filter",
@@ -50,6 +61,40 @@ RecipeStepKind = Literal[
     "formula_column",
     "expression_column",
 ]
+
+VALID_RECIPE_STEP_KINDS: frozenset[str] = frozenset(get_args(RecipeStepKind))
+
+
+def sanitize_recipe_filename(name: str, fallback: str = "recipe") -> str:
+    """Restrict a recipe name to a safe single-segment filename stem (`[A-Za-z0-9._-]`)."""
+    cleaned = _RECIPE_FILENAME_DISALLOWED_RE.sub("_", str(name).strip().replace(" ", "_"))
+    cleaned = re.sub(r"_+", "_", cleaned).strip("._-")
+    if not cleaned or cleaned in (".", ".."):
+        return fallback
+    return cleaned[:100]
+
+
+def _escape_preview_text(text: str) -> str:
+    """Visibly escape ANSI terminal escapes, CR, NUL, and BiDi overrides in code previews."""
+    if not text:
+        return ""
+    s = _ANSI_ESCAPE_RE.sub(lambda m: m.group(0).encode("unicode_escape").decode("ascii"), text)
+    out: list[str] = []
+    for ch in s:
+        code = ord(ch)
+        if ch in ("\n", "\t"):
+            out.append(ch)
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\x1b":
+            out.append("\\x1b")
+        elif code < 0x20 or code == 0x7F:
+            out.append(f"\\x{code:02x}")
+        elif ch in _BIDI_CONTROL_CHARS:
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 class RecipeCodeNotAllowedError(PermissionError):
@@ -94,10 +139,18 @@ class RecipeStep:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> RecipeStep:
+        if not isinstance(data, Mapping):
+            raise ValueError("Recipe step must be a JSON object.")
+        raw_kind = data.get("kind")
+        if not isinstance(raw_kind, str) or raw_kind not in VALID_RECIPE_STEP_KINDS:
+            raise ValueError(f"Unsupported recipe step kind: {raw_kind!r}")
+        raw_params = data.get("params", {})
+        if not isinstance(raw_params, Mapping):
+            raise ValueError(f"Recipe step params for {raw_kind!r} must be a JSON object.")
         return cls(
-            kind=data["kind"],
-            params=dict(data.get("params", {})),
-            label=str(data.get("label", data["kind"])),
+            kind=raw_kind,  # type: ignore[arg-type]
+            params=dict(raw_params),
+            label=str(data.get("label", raw_kind)),
             enabled=bool(data.get("enabled", True)),
         )
 
@@ -153,11 +206,43 @@ class Recipe:
         return cls.from_dict(json.loads(text))
 
     def save(self, path: Path) -> None:
-        Path(path).write_text(self.to_json(), encoding="utf-8")
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = self.to_json()
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".part",
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
+            os.replace(tmp_path, target)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
     @classmethod
     def load(cls, path: Path) -> Recipe:
-        return cls.from_json(Path(path).read_text(encoding="utf-8"))
+        src = Path(path)
+        st = src.stat()
+        if st.st_size > MAX_RECIPE_FILE_BYTES:
+            raise ValueError(
+                f"Recipe file exceeds maximum allowed size ({MAX_RECIPE_FILE_BYTES} bytes)."
+            )
+        with open(src, "rb") as fh:
+            raw = fh.read(MAX_RECIPE_FILE_BYTES + 1)
+        if len(raw) > MAX_RECIPE_FILE_BYTES:
+            raise ValueError(
+                f"Recipe file exceeds maximum allowed size ({MAX_RECIPE_FILE_BYTES} bytes)."
+            )
+        return cls.from_json(raw.decode("utf-8"))
 
     def code_steps(self, include_disabled: bool = False) -> tuple[RecipeStep, ...]:
         """Return all recipe steps containing executable Python/Polars expressions."""
@@ -177,18 +262,20 @@ class Recipe:
         for idx, step in enumerate(self.steps, start=1):
             if not (include_disabled or step.enabled) or not step.is_code_step():
                 continue
-            mode = (step.code_mode() or "python").upper()
-            target = str(
-                step.params.get("overwrite_col")
-                or step.params.get("target_col_name")
-                or ""
+            mode = _escape_preview_text((step.code_mode() or "python").upper())
+            target = _escape_preview_text(
+                str(
+                    step.params.get("overwrite_col")
+                    or step.params.get("target_col_name")
+                    or ""
+                )
             )
-            expr_text = step.code_expression() or ""
+            expr_text = _escape_preview_text(step.code_expression() or "")
             header = f"[{idx}] {mode}"
             if target:
                 header = f"{header} -> {target}"
             elif step.label:
-                header = f"{header} ({step.label})"
+                header = f"{header} ({_escape_preview_text(step.label)})"
             lines.append(f"{header}:\n    {expr_text}")
         return "\n\n".join(lines)
 
@@ -556,6 +643,9 @@ class RecipeRunner:
                 cancel=cancel,
                 progress=progress,
             )
+
+        else:
+            raise ValueError(f"Unsupported recipe step kind: {kind!r}")
 
 
 # ---------------------------------------------------------------------------

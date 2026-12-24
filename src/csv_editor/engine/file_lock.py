@@ -12,6 +12,7 @@ import getpass
 import json
 import os
 import socket
+import stat
 import time
 import uuid
 import weakref
@@ -21,6 +22,11 @@ from pathlib import Path
 import psutil
 
 DEFAULT_STALE_HEARTBEAT_SECONDS: float = 300.0
+MAX_LOCK_FILE_BYTES: int = 64 * 1024
+
+
+class ExternalModificationError(RuntimeError):
+    """Raised when a target file changed on disk between open and atomic save."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,10 +108,33 @@ def _current_hostname() -> str:
         return "localhost"
 
 
+def _open_nofollow_flags() -> int:
+    return int(getattr(os, "O_NOFOLLOW", 0))
+
+
 def _read_lock_info(lock_path: Path) -> FileLockInfo | None:
     try:
-        raw = lock_path.read_text(encoding="utf-8")
+        fd = os.open(str(lock_path), os.O_RDONLY | _open_nofollow_flags())
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_LOCK_FILE_BYTES:
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_LOCK_FILE_BYTES:
+                return None
+            chunks.append(chunk)
+        raw = b"".join(chunks).decode("utf-8")
         data = json.loads(raw)
+        if not isinstance(data, dict):
+            return None
         return FileLockInfo(
             owner_user=str(data.get("owner_user", "unknown")),
             hostname=str(data.get("hostname", "unknown")),
@@ -124,6 +153,37 @@ def _read_lock_info(lock_path: Path) -> FileLockInfo | None:
         AttributeError,
     ):
         return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _write_lock_file_atomic(lock_path: Path, raw: bytes) -> None:
+    """Atomically write `raw` to `lock_path` via a sibling `.part` file with `O_NOFOLLOW`."""
+    tmp_path = lock_path.parent / f".{lock_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.part"
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | _open_nofollow_flags()
+    fd = os.open(str(tmp_path), flags, 0o600)
+    try:
+        try:
+            view = memoryview(raw)
+            written = 0
+            while written < len(view):
+                written += os.write(fd, view[written:])
+            try:
+                os.fsync(fd)
+            except OSError:
+                pass
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, lock_path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _is_lock_stale(
@@ -197,6 +257,22 @@ class DocumentLockManager:
     def is_holding_lock(self) -> bool:
         return self._lock_path is not None
 
+    def _invalidate_local_state(self) -> None:
+        self._lock_path = None
+        self._target_path = None
+        self._token = ""
+
+    def _owns_disk_lock(self, lock_path: Path) -> bool:
+        if not self._token:
+            return False
+        existing = _read_lock_info(lock_path)
+        return (
+            existing is not None
+            and bool(existing.token)
+            and existing.token == self._token
+            and existing.pid == self._pid
+        )
+
     def check_foreign_lock(
         self,
         csv_path: Path,
@@ -206,9 +282,9 @@ class DocumentLockManager:
         """Return active `FileLockInfo` if `csv_path` is locked by another session, else None."""
         target = Path(csv_path).resolve()
         lpath = lock_path_for(target)
-        if self._lock_path == lpath and self._target_path == target:
-            return None
-        if not lpath.exists():
+        if not lpath.exists() and not lpath.is_symlink():
+            if self._lock_path == lpath:
+                self._invalidate_local_state()
             return None
         existing = _read_lock_info(lpath)
         if (
@@ -218,6 +294,9 @@ class DocumentLockManager:
             and existing.pid == self._pid
         ):
             return None
+        # Disk lock does not belong to us anymore — drop stale in-memory state if it matched.
+        if self._lock_path == lpath:
+            self._invalidate_local_state()
         if _is_lock_stale(
             existing,
             lpath,
@@ -252,11 +331,14 @@ class DocumentLockManager:
         raw = self._serialize_payload(now_ts)
         fd = os.open(
             str(lock_path),
-            os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+            os.O_CREAT | os.O_EXCL | os.O_WRONLY | _open_nofollow_flags(),
             0o600,
         )
         try:
-            os.write(fd, raw)
+            view = memoryview(raw)
+            written = 0
+            while written < len(view):
+                written += os.write(fd, view[written:])
             try:
                 os.fsync(fd)
             except OSError:
@@ -272,17 +354,20 @@ class DocumentLockManager:
     ) -> LockAcquireResult:
         """Atomically acquire the cooperative lockfile for `csv_path`.
 
-        - If we already hold the lock for `csv_path`, refreshes its heartbeat and returns acquired.
-        - If a stale lockfile exists (dead local PID or expired heartbeat), removes it and acquires.
-        - If an active foreign lock exists, returns `LockAcquireResult` with `conflict` set.
-        - If the directory is read-only, returns `LockAcquireResult` with `read_only_dir=True`.
+        - Always verifies on-disk ownership before reusing an existing lock.
+        - Stale lock takeover uses atomic `.part` replacement + post-replace token verification
+          to prevent deleting a concurrently acquired fresh lock.
         """
         target = Path(csv_path).resolve()
         lpath = lock_path_for(target)
 
-        if self._lock_path == lpath and self._target_path == target and lpath.exists():
-            self.refresh_heartbeat()
-            return LockAcquireResult(acquired=True, lock_path=lpath)
+        if self._lock_path == lpath and self._target_path == target:
+            if self._owns_disk_lock(lpath):
+                self.refresh_heartbeat()
+                if self._lock_path == lpath:
+                    return LockAcquireResult(acquired=True, lock_path=lpath)
+            else:
+                self._invalidate_local_state()
 
         # Release any previously held lock on another file
         self.release()
@@ -302,10 +387,50 @@ class DocumentLockManager:
                     stale_heartbeat_seconds=stale_heartbeat_seconds,
                 ):
                     try:
-                        lpath.unlink(missing_ok=True)
+                        # Record stale lock identity & atomically replace instead of racy unlink
+                        stale_token = existing.token if existing is not None else ""
+                        try:
+                            st_before = os.lstat(lpath)
+                            stale_sig: tuple[int, int, int] | None = (
+                                st_before.st_ino,
+                                st_before.st_mtime_ns,
+                                st_before.st_size,
+                            )
+                        except OSError:
+                            stale_sig = None
+
+                        now_ts = time.time()
+                        self._acquired_at = datetime.datetime.now().isoformat(timespec="seconds")
+                        self._token = uuid.uuid4().hex
+                        raw = self._serialize_payload(now_ts)
+
+                        # Re-verify the lock on disk is still the same stale lock before replacing
+                        cur_existing = _read_lock_info(lpath)
+                        cur_token = cur_existing.token if cur_existing is not None else ""
+                        if stale_token and cur_token != stale_token:
+                            self._token = ""
+                            continue
+                        if stale_sig is not None:
+                            try:
+                                st_now = os.lstat(lpath)
+                                if (st_now.st_ino, st_now.st_mtime_ns, st_now.st_size) != stale_sig:
+                                    self._token = ""
+                                    continue
+                            except OSError:
+                                self._token = ""
+                                continue
+
+                        _write_lock_file_atomic(lpath, raw)
+                        # Verify our token won the atomic replace
+                        if self._owns_disk_lock(lpath):
+                            self._lock_path = lpath
+                            self._target_path = target
+                            return LockAcquireResult(acquired=True, lock_path=lpath)
+                        self._token = ""
+                        existing = _read_lock_info(lpath)
                     except OSError:
-                        pass
-                    continue
+                        self._token = ""
+                        existing = _read_lock_info(lpath)
                 return LockAcquireResult(
                     acquired=False,
                     conflict=existing
@@ -335,14 +460,16 @@ class DocumentLockManager:
         return LockAcquireResult(acquired=False, lock_path=lpath)
 
     def refresh_heartbeat(self) -> None:
-        """Update `heartbeat_at` in our active lockfile if we still own it."""
-        if self._lock_path is None:
+        """Atomically update `heartbeat_at` if we still own the lockfile, else invalidate."""
+        lpath = self._lock_path
+        if lpath is None:
             return
-        info = _read_lock_info(self._lock_path)
-        if info is not None and info.token and info.token != self._token:
+        info = _read_lock_info(lpath)
+        if info is None or not info.token or info.token != self._token or info.pid != self._pid:
+            self._invalidate_local_state()
             return
         try:
-            self._lock_path.write_bytes(self._serialize_payload(time.time()))
+            _write_lock_file_atomic(lpath, self._serialize_payload(time.time()))
         except OSError:
             pass
 

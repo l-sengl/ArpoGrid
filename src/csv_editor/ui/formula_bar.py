@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
 
 from csv_editor.engine.types import excel_col_name
 from csv_editor.i18n import t
+from csv_editor.ui._text_safety import safe_tooltip
 
 
 class FormulaBar(QWidget):
@@ -89,7 +90,7 @@ class FormulaBar(QWidget):
         """Highlight the formula input and show a clear tooltip when a formula has an error."""
         if message:
             self.input_edit.setStyleSheet("QLineEdit { border: 1px solid #C62828; }")
-            self.input_edit.setToolTip(message)
+            self.input_edit.setToolTip(safe_tooltip(message))
         else:
             self.input_edit.setStyleSheet("")
             self.input_edit.setToolTip("")

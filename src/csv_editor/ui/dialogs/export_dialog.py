@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 from csv_editor.engine.types import ConcreteLineTerminator, CsvExportConfig
 from csv_editor.engine.user_config import UserConfig, load_user_config, save_user_config
 from csv_editor.i18n import t
+from csv_editor.ui._text_safety import safe_plain_dialog_text
 
 _EXPORT_ENCODINGS: tuple[str, ...] = (
     "utf-8",
@@ -73,6 +74,8 @@ class ExportDialog(QDialog):
         initial_config: CsvExportConfig | None = None,
         user_config: UserConfig | None = None,
         config_path: Path | None = None,
+        *,
+        default_only_visible: bool = False,
     ) -> None:
         super().__init__(parent)
         self._config_path = config_path
@@ -136,8 +139,16 @@ class ExportDialog(QDialog):
         self.only_visible_check = QCheckBox(
             t("dialogs.export.only_visible"), self
         )
-        self.only_visible_check.setChecked(False)
+        self.only_visible_check.setChecked(bool(default_only_visible and has_active_filters))
         form.addRow("", self.only_visible_check)
+
+        # Opt-in formula neutralization (unchecked by default -> 100% raw data fidelity)
+        self.sanitize_formulas_check = QCheckBox(
+            t("dialogs.export.sanitize_formulas"), self
+        )
+        self.sanitize_formulas_check.setToolTip(t("dialogs.export.sanitize_formulas_tooltip"))
+        self.sanitize_formulas_check.setChecked(False)
+        form.addRow("", self.sanitize_formulas_check)
 
         root.addLayout(form)
 
@@ -201,6 +212,7 @@ class ExportDialog(QDialog):
             self.eol_combo.setCurrentIndex(eol_idx)
 
         self.include_header_check.setChecked(cfg.include_header)
+        self.sanitize_formulas_check.setChecked(bool(cfg.sanitize_formulas))
 
     def _on_delim_changed(self) -> None:
         is_custom = self.delimiter_combo.currentData() == "__custom__"
@@ -237,6 +249,17 @@ class ExportDialog(QDialog):
                 t("common.invalid_delimiter_msg"),
             )
             return
+        target_path = Path(self.path_edit.text().strip())
+        if target_path.exists():
+            reply = QMessageBox.question(
+                self,
+                t("dialogs.export.overwrite_title"),
+                safe_plain_dialog_text(t("dialogs.export.overwrite_msg", name=target_path.name)),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
         self.accept()
 
     def save_as_default(self) -> UserConfig:
@@ -293,4 +316,5 @@ class ExportDialog(QDialog):
             quote_char=quote_char,
             line_terminator=line_terminator,
             include_header=self.include_header_check.isChecked(),
+            sanitize_formulas=self.sanitize_formulas_check.isChecked(),
         )

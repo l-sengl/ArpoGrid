@@ -14,7 +14,10 @@ from __future__ import annotations
 
 import datetime as dt
 import math
+import re
 import threading
+import zipfile
+from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from itertools import islice
 from pathlib import Path
@@ -32,17 +35,131 @@ from csv_editor.engine.types import (
     SniffResult,
     TableSnapshot,
     noop_progress,
+    parse_excel_col_name,
 )
 from csv_editor.i18n import t
 
 _PREVIEW_CACHE_MIN_ROWS = 2_000
 _PREVIEW_CACHE_SLOTS = 4
+_PREVIEW_CACHE_MAX_CELLS = 50_000
+_PREVIEW_CACHE_MAX_BYTES = 8 * 1024 * 1024
 _SCAN_CANCEL_INTERVAL = 8_192
-_MAX_EXACT_INT_FLOAT = 1e15
+_MAX_EXACT_INT_FLOAT = float(1 << 53)
+
+# ZIP-bomb & sparse-matrix DoS guard thresholds (Phase 39a)
+MAX_ZIP_ENTRIES = 10_000
+MAX_ZIP_ENTRY_BYTES = 512 * 1024 * 1024  # 512 MiB per uncompressed member
+MAX_ZIP_TOTAL_BYTES = 1024 * 1024 * 1024  # 1 GiB total uncompressed
+MAX_ZIP_COMPRESSION_RATIO = 200.0
+_ZIP_RATIO_MIN_UNCOMPRESSED = 10 * 1024 * 1024  # Check ratio above 10 MiB
+MAX_SPREADSHEET_CELLS = 50_000_000  # Protects against dense-grid OOM (e.g. A1:XFD1048576)
+_SHEET_HEAD_SCAN_BYTES = 65_536
+_SHEET_CELL_SCAN_MAX_BYTES = 2 * 1024 * 1024
+
+_DIMENSION_REF_RE = re.compile(
+    rb"<(?:[A-Za-z0-9_]+:)?dimension\b[^>]*\bref=[\"']([A-Za-z]{1,4})(\d+)(?::([A-Za-z]{1,4})(\d+))?[\"']"
+)
+_CELL_REF_RE = re.compile(rb"<(?:[A-Za-z0-9_]+:)?c\b[^>]*\br=[\"']([A-Za-z]{1,4})(\d+)[\"']")
+_EXCEL_ERROR_TOKENS: frozenset[str] = frozenset(
+    {"#DIV/0!", "#N/A", "#NAME?", "#NULL!", "#NUM!", "#REF!", "#VALUE!", "#GETTING_DATA"}
+)
+_FORMULA_NO_VALUE_RE = re.compile(rb"<(?:[A-Za-z0-9_]+:)?f\b[^>]*>.*?</(?:[A-Za-z0-9_]+:)?f>")
+_OOXML_ZIP_SUFFIXES: frozenset[str] = frozenset({".xlsx", ".xlsm", ".xlsb", ".ods"})
 
 
 class SpreadsheetImportError(ValueError):
     """Raised for unreadable, encrypted, corrupt or non-tabular spreadsheet files."""
+
+
+def _validate_zip_spreadsheet_safety(file_path: Path) -> None:
+    """Reject ZIP bombs and sparse-matrix bombs before `CalamineWorkbook.from_path()`."""
+    try:
+        with open(file_path, "rb") as fh:
+            magic = fh.read(4)
+    except OSError:
+        return
+    if not magic.startswith(b"PK\x03\x04"):
+        return
+
+    try:
+        with zipfile.ZipFile(file_path, "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > MAX_ZIP_ENTRIES:
+                raise SpreadsheetImportError(
+                    t("engine.importer.spreadsheet_unreadable", name=file_path.name)
+                )
+            total_uncompressed = 0
+            for info in infos:
+                if info.file_size > MAX_ZIP_ENTRY_BYTES:
+                    raise SpreadsheetImportError(
+                        t("engine.importer.spreadsheet_unreadable", name=file_path.name)
+                    )
+                total_uncompressed += info.file_size
+                if total_uncompressed > MAX_ZIP_TOTAL_BYTES:
+                    raise SpreadsheetImportError(
+                        t("engine.importer.spreadsheet_unreadable", name=file_path.name)
+                    )
+                if info.file_size >= _ZIP_RATIO_MIN_UNCOMPRESSED:
+                    comp = max(1, info.compress_size)
+                    if (info.file_size / comp) > MAX_ZIP_COMPRESSION_RATIO:
+                        raise SpreadsheetImportError(
+                            t("engine.importer.spreadsheet_unreadable", name=file_path.name)
+                        )
+
+            # Inspect OOXML worksheet dimensions & sparse cell coordinates against OOM bombs
+            for info in infos:
+                norm_name = info.filename.replace("\\", "/").lower()
+                if not (
+                    norm_name.startswith("xl/worksheets/sheet") and norm_name.endswith(".xml")
+                ):
+                    continue
+                with zf.open(info, "r") as member:
+                    head = member.read(_SHEET_HEAD_SCAN_BYTES)
+                m = _DIMENSION_REF_RE.search(head)
+                if m is not None:
+                    c1 = parse_excel_col_name(m.group(1).decode("ascii"))
+                    r1 = int(m.group(2))
+                    if m.group(3) is not None and m.group(4) is not None:
+                        c2 = parse_excel_col_name(m.group(3).decode("ascii"))
+                        r2 = int(m.group(4))
+                    else:
+                        c2, r2 = c1, r1
+                    col_span = max(1, abs(c2 - c1) + 1)
+                    row_span = max(1, abs(r2 - r1) + 1)
+                    if col_span * row_span > MAX_SPREADSHEET_CELLS:
+                        raise SpreadsheetImportError(
+                            t("engine.importer.spreadsheet_unreadable", name=file_path.name)
+                        )
+                elif info.file_size <= _SHEET_CELL_SCAN_MAX_BYTES:
+                    # Dimension omitted -> scan bounded XML for extreme sparse coordinates
+                    with zf.open(info, "r") as member:
+                        data = member.read(_SHEET_CELL_SCAN_MAX_BYTES)
+                    min_c = 1 << 30
+                    max_c = -1
+                    min_r = 1 << 30
+                    max_r = -1
+                    for cm in _CELL_REF_RE.finditer(data):
+                        ci = parse_excel_col_name(cm.group(1).decode("ascii"))
+                        ri = int(cm.group(2))
+                        if ci < min_c:
+                            min_c = ci
+                        if ci > max_c:
+                            max_c = ci
+                        if ri < min_r:
+                            min_r = ri
+                        if ri > max_r:
+                            max_r = ri
+                    if max_c >= min_c and max_r >= min_r:
+                        span = (max_c - min_c + 1) * (max_r - min_r + 1)
+                        if span > MAX_SPREADSHEET_CELLS:
+                            raise SpreadsheetImportError(
+                                t("engine.importer.spreadsheet_unreadable", name=file_path.name)
+                            )
+    except SpreadsheetImportError:
+        raise
+    except (zipfile.BadZipFile, OSError, ValueError):
+        # Let calamine produce its standard error message for corrupt archives
+        return
 
 
 def _open_workbook(path: Path) -> Any:
@@ -53,11 +170,12 @@ def _open_workbook(path: Path) -> Any:
 
     file_path = Path(path)
     suffix = file_path.suffix.lower()
-    if suffix != ".xls" and has_ole2_magic(file_path):
+    if suffix in _OOXML_ZIP_SUFFIXES and has_ole2_magic(file_path):
         # OOXML/ODS containers are ZIP files; an OLE2 shell around them means encryption.
         raise SpreadsheetImportError(
             t("engine.importer.spreadsheet_protected", name=file_path.name)
         )
+    _validate_zip_spreadsheet_safety(file_path)
     try:
         return CalamineWorkbook.from_path(str(file_path))
     except Exception as exc:
@@ -78,23 +196,35 @@ def list_sheet_names(path: Path) -> list[str]:
         wb.close()
 
 
-def _resolve_sheet_name(wb: Any, requested: str | None, *, strict: bool) -> str | None:
-    """Pick the requested sheet, else the first non-empty sheet (else the first sheet)."""
+def _resolve_sheet(
+    wb: Any, requested: str | None, *, strict: bool
+) -> tuple[str | None, Any]:
+    """Pick `(sheet_name, decoded_sheet)` in a single decode pass (no double sheet loading)."""
     names = [str(n) for n in wb.sheet_names]
     if not names:
-        return None
+        return None, None
     if requested is not None:
         if requested in names:
-            return requested
+            return requested, wb.get_sheet_by_name(requested)
         if strict:
             raise SpreadsheetImportError(t("engine.importer.sheet_not_found", sheet=requested))
-    for name in names:
+    first_sheet = None
+    for idx, name in enumerate(names):
         try:
-            if wb.get_sheet_by_name(name).height > 0:
-                return name
+            sheet = wb.get_sheet_by_name(name)
+            if idx == 0:
+                first_sheet = sheet
+            if sheet.height > 0:
+                return name, sheet
         except Exception:  # chart sheets etc. -> skip
             continue
-    return names[0]
+    return names[0], first_sheet
+
+
+def _resolve_sheet_name(wb: Any, requested: str | None, *, strict: bool) -> str | None:
+    """Pick the requested sheet, else the first non-empty sheet (else the first sheet)."""
+    name, _sheet = _resolve_sheet(wb, requested, strict=strict)
+    return name
 
 
 def _is_empty_cell(v: Any) -> bool:
@@ -201,6 +331,7 @@ def _iter_text_rows(
     date_fmt: Callable[[Any], str],
     cancel: CancelToken | None,
     progress: ProgressCallback,
+    formula_errors_out: list[int] | None = None,
 ) -> Iterator[list[str]]:
     """Yield text rows of the used rectangle (uniform width, no jagged rows)."""
     first_row, last_row, first_col, last_col = extent
@@ -208,6 +339,7 @@ def _iter_text_rows(
         return
     width = last_col - first_col + 1
     span = max(1, last_row - first_row + 1)
+    err_count = 0
     for r_idx, row in enumerate(sheet.iter_rows()):
         if r_idx < first_row:
             continue
@@ -222,10 +354,17 @@ def _iter_text_rows(
                 t("engine.importer.reading_rows", rows=done),
             )
         cells = row[first_col : last_col + 1]
-        out = [_cell_to_str(v, date_fmt) for v in cells]
+        out: list[str] = []
+        for v in cells:
+            text = _cell_to_str(v, date_fmt)
+            if text in _EXCEL_ERROR_TOKENS:
+                err_count += 1
+            out.append(text)
         if len(out) < width:
             out.extend([""] * (width - len(out)))
         yield out
+    if formula_errors_out is not None:
+        formula_errors_out.append(err_count)
 
 
 # ----------------------------------------------------------------------------
@@ -233,23 +372,36 @@ def _iter_text_rows(
 # ----------------------------------------------------------------------------
 
 _cache_lock = threading.Lock()
-_preview_cache: dict[tuple[str, int, int], dict[str, Any]] = {}
+_preview_cache: OrderedDict[tuple[str, int, int], dict[str, Any]] = OrderedDict()
+_preview_cache_bytes: int = 0
+
+
+def _estimate_rows_bytes(rows: list[list[Any]]) -> int:
+    total = 64
+    for r in rows:
+        total += 64 + len(r) * 16
+        for v in r:
+            if isinstance(v, str):
+                total += len(v)
+    return total
 
 
 def _read_head(path: Path, sheet_name: str | None, min_rows: int) -> dict[str, Any]:
     """Read (and cache) sheet names plus the first used rows of one sheet as raw values."""
+    global _preview_cache_bytes
     st = path.stat()
     key = (str(path), st.st_mtime_ns, st.st_size)
     with _cache_lock:
         entry = _preview_cache.get(key)
         if entry is not None:
-            sheets: dict[str, tuple[list[list[Any]], bool]] = entry["sheets"]
+            _preview_cache.move_to_end(key)
+            sheets: dict[str, tuple[list[list[Any]], bool, int]] = entry["sheets"]
             resolved = (
                 sheet_name if sheet_name in entry["names"] else entry["default_sheet"]
             )
             if sheet_name is None:
                 resolved = entry["default_sheet"]
-            cached = sheets.get(resolved) if resolved is not None else ([], False)
+            cached = sheets.get(resolved) if resolved is not None else ([], False, 0)
             if cached is not None and (not cached[1] or len(cached[0]) >= min_rows):
                 return {
                     "names": entry["names"],
@@ -261,42 +413,76 @@ def _read_head(path: Path, sheet_name: str | None, min_rows: int) -> dict[str, A
     wb = _open_workbook(path)
     try:
         names = [str(n) for n in wb.sheet_names]
-        default_sheet = _resolve_sheet_name(wb, None, strict=False)
-        resolved = (
-            sheet_name
-            if sheet_name is not None and sheet_name in names
-            else default_sheet
-        )
+        if sheet_name is not None and sheet_name in names:
+            resolved = sheet_name
+            sheet = wb.get_sheet_by_name(resolved)
+            default_sheet = resolved if sheet.height > 0 else (names[0] if names else None)
+        else:
+            default_sheet, sheet = _resolve_sheet(wb, None, strict=False)
+            resolved = default_sheet
         rows: list[list[Any]] = []
         truncated = False
-        if resolved is not None:
-            sheet = wb.get_sheet_by_name(resolved)
+        if resolved is not None and sheet is not None:
             limit = max(min_rows, _PREVIEW_CACHE_MIN_ROWS)
-            rows = [list(r) for r in islice(sheet.iter_rows(), limit)]
+            # Cap by total cells as well as rows to prevent wide-sheet preview cache bloat
+            width_hint = max(1, int(getattr(sheet, "width", 1) or 1))
+            cell_row_cap = max(min_rows, _PREVIEW_CACHE_MAX_CELLS // width_hint)
+            eff_limit = min(limit, cell_row_cap)
+            rows = [list(r) for r in islice(sheet.iter_rows(), eff_limit)]
             truncated = sheet.height > len(rows)
     finally:
         wb.close()
 
-    with _cache_lock:
-        entry = _preview_cache.get(key)
-        if entry is None:
-            if len(_preview_cache) >= _PREVIEW_CACHE_SLOTS:
-                _preview_cache.pop(next(iter(_preview_cache)))
-            entry = {"names": names, "default_sheet": default_sheet, "sheets": {}}
-            _preview_cache[key] = entry
-        if resolved is not None:
-            entry["sheets"][resolved] = (rows, truncated)
+    est_bytes = _estimate_rows_bytes(rows)
+    if est_bytes <= _PREVIEW_CACHE_MAX_BYTES:
+        with _cache_lock:
+            entry = _preview_cache.get(key)
+            if entry is None:
+                while len(_preview_cache) >= _PREVIEW_CACHE_SLOTS and _preview_cache:
+                    _old_k, old_entry = _preview_cache.popitem(last=False)
+                    _preview_cache_bytes = max(
+                        0, _preview_cache_bytes - int(old_entry.get("bytes", 0))
+                    )
+                entry = {
+                    "names": names,
+                    "default_sheet": default_sheet,
+                    "sheets": {},
+                    "bytes": 0,
+                }
+                _preview_cache[key] = entry
+            if resolved is not None:
+                prev_sheet = entry["sheets"].get(resolved)
+                prev_b = prev_sheet[2] if prev_sheet is not None else 0
+                delta = est_bytes - prev_b
+                while (
+                    _preview_cache_bytes + delta > _PREVIEW_CACHE_MAX_BYTES
+                    and len(_preview_cache) > 1
+                ):
+                    oldest_k = next(iter(_preview_cache))
+                    if oldest_k == key:
+                        break
+                    _old_k, old_entry = _preview_cache.popitem(last=False)
+                    _preview_cache_bytes = max(
+                        0, _preview_cache_bytes - int(old_entry.get("bytes", 0))
+                    )
+                if _preview_cache_bytes + delta <= _PREVIEW_CACHE_MAX_BYTES:
+                    entry["sheets"][resolved] = (rows, truncated, est_bytes)
+                    entry["bytes"] = max(0, int(entry.get("bytes", 0)) + delta)
+                    _preview_cache_bytes = max(0, _preview_cache_bytes + delta)
+            _preview_cache.move_to_end(key)
     return {"names": names, "sheet": resolved, "rows": rows, "default_sheet": default_sheet}
 
 
 def clear_preview_cache() -> None:
     """Drop all cached preview rows (used by tests and after file changes)."""
+    global _preview_cache_bytes
     with _cache_lock:
         _preview_cache.clear()
+        _preview_cache_bytes = 0
 
 
 def _trim_head_rows(raw: list[list[Any]]) -> list[list[Any]]:
-    """Drop leading blank rows and trim to the used column rectangle of the head sample."""
+    """Drop leading blank rows and trim to a uniform-width used rectangle of the sample."""
     first_row = -1
     first_col = 1 << 30
     last_col = -1
@@ -312,7 +498,14 @@ def _trim_head_rows(raw: list[list[Any]]) -> list[list[Any]]:
         last_col = max(last_col, last)
     if first_row < 0:
         return []
-    return [r[first_col : last_col + 1] for r in raw[first_row : last_row + 1]]
+    width = last_col - first_col + 1
+    trimmed: list[list[Any]] = []
+    for r in raw[first_row : last_row + 1]:
+        sliced = list(r[first_col : last_col + 1])
+        if len(sliced) < width:
+            sliced.extend([None] * (width - len(sliced)))
+        trimmed.append(sliced)
+    return trimmed
 
 
 def sniff_spreadsheet(
@@ -379,19 +572,25 @@ def import_spreadsheet_to_ipc(
     progress(0, t("engine.importer.opening", name=file_path.name))
     wb = _open_workbook(file_path)
     try:
-        sheet_name = _resolve_sheet_name(wb, cfg.sheet_name, strict=True)
-        if sheet_name is None:
+        sheet_name, sheet = _resolve_sheet(wb, cfg.sheet_name, strict=True)
+        if sheet_name is None or sheet is None:
             raise SpreadsheetImportError(
                 t("engine.importer.spreadsheet_unreadable", name=file_path.name)
             )
-        sheet = wb.get_sheet_by_name(sheet_name)
         if cancel is not None:
             cancel.raise_if_cancelled()
         extent = _scan_extent(sheet, cancel)
+        formula_errs: list[int] = []
         rows = _iter_text_rows(
-            sheet, extent, _make_date_formatter(cfg.import_date_target_format), cancel, progress
+            sheet,
+            extent,
+            _make_date_formatter(cfg.import_date_target_format),
+            cancel,
+            progress,
+            formula_errors_out=formula_errs,
         )
-        return importer.import_row_iterator_to_ipc(
+        inner_diag: list[ImportDiagnostics] = []
+        snap = importer.import_row_iterator_to_ipc(
             rows,
             cfg,
             temp_store,
@@ -399,7 +598,16 @@ def import_spreadsheet_to_ipc(
             progress=progress,
             batch_size=batch_size,
             unparsable_overrides_out=unparsable_overrides_out,
-            diagnostics_out=diagnostics_out,
+            diagnostics_out=inner_diag,
         )
+        if diagnostics_out is not None:
+            base_diag = inner_diag[0] if inner_diag else ImportDiagnostics()
+            err_cells = formula_errs[0] if formula_errs else 0
+            if err_cells > 0:
+                from dataclasses import replace
+
+                base_diag = replace(base_diag, formula_error_cell_count=err_cells)
+            diagnostics_out.append(base_diag)
+        return snap
     finally:
         wb.close()

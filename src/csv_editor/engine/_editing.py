@@ -44,6 +44,7 @@ from csv_editor.engine.recipe import RecipeStep
 from csv_editor.engine.temp_store import TempStore
 from csv_editor.engine.types import (
     BATCH_SIZE,
+    INSERTED_ROW_BIT,
     OVERLAY_PROMOTION_THRESHOLD,
     CancelToken,
     ColumnRef,
@@ -464,17 +465,24 @@ def paste_tsv_block_op(
     reserve_inserted_row_ids: Callable[[int], np.ndarray],
     cancel: CancelToken | None = None,
     progress: ProgressCallback = noop_progress,
+    *,
+    target_col_indices: Sequence[int] | None = None,
 ) -> tuple[TableSnapshot, EditOverlay, dict[str, dict[int, str]], list[RecipeStep]] | None:
     """Parse RFC-4180 TSV clipboard data (Calc/Excel compatible) and write into the grid."""
     if not tsv_text:
         return None
+
+    # Sanitize NUL bytes before csv.reader (prevents csv.Error: line contains NUL)
+    if "\x00" in tsv_text:
+        tsv_text = tsv_text.replace("\x00", "\ufffd")
 
     reader = csv.reader(io.StringIO(tsv_text, newline=""), delimiter="\t", quotechar='"')
     parsed_rows: list[list[str]] = []
     for idx, row in enumerate(reader):
         if (idx & 4095) == 0 and cancel is not None:
             cancel.raise_if_cancelled()
-        parsed_rows.append(row)
+        # Preserve single-column empty cells (csv.reader yields [] for blank lines)
+        parsed_rows.append(row if row else [""])
 
     if not parsed_rows:
         return None
@@ -485,7 +493,18 @@ def paste_tsv_block_op(
 
     start_r = max(0, start_row)
     start_c = max(0, start_col_idx)
-    needed_cols = max(len(snapshot.columns), start_c + max_width)
+    orig_col_count = len(snapshot.columns)
+    if target_col_indices is not None:
+        mapped_cols = [c for c in target_col_indices if c >= 0]
+        if len(mapped_cols) < max_width:
+            next_c = max(orig_col_count, (mapped_cols[-1] + 1) if mapped_cols else start_c)
+            while len(mapped_cols) < max_width:
+                mapped_cols.append(next_c)
+                next_c += 1
+        needed_cols = max(orig_col_count, max(mapped_cols[:max_width]) + 1)
+    else:
+        mapped_cols = list(range(start_c, start_c + max_width))
+        needed_cols = max(orig_col_count, start_c + max_width)
     cols, col_steps = materialize_extra_columns(snapshot, needed_cols)
 
     progress(5, t("engine.csv_engine.pasting_start", count=len(parsed_rows)))
@@ -544,9 +563,12 @@ def paste_tsv_block_op(
                     ),
                 )
             pid = target_pids[row_offset]
-            max_c = min(len(row_vals), num_cols - start_c)
+            max_c = min(len(row_vals), len(mapped_cols))
             for col_offset in range(max_c):
-                col_obj = cols[start_c + col_offset]
+                dst_c = mapped_cols[col_offset]
+                if dst_c >= num_cols:
+                    continue
+                col_obj = cols[dst_c]
                 cid = col_obj.col_id
                 coerced_v = coerce_value_for_column_dtype(row_vals[col_offset], col_obj.dtype)
                 col_dict = edits_by_col.get(cid)
@@ -737,7 +759,11 @@ def delete_visual_rows_op(
         new_total = snapshot.total_rows - deleted_count
         new_visible = snapshot.visible_rows - deleted_count
     else:
-        deleted_phys_ids: set[int] = set()
+        # Compact O(N) bitmask for physical IDs (1 MB / 1M rows vs ~400 MB Python set[int])
+        phys_count = snapshot.physical_row_count
+        deleted_phys_mask = np.zeros(phys_count, dtype=np.bool_)
+        deleted_inserted_ids: set[int] = set()
+        ins_bit = np.uint32(INSERTED_ROW_BIT)
 
         def _gen_view() -> Iterator[np.ndarray]:
             nonlocal deleted_count
@@ -752,7 +778,15 @@ def delete_visual_rows_op(
                 d_here = int(np.count_nonzero(del_mask))
                 if d_here > 0:
                     deleted_count += d_here
-                    deleted_phys_ids.update(int(x) for x in chunk[del_mask].tolist())
+                    del_ids = chunk[del_mask]
+                    phys_del = del_ids[del_ids < ins_bit]
+                    if phys_del.size > 0:
+                        in_range = phys_del[phys_del < np.uint32(phys_count)]
+                        if in_range.size > 0:
+                            deleted_phys_mask[in_range] = True
+                    ins_del = del_ids[del_ids >= ins_bit]
+                    if ins_del.size > 0:
+                        deleted_inserted_ids.update(int(x) for x in ins_del.tolist())
                 if d_here == 0:
                     yield chunk
                 elif d_here < n:
@@ -768,7 +802,11 @@ def delete_visual_rows_op(
             temp_store.remove_file(new_view_path)
             return None
 
-        del_arr = np.fromiter(deleted_phys_ids, dtype=np.uint32, count=len(deleted_phys_ids))
+        ins_del_arr = (
+            np.fromiter(deleted_inserted_ids, dtype=np.uint32, count=len(deleted_inserted_ids))
+            if deleted_inserted_ids
+            else None
+        )
         base_removed = 0
 
         def _gen_filtered_base() -> Iterator[np.ndarray]:
@@ -780,7 +818,21 @@ def delete_visual_rows_op(
                 if cancel is not None:
                     cancel.raise_if_cancelled()
                 n = int(chunk.size)
-                keep_mask = ~np.isin(chunk, del_arr)
+                keep_mask = np.ones(n, dtype=np.bool_)
+                phys_sel = chunk < ins_bit
+                if np.any(phys_sel):
+                    p_ids = chunk[phys_sel]
+                    p_in_range = p_ids < np.uint32(phys_count)
+                    if np.all(p_in_range):
+                        keep_mask[phys_sel] = ~deleted_phys_mask[p_ids]
+                    else:
+                        phys_keep = np.ones(p_ids.size, dtype=np.bool_)
+                        phys_keep[p_in_range] = ~deleted_phys_mask[p_ids[p_in_range]]
+                        keep_mask[phys_sel] = phys_keep
+                if ins_del_arr is not None:
+                    ins_sel = ~phys_sel
+                    if np.any(ins_sel):
+                        keep_mask[ins_sel] = ~np.isin(chunk[ins_sel], ins_del_arr)
                 kept = int(np.count_nonzero(keep_mask))
                 base_removed += n - kept
                 if kept == n:

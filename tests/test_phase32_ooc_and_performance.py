@@ -232,9 +232,12 @@ def test_compute_cache_budget_bytes_respects_os_reserve() -> None:
     assert turbo_16g == int(16 * gb * 0.78)
     assert turbo_16g <= 16 * gb - OS_RAM_RESERVE_BYTES
 
-    # Explicit custom_budget_mb override still honored
-    assert compute_cache_budget_bytes("turbo", custom_budget_mb=4096, available_bytes=2 * gb) == (
+    # Explicit custom_budget_mb is honored up to safe_avail (available - OS reserve)
+    assert compute_cache_budget_bytes("turbo", custom_budget_mb=4096, available_bytes=16 * gb) == (
         4096 * mb
+    )
+    assert compute_cache_budget_bytes("turbo", custom_budget_mb=4096, available_bytes=2 * gb) == (
+        2 * gb - OS_RAM_RESERVE_BYTES
     )
     assert compute_cache_budget_bytes("eco", custom_budget_mb=1, available_bytes=16 * gb) == 1 * mb
 
@@ -256,7 +259,7 @@ def test_linux_tmpfs_detection_and_real_disk_fallback(tmp_path: Path) -> None:
     assert is_tmpfs_path(Path("/mnt/ram disk/foo"), proc_mounts_path=mounts) is True
     assert is_tmpfs_path(Path("/var/tmp"), proc_mounts_path=mounts) is False
     assert (
-        is_tmpfs_path(Path("/home/alice/.cache/PolarsGrid/tmp"), proc_mounts_path=mounts) is False
+        is_tmpfs_path(Path("/home/alice/.cache/ArpoGrid/tmp"), proc_mounts_path=mounts) is False
     )
 
     # Linux with /tmp on tmpfs -> picks XDG/home cache dir on real disk first
@@ -265,9 +268,9 @@ def test_linux_tmpfs_detection_and_real_disk_fallback(tmp_path: Path) -> None:
         platform_name="linux",
         proc_mounts_path=mounts,
         default_temp_dir=Path("/tmp"),
-        linux_fallback_candidates=(Path("/home/alice/.cache/PolarsGrid/tmp"), Path("/var/tmp")),
+        linux_fallback_candidates=(Path("/home/alice/.cache/ArpoGrid/tmp"), Path("/var/tmp")),
     )
-    assert chosen == Path("/home/alice/.cache/PolarsGrid/tmp")
+    assert chosen == Path("/home/alice/.cache/ArpoGrid/tmp")
 
     # If first candidate is also on tmpfs -> skips to /var/tmp
     chosen2 = resolve_default_temp_root(

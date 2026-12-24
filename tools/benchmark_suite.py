@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducible headless benchmark suite for PolarsGrid (1M / 5M / 10M+ rows).
+"""Reproducible headless benchmark suite for ArpoGrid (1M / 5M / 10M+ rows).
 
 Measures all core out-of-core operations with continuous 25 ms Peak-RSS sampling
 (capturing real in-flight spikes rather than post-GC RSS) plus Temp-Disk usage:
@@ -139,7 +139,7 @@ class PeakRssSampler:
         self.start_rss_bytes = self.sample_now(include_disk=True)
         self._thread = threading.Thread(
             target=self._run,
-            name="polarsgrid-rss-sampler",
+            name="arpogrid-rss-sampler",
             daemon=True,
         )
         self._thread.start()
@@ -332,7 +332,7 @@ def run_benchmark_suite(
     """Run all 8 core benchmarks and return a structured, JSON-serializable report."""
     managed_tmp: tempfile.TemporaryDirectory[str] | None = None
     if work_dir is None:
-        managed_tmp = tempfile.TemporaryDirectory(prefix="polarsgrid_bench_")
+        managed_tmp = tempfile.TemporaryDirectory(prefix="arpogrid_bench_")
         base_dir = Path(managed_tmp.name)
     else:
         base_dir = Path(work_dir)
@@ -656,7 +656,7 @@ def format_markdown_report(report: dict[str, Any]) -> str:
     meta = report["meta"]
     summary = report["summary"]
     lines = [
-        f"## PolarsGrid Benchmark Report — {meta['rows']:,} rows (`{meta['profile']}`)",
+        f"## ArpoGrid Benchmark Report — {meta['rows']:,} rows (`{meta['profile']}`)",
         "",
         (
             f"- **Dataset:** `{meta['dataset']}` ({meta['csv_size_mb']:.2f} MB CSV) | "
@@ -719,7 +719,7 @@ def compare_reports(baseline: dict[str, Any], current: dict[str, Any]) -> str:
         return f"{ratio:.2f}x ({_pct_delta(old_s, new_s)})"
 
     lines = [
-        "## PolarsGrid Benchmark Comparison",
+        "## ArpoGrid Benchmark Comparison",
         "",
         (
             f"- **Baseline:** {b_meta['rows']:,} rows (`{b_meta['profile']}`, "
@@ -773,7 +773,7 @@ def compare_reports(baseline: dict[str, Any], current: dict[str, Any]) -> str:
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "PolarsGrid Benchmark Suite "
+            "ArpoGrid Benchmark Suite "
             "(Import, Scroll, Filter, Sort, Dedup, Split, Formula, Export)"
         )
     )

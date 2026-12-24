@@ -62,10 +62,13 @@ from csv_editor.i18n import t
 
 _ROW_ID_SCHEMA = ROW_ID_SCHEMA
 _REGEX_PROBE_SERIES = pl.Series("", [""], dtype=pl.String)
+MAX_REGEX_PATTERN_LEN: int = 10_000
 
 
 def is_polars_regex_supported(pattern: str, case_sensitive: bool = False) -> bool:
     """Return True if Polars' Rust regex engine accepts `pattern` natively."""
+    if len(pattern) > MAX_REGEX_PATTERN_LEN:
+        return False
     effective = pattern if case_sensitive else f"(?i){pattern}"
     try:
         _REGEX_PROBE_SERIES.str.contains(effective, literal=False)
@@ -79,6 +82,8 @@ def validate_regex_pattern(pattern: str, case_sensitive: bool = False) -> str | 
 
     Returns ``None`` if valid in either engine, or a localized error message otherwise.
     """
+    if len(pattern) > MAX_REGEX_PATTERN_LEN:
+        return t("engine.operations.invalid_regex")
     if is_polars_regex_supported(pattern, case_sensitive=case_sensitive):
         return None
     flags = 0 if case_sensitive else re.IGNORECASE
@@ -276,6 +281,7 @@ def _apply_filter_plan(
     df: pl.DataFrame,
     polars_filters: Sequence[FilterCondition],
     py_regex_filters: Sequence[tuple[str, re.Pattern[str], bool]],
+    cancel: CancelToken | None = None,
 ) -> pl.DataFrame:
     """Apply Polars-native filters first, then any Python-`re` fallback filters on a batch."""
     if polars_filters:
@@ -288,10 +294,12 @@ def _apply_filter_plan(
             break
         vals = df.get_column(col_id).cast(pl.String, strict=False).fill_null("").to_list()
         search = compiled_re.search
-        if negate:
-            mask = [search(v) is None for v in vals]
-        else:
-            mask = [search(v) is not None for v in vals]
+        mask: list[bool] = []
+        for idx, v in enumerate(vals):
+            if cancel is not None and (idx & 1023) == 0:
+                cancel.raise_if_cancelled()
+            matched = search(v) is not None
+            mask.append((not matched) if negate else matched)
         df = df.filter(pl.Series("_py_re_mask", mask, dtype=pl.Boolean))
     return df
 
@@ -370,9 +378,9 @@ def apply_filters_and_sort_op(
                     use_cache=use_batch_cache,
                     row_id_col="__row_id__",
                 )
-                filtered_ids = _apply_filter_plan(df, polars_filters, py_regex_filters)[
-                    "__row_id__"
-                ].to_numpy()
+                filtered_ids = _apply_filter_plan(
+                    df, polars_filters, py_regex_filters, cancel=cancel
+                )["__row_id__"].to_numpy()
                 if filtered_ids.size > 0:
                     yield filtered_ids.astype(np.uint32, copy=False)
 
@@ -410,7 +418,7 @@ def apply_filters_and_sort_op(
                     row_id_col="__row_id__",
                 )
                 if filters:
-                    df = _apply_filter_plan(df, polars_filters, py_regex_filters)
+                    df = _apply_filter_plan(df, polars_filters, py_regex_filters, cancel=cancel)
 
                 if df.height > 0:
                     yield df.select(["__row_id__", *sort_col_ids])
@@ -603,7 +611,7 @@ def distinct_column_sample_op(
                 use_cache=(temp_store.memory_mode != "eco"),
             )
             matched_series = _apply_filter_plan(
-                df, other_polars_filters, other_py_regex_filters
+                df, other_polars_filters, other_py_regex_filters, cancel=cancel
             )[col_id]
             for val in matched_series.unique().to_list():
                 if _add_val(val):
@@ -1248,9 +1256,14 @@ def replace_all_op(
                         raw_cnt = int(counts_s.sum() or 0)
                         if raw_cnt > 0:
                             col_phys_matches += cnt_here
+                            eff_replacement = (
+                                replacement.replace("$", "$$")
+                                if (not regex and not polars_literal)
+                                else replacement
+                            )
                             replaced = str_series.str.replace_all(
                                 polars_pattern,
-                                replacement,
+                                eff_replacement,
                                 literal=polars_literal,
                             )
                         else:

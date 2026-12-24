@@ -13,7 +13,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   resolve-meta:
@@ -26,7 +26,10 @@ jobs:
       - name: Determine release version and pre-release flag
         id: meta
         shell: bash
+        env:
+          INPUT_RELEASE_VERSION: ${{ inputs.release_version }}
         run: |
+          set -euo pipefail
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
             VERSION="${TAG#v}"
@@ -36,11 +39,15 @@ jobs:
               IS_PRE="false"
             fi
           else
-            VERSION="${{ inputs.release_version }}"
+            VERSION="${INPUT_RELEASE_VERSION}"
             IS_PRE="true"
           fi
-          echo "release_version=${VERSION}" >> "${GITHUB_OUTPUT}"
-          echo "is_prerelease=${IS_PRE}" >> "${GITHUB_OUTPUT}"
+          if [[ -n "${VERSION}" && ! "${VERSION}" =~ ^[0-9A-Za-z._-]+$ ]]; then
+            echo "::error::Invalid release_version '${VERSION}' (allowed: ^[0-9A-Za-z._-]+$)" >&2
+            exit 1
+          fi
+          printf 'release_version=%s\n' "${VERSION}" >> "${GITHUB_OUTPUT}"
+          printf 'is_prerelease=%s\n' "${IS_PRE}" >> "${GITHUB_OUTPUT}"
           echo "Resolved release_version='${VERSION}', is_prerelease='${IS_PRE}'"
 
   macos:
@@ -50,7 +57,13 @@ jobs:
     with:
       arch: arm64
       release_version: ${{ needs.resolve-meta.outputs.release_version }}
-    secrets: inherit
+    secrets:
+      APPLE_CERT_P12: ${{ secrets.APPLE_CERT_P12 }}
+      APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+      APPLE_DEVELOPER_ID: ${{ secrets.APPLE_DEVELOPER_ID }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
 
   windows:
     name: Windows
@@ -71,9 +84,11 @@ jobs:
     needs: [resolve-meta, macos, windows, linux]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download all platform release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: release-assets
           merge-multiple: true
@@ -82,7 +97,7 @@ jobs:
         run: ls -lh release-assets
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           prerelease: ${{ needs.resolve-meta.outputs.is_prerelease == 'true' }}
           generate_release_notes: true

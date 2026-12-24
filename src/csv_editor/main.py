@@ -25,7 +25,7 @@ from csv_editor.i18n import (
 
 def _run_headless_cli(cli_args: list[str]) -> int:
     """Execute a saved `.csvrecipe.json` template headless without importing Qt."""
-    env_lang = os.environ.get("POLARSGRID_LANG", "").strip()
+    env_lang = os.environ.get("ARPOGRID_LANG", "").strip()
     if env_lang:
         set_language(env_lang)
 
@@ -132,7 +132,7 @@ def main(argv: list[str] | None = None) -> int:
     if args and args[0] in ("--version", "-V"):
         from csv_editor import __version__
 
-        print(f"PolarsGrid {__version__}")
+        print(f"ArpoGrid {__version__}")
         return 0
 
     if args and args[0] == "run":

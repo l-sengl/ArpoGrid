@@ -38,6 +38,7 @@ from csv_editor.engine.types import (
     excel_col_name,
 )
 from csv_editor.i18n import t
+from csv_editor.ui._text_safety import escape_html
 
 
 def _dtype_badge(col: ColumnRef) -> str:
@@ -294,7 +295,10 @@ class ColumnTypeDialog(QDialog):
         try:
             pairs = self._engine.preview_column_type_conversion(cfg, max_samples=20)
         except Exception as exc:  # noqa: BLE001
-            self.preview_info_label.setText(t("dialogs.column_type.preview_error", error=exc))
+            self.preview_info_label.setTextFormat(Qt.TextFormat.RichText)
+            self.preview_info_label.setText(
+                t("dialogs.column_type.preview_error", error=escape_html(exc))
+            )
             self.preview_table.setRowCount(0)
             return
 

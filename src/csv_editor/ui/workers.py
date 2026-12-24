@@ -64,7 +64,6 @@ class TaskWorker(QRunnable):
         try:
             self.cancel_token.raise_if_cancelled()
             result = self._fn(self.cancel_token, self._emit_progress)
-            self.cancel_token.raise_if_cancelled()
         except OperationCancelledError:
             self.signals.cancelled.emit()
         except Exception as exc:  # noqa: BLE001

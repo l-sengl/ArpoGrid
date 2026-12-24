@@ -7,8 +7,10 @@ No PySide6 / Qt imports are permitted in this module.
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import replace
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -67,13 +69,70 @@ from csv_editor.i18n import t
 # ---------------------------------------------------------------------------
 
 
+_EXACT_INT_STR_RE = re.compile(r"^[+-]?\d+$")
+
+
+def _try_exact_int(v: Any) -> int | None:
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, int):
+        return v
+    if isinstance(v, str):
+        s = v.strip()
+        if _EXACT_INT_STR_RE.match(s):
+            try:
+                return int(s)
+            except ValueError:
+                return None
+    return None
+
+
 def build_number_series_fn(src_vals: list[Any]) -> Callable[[int], Any] | None:
     """`fn(k)` continuing a numeric series (single value: +1; 2+: constant linear step).
 
+    Uses exact Python `int` arithmetic for integer series (preserving >53-bit / >64-bit IDs)
+    and exact `Decimal` arithmetic for floating-point series without truncating small values.
     Strings with leading zeros (`"00123"`) keep their width (`"00124"`).
     """
     if not src_vals:
         return None
+
+    # 1. Exact integer path (preserves arbitrary-precision IDs beyond 2^53 and 2^63)
+    exact_ints = [_try_exact_int(v) for v in src_vals]
+    if all(x is not None for x in exact_ints):
+        ints = [int(x) for x in exact_ints if x is not None]
+        if len(ints) == 1:
+            int_step = 1
+        else:
+            int_step = ints[1] - ints[0]
+            for i in range(2, len(ints)):
+                if ints[i] - ints[i - 1] != int_step:
+                    return None
+        width = 0
+        if all(
+            isinstance(v, str)
+            and len(v.strip()) >= 2
+            and v.strip().isdigit()
+            and v.strip().startswith("0")
+            for v in src_vals
+        ):
+            width = len(src_vals[0].strip())
+        base_int = ints[0]
+        preserve_str = all(isinstance(v, str) for v in src_vals) and (
+            width > 0 or abs(base_int) >= (1 << 63)
+        )
+
+        def _int_fn(k: int) -> Any:
+            iv = base_int + k * int_step
+            if width:
+                return str(iv).zfill(width) if iv >= 0 else str(iv)
+            if preserve_str or not (-(1 << 63) <= iv <= (1 << 63) - 1):
+                return str(iv)
+            return iv
+
+        return _int_fn
+
+    # 2. Floating-point / Decimal path (no blanket round(val, 10) that destroys 1e-12)
     parsed = [try_parse_float(v) for v in src_vals]
     if any(x is None for x in parsed):
         return None
@@ -83,28 +142,30 @@ def build_number_series_fn(src_vals: list[Any]) -> Callable[[int], Any] | None:
     else:
         step_val = nums[1] - nums[0]
         for i in range(2, len(nums)):
-            if not math.isclose(nums[i] - nums[i - 1], step_val, rel_tol=1e-9, abs_tol=1e-9):
+            if not math.isclose(nums[i] - nums[i - 1], step_val, rel_tol=1e-9, abs_tol=1e-15):
                 return None
-    all_ints = all(x.is_integer() for x in nums) and step_val.is_integer()
-    width = 0
-    if all_ints and all(
-        isinstance(v, str)
-        and len(v.strip()) >= 2
-        and v.strip().isdigit()
-        and v.strip().startswith("0")
-        for v in src_vals
-    ):
-        width = len(src_vals[0].strip())
+
+    try:
+        dec_base = Decimal(str(nums[0]))
+        dec_step = (
+            Decimal("1")
+            if len(nums) == 1
+            else (Decimal(str(nums[1])) - dec_base)
+        )
+    except InvalidOperation:
+        dec_base = None
+        dec_step = None
+
     base = nums[0]
 
-    def _fn(k: int) -> Any:
-        val = base + k * step_val
-        if all_ints:
-            iv = int(round(val))
-            return str(iv).zfill(width) if width and iv >= 0 else (str(iv) if width else iv)
-        return round(val, 10)
+    def _float_fn(k: int) -> Any:
+        if dec_base is not None and dec_step is not None:
+            val = float(dec_base + dec_step * k)
+        else:
+            val = base + k * step_val
+        return 0.0 if val == 0.0 else val
 
-    return _fn
+    return _float_fn
 
 
 def build_series_fn(src_vals: list[Any]) -> Callable[[int], Any] | None:

@@ -1,12 +1,12 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec for building the native macOS `PolarsGrid.app` bundle.
+"""PyInstaller spec for building the native macOS `ArpoGrid.app` bundle.
 
 Usage (from repository root on macOS):
-    uv run pyinstaller --noconfirm --clean packaging/macos/PolarsGrid.spec
+    uv run pyinstaller --noconfirm --clean packaging/macos/ArpoGrid.spec
 
 Optional environment variables:
-    POLARSGRID_MACOS_ARCH: Target architecture ("arm64", "x86_64", or "universal2").
-                           Defaults to the native host architecture.
+    ARPOGRID_MACOS_ARCH: Target architecture ("arm64", "x86_64", or "universal2").
+                         Defaults to the native host architecture.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ SPEC_DIR = Path(SPECPATH).resolve()
 REPO_ROOT = SPEC_DIR.parent.parent
 SRC_DIR = REPO_ROOT / "src"
 LOCALES_DIR = SRC_DIR / "csv_editor" / "locales"
-ICON_PATH = SPEC_DIR / "PolarsGrid.icns"
+ICON_PATH = SPEC_DIR / "ArpoGrid.icns"
 PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
 
 
@@ -37,7 +37,7 @@ def _read_app_version() -> str:
 
 
 APP_VERSION = _read_app_version()
-TARGET_ARCH = os.environ.get("POLARSGRID_MACOS_ARCH", "").strip() or None
+TARGET_ARCH = os.environ.get("ARPOGRID_MACOS_ARCH", "").strip() or None
 
 datas: list[tuple[str, str]] = [
     (str(LOCALES_DIR), "csv_editor/locales"),
@@ -59,9 +59,9 @@ for pkg in ("ijson", "charset_normalizer"):
     hiddenimports.extend(collect_submodules(pkg))
 
 INFO_PLIST: dict[str, object] = {
-    "CFBundleName": "PolarsGrid",
-    "CFBundleDisplayName": "PolarsGrid",
-    "CFBundleIdentifier": "io.github.polarsgrid.PolarsGrid",
+    "CFBundleName": "ArpoGrid",
+    "CFBundleDisplayName": "ArpoGrid",
+    "CFBundleIdentifier": "io.github.arpogrid.ArpoGrid",
     "CFBundleShortVersionString": APP_VERSION,
     "CFBundleVersion": APP_VERSION,
     "CFBundlePackageType": "APPL",
@@ -130,7 +130,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name="PolarsGrid",
+    name="ArpoGrid",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -152,13 +152,13 @@ coll = COLLECT(
     strip=False,
     upx=False,
     upx_exclude=[],
-    name="PolarsGrid",
+    name="ArpoGrid",
 )
 
 app = BUNDLE(
     coll,
-    name="PolarsGrid.app",
+    name="ArpoGrid.app",
     icon=str(ICON_PATH) if ICON_PATH.is_file() else None,
-    bundle_identifier="io.github.polarsgrid.PolarsGrid",
+    bundle_identifier="io.github.arpogrid.ArpoGrid",
     info_plist=INFO_PLIST,
 )

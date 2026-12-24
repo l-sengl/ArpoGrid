@@ -8,7 +8,9 @@ overrides, configurable CSV dialect/encoding/EOL, progress reporting, and cancel
 from __future__ import annotations
 
 import csv
+import errno
 import os
+import stat
 import sys
 import time
 import uuid
@@ -22,6 +24,11 @@ import polars as pl
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from csv_editor.engine.file_lock import (
+    ExternalModificationError,
+    FileFingerprint,
+    has_external_modification,
+)
 from csv_editor.engine.temp_store import TempStore
 from csv_editor.engine.types import (
     BATCH_SIZE,
@@ -860,12 +867,51 @@ def read_columns_for_physical_ids(
     return result
 
 
-def _format_csv_cell(value: Any) -> str:
+_FORMULA_TRIGGER_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_FSYNC_IGNORABLE_ERRNOS = frozenset(
+    e
+    for e in (
+        getattr(errno, "EINVAL", None),
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EOPNOTSUPP", None),
+        getattr(errno, "EROFS", None),
+        getattr(errno, "EBADF", None),
+    )
+    if e is not None
+)
+
+
+def _format_csv_cell(value: Any, *, sanitize_formulas: bool = False) -> str:
     if value is None:
         return ""
-    if isinstance(value, str):
-        return value
-    return str(value)
+    text = value if isinstance(value, str) else str(value)
+    if sanitize_formulas and text and text[0] in _FORMULA_TRIGGER_PREFIXES:
+        return f"'{text}"
+    return text
+
+
+def _fsync_directory_posix(dir_path: Path) -> None:
+    """Best-effort directory fsync on POSIX after atomic `os.replace()`."""
+    if os.name == "nt":
+        return
+    flags = os.O_RDONLY | int(getattr(os, "O_DIRECTORY", 0))
+    try:
+        dir_fd = os.open(str(dir_path), flags)
+    except OSError:
+        return
+    try:
+        try:
+            os.fsync(dir_fd)
+        except OSError as exc:
+            if exc.errno not in _FSYNC_IGNORABLE_ERRNOS and exc.errno != getattr(
+                errno, "EACCES", None
+            ):
+                raise
+    finally:
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
 
 
 def _atomic_replace_with_retry(
@@ -931,13 +977,23 @@ def export_snapshot_to_csv(
     cancel: CancelToken | None = None,
     progress: ProgressCallback = noop_progress,
     batch_size: int = BATCH_SIZE,
+    *,
+    expected_fingerprint: FileFingerprint | None = None,
 ) -> None:
     """Stream `snapshot` to a CSV file in `batch_size`-row blocks with bounded memory."""
     if batch_size <= 0:
         raise ValueError(f"batch_size must be > 0, got {batch_size}")
 
-    out_path = Path(cfg.path)
+    raw_out_path = Path(cfg.path)
+    # Resolve symlinks so `.part` is created on the target filesystem and symlinks are preserved
+    out_path = Path(os.path.realpath(raw_out_path)) if raw_out_path.is_symlink() else raw_out_path
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    orig_mode: int | None = None
+    if os.name != "nt":
+        try:
+            orig_mode = stat.S_IMODE(out_path.stat().st_mode)
+        except OSError:
+            orig_mode = None
     tmp_path = out_path.parent / f".{out_path.name}.{os.getpid()}.{uuid.uuid4().hex[:10]}.part"
 
     use_view_order = only_visible or (
@@ -983,16 +1039,20 @@ def export_snapshot_to_csv(
                         lineterminator=cfg.line_terminator,
                     )
                 else:
+                    # Parity with importer QUOTE_NONE (no backslash escaping that corrupts paths)
                     writer = csv.writer(
                         fh,
                         delimiter=cfg.delimiter,
                         quoting=csv.QUOTE_NONE,
-                        escapechar="\\",
+                        escapechar=None,
                         lineterminator=cfg.line_terminator,
                     )
 
+                sanitize = bool(cfg.sanitize_formulas)
                 if cfg.include_header:
-                    writer.writerow([col.name for col in columns])
+                    writer.writerow(
+                        [_format_csv_cell(col.name, sanitize_formulas=sanitize) for col in columns]
+                    )
 
                 while written_rows < total_rows:
                     if cancel is not None:
@@ -1030,10 +1090,19 @@ def export_snapshot_to_csv(
                     ordered_cols = [col_data[cid] for cid in col_ids]
 
                     if ordered_cols:
-                        rows_iter = (
-                            [_format_csv_cell(col_vals[i]) for col_vals in ordered_cols]
-                            for i in range(actual_chunk)
-                        )
+                        if sanitize:
+                            rows_iter = (
+                                [
+                                    _format_csv_cell(col_vals[i], sanitize_formulas=True)
+                                    for col_vals in ordered_cols
+                                ]
+                                for i in range(actual_chunk)
+                            )
+                        else:
+                            rows_iter = (
+                                [_format_csv_cell(col_vals[i]) for col_vals in ordered_cols]
+                                for i in range(actual_chunk)
+                            )
                         writer.writerows(rows_iter)
                     else:
                         writer.writerows([] for _ in range(actual_chunk))
@@ -1052,8 +1121,9 @@ def export_snapshot_to_csv(
                 fh.flush()
                 try:
                     os.fsync(fh.fileno())
-                except OSError:
-                    pass
+                except OSError as exc:
+                    if exc.errno not in _FSYNC_IGNORABLE_ERRNOS:
+                        raise
         except UnicodeEncodeError as exc:
             raise _format_encoding_error(exc, cfg.encoding) from exc
 
@@ -1066,9 +1136,22 @@ def export_snapshot_to_csv(
                 )
             )
 
+        if orig_mode is not None:
+            try:
+                os.chmod(tmp_path, orig_mode)
+            except OSError:
+                pass
+
         if cancel is not None:
             cancel.raise_if_cancelled()
+        if expected_fingerprint is not None and has_external_modification(
+            out_path, expected_fingerprint
+        ):
+            raise ExternalModificationError(
+                t("dialogs.lock.external_mod_msg", name=out_path.name)
+            )
         _atomic_replace_with_retry(tmp_path, out_path)
+        _fsync_directory_posix(out_path.parent)
         progress(100, t("engine.exporter.done", rows=total_rows))
     except BaseException:
         tmp_path.unlink(missing_ok=True)

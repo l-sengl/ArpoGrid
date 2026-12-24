@@ -20,7 +20,7 @@ import datetime
 import math
 import re
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from decimal import ROUND_DOWN, ROUND_HALF_UP, ROUND_UP, Decimal, InvalidOperation
 from pathlib import Path
@@ -44,6 +44,7 @@ from csv_editor.engine._formula_agg import (
     column_has_dynamic_criteria_syntax,
     eval_conditional_agg_streaming,
     has_unescaped_wildcards,
+    search_calc_wildcard,
     unescape_calc_wildcards,
     wildcard_to_regex,
 )
@@ -357,8 +358,11 @@ def _calc_round(val: float, digits: int) -> float:
     if digits < -308:
         return 0.0
     try:
-        nudged = val * (1.0 + 1e-12)
-        dec = Decimal(str(nudged))
+        dec = (
+            Decimal(f"{val:.15g}")
+            if digits > 0 and abs(val) < float(1 << 53)
+            else Decimal(str(val))
+        )
         quant = Decimal(f"1E{-digits}")
         rounded = float(dec.quantize(quant, rounding=ROUND_HALF_UP))
     except (InvalidOperation, ValueError, OverflowError) as exc:
@@ -523,23 +527,25 @@ def _validate_range_ref(
     return cols, r_start, r_end
 
 
-def _stream_range_values(
+MAX_CALC_CONCAT_CHARS: int = 10_000_000
+
+
+def _iter_range_values(
     ref: RangeRef,
     snapshot: TableSnapshot,
     overlay: EditOverlay,
     temp_store: TempStore,
-) -> list[Any]:
-    """Read values for a range reference in row-major order (left-to-right, top-to-bottom)."""
+) -> Iterator[Any]:
+    """Stream values for a range reference in row-major order in bounded 65k-row batches."""
     cols, r_start, r_end = _validate_range_ref(ref, snapshot)
     if r_start >= r_end or not cols:
-        return []
+        return
 
     row_ids_path = (
         snapshot.view_row_ids_path
         if snapshot.view_row_ids_path is not None
         else snapshot.base_row_ids_path
     )
-    out: list[Any] = []
     pos = r_start
     while pos < r_end:
         take = min(BATCH_SIZE, r_end - pos)
@@ -549,14 +555,23 @@ def _stream_range_values(
             pids = range(pos, pos + take)
         col_data = read_columns_for_physical_ids(cols, pids, temp_store, overlay=overlay)
         if len(cols) == 1:
-            out.extend(col_data[cols[0].col_id])
+            yield from col_data[cols[0].col_id]
         else:
             col_lists = [col_data[c.col_id] for c in cols]
             for r_i in range(len(pids)):
                 for cl in col_lists:
-                    out.append(cl[r_i])
+                    yield cl[r_i]
         pos += take
-    return out
+
+
+def _stream_range_values(
+    ref: RangeRef,
+    snapshot: TableSnapshot,
+    overlay: EditOverlay,
+    temp_store: TempStore,
+) -> list[Any]:
+    """Read values for a range reference in row-major order (left-to-right, top-to-bottom)."""
+    return list(_iter_range_values(ref, snapshot, overlay, temp_store))
 
 
 def _aggregate_range(
@@ -956,17 +971,30 @@ def _eval_calc_func(
                     total_ne += 1
             return total_ne
 
-        nums: list[float] = []
+        total_sum = 0.0
+        num_count = 0
+        min_v: float | None = None
+        max_v: float | None = None
+
+        def _acc_num(val_f: float) -> None:
+            nonlocal total_sum, num_count, min_v, max_v
+            total_sum += val_f
+            num_count += 1
+            if min_v is None or val_f < min_v:
+                min_v = val_f
+            if max_v is None or val_f > max_v:
+                max_v = val_f
+
         for arg, is_lit in zip(args, is_literal_arg, strict=True):
             if isinstance(arg, RangeRef):
-                for v in _stream_range_values(arg, snapshot, overlay, temp_store):
+                for v in _iter_range_values(arg, snapshot, overlay, temp_store):
                     if is_calc_error_value(v):
                         if canon == "COUNT":
                             continue
                         raise CalcError(str(v), _error_detail_for_code(str(v)))
                     parsed = _parse_calc_float(v)
                     if parsed is not None:
-                        nums.append(parsed)
+                        _acc_num(parsed)
             else:
                 if is_calc_error_value(arg):
                     if canon == "COUNT":
@@ -974,27 +1002,27 @@ def _eval_calc_func(
                     raise CalcError(str(arg), _error_detail_for_code(str(arg)))
                 if isinstance(arg, bool):
                     if is_lit:
-                        nums.append(1.0 if arg else 0.0)
+                        _acc_num(1.0 if arg else 0.0)
                     continue
                 parsed = _parse_calc_float(arg)
                 if parsed is not None:
-                    nums.append(parsed)
+                    _acc_num(parsed)
                 elif is_lit and isinstance(arg, str) and canon != "COUNT":
                     raise CalcError(ERR_VALUE, t("engine.formulas.err_invalid_value"))
         if canon == "COUNT":
-            return len(nums)
+            return num_count
         if canon == "SUM":
-            return sum(nums)
-        if not nums:
+            return total_sum
+        if num_count == 0:
             if canon == "AVG":
                 raise CalcError(ERR_DIV0, t("engine.formulas.err_div_zero"))
             return 0
         if canon == "AVG":
-            return sum(nums) / len(nums)
+            return total_sum / num_count
         if canon == "MIN":
-            return min(nums)
+            return min_v if min_v is not None else 0
         if canon == "MAX":
-            return max(nums)
+            return max_v if max_v is not None else 0
 
     if canon == "ROUND":
         if not (1 <= len(args) <= 2):
@@ -1061,12 +1089,21 @@ def _eval_calc_func(
         if not args:
             raise CalcError(ERR_VALUE, t("engine.formulas.err_invalid_args", name=orig_name))
         parts: list[str] = []
+        total_chars = 0
         for a in args:
             if isinstance(a, RangeRef):
-                for v in _stream_range_values(a, snapshot, overlay, temp_store):
-                    parts.append(_to_text(v))
+                for v in _iter_range_values(a, snapshot, overlay, temp_store):
+                    txt = _to_text(v)
+                    total_chars += len(txt)
+                    if total_chars > MAX_CALC_CONCAT_CHARS:
+                        raise CalcError(ERR_VALUE, t("engine.formulas.err_invalid_value"))
+                    parts.append(txt)
             else:
-                parts.append(_to_text(a))
+                txt = _to_text(a)
+                total_chars += len(txt)
+                if total_chars > MAX_CALC_CONCAT_CHARS:
+                    raise CalcError(ERR_VALUE, t("engine.formulas.err_invalid_value"))
+                parts.append(txt)
         return "".join(parts)
 
     if canon == "REPLACE":
@@ -1111,24 +1148,36 @@ def _eval_calc_func(
     if canon in ("AND", "OR"):
         if not args:
             raise CalcError(ERR_VALUE, t("engine.formulas.err_invalid_args", name=orig_name))
-        bool_vals: list[bool] = []
+        saw_bool = False
+        result_b = True if canon == "AND" else False
         for a in args:
             if isinstance(a, RangeRef):
-                for v in _stream_range_values(a, snapshot, overlay, temp_store):
+                for v in _iter_range_values(a, snapshot, overlay, temp_store):
                     _check_error(v)
                     if v is None or (isinstance(v, str) and not v.strip()):
                         continue
                     if isinstance(v, bool):
-                        bool_vals.append(v)
+                        bv = v
                     else:
                         parsed = _parse_calc_float(v)
-                        if parsed is not None:
-                            bool_vals.append(parsed != 0.0)
+                        if parsed is None:
+                            continue
+                        bv = parsed != 0.0
+                    saw_bool = True
+                    if canon == "AND" and not bv:
+                        result_b = False
+                    elif canon == "OR" and bv:
+                        result_b = True
             else:
-                bool_vals.append(_to_bool(a))
-        if not bool_vals:
+                bv = _to_bool(a)
+                saw_bool = True
+                if canon == "AND" and not bv:
+                    result_b = False
+                elif canon == "OR" and bv:
+                    result_b = True
+        if not saw_bool:
             raise CalcError(ERR_VALUE, t("engine.formulas.err_invalid_value"))
-        return all(bool_vals) if canon == "AND" else any(bool_vals)
+        return result_b
 
     if canon == "NOT":
         if len(args) != 1:
@@ -1171,10 +1220,10 @@ def _eval_calc_func(
             raise CalcError(ERR_VALUE, t("engine.formulas.err_invalid_value"))
         sub = haystack[start_1 - 1 :]
         if has_unescaped_wildcards(needle):
-            m = re.search(wildcard_to_regex(needle, anchor=False), sub)
-            if m is None:
+            pos_w = search_calc_wildcard(needle, sub)
+            if pos_w == -1:
                 raise CalcError(ERR_VALUE, t("engine.formulas.err_invalid_value"))
-            return start_1 + m.start()
+            return start_1 + pos_w
         lit = unescape_calc_wildcards(needle)
         if lit == "":
             return start_1
@@ -1189,17 +1238,24 @@ def _eval_calc_func(
         delim = _to_text(args[0])
         ignore_empty = _to_bool(args[1])
         joined: list[str] = []
+        total_chars = 0
         for a in args[2:]:
             if isinstance(a, RangeRef):
-                for v in _stream_range_values(a, snapshot, overlay, temp_store):
+                for v in _iter_range_values(a, snapshot, overlay, temp_store):
                     txt = _to_text(v)
                     if ignore_empty and txt == "":
                         continue
+                    total_chars += len(txt) + (len(delim) if joined else 0)
+                    if total_chars > MAX_CALC_CONCAT_CHARS:
+                        raise CalcError(ERR_VALUE, t("engine.formulas.err_invalid_value"))
                     joined.append(txt)
             else:
                 txt = _to_text(a)
                 if ignore_empty and txt == "":
                     continue
+                total_chars += len(txt) + (len(delim) if joined else 0)
+                if total_chars > MAX_CALC_CONCAT_CHARS:
+                    raise CalcError(ERR_VALUE, t("engine.formulas.err_invalid_value"))
                 joined.append(txt)
         return delim.join(joined)
 
@@ -1861,12 +1917,21 @@ class FormulaCompiler:
                     if a0 is None:
                         return None
                     num, err = _arith_num(a0)
-                    nudged = num * (1.0 + 1e-12)
-                    if digits >= 0:
-                        rounded = nudged.round(digits, mode="half_away_from_zero")
+                    if digits == 0:
+                        rounded = num.round(0, mode="half_away_from_zero")
+                    elif digits > 0:
+                        scale = 10.0 ** digits
+                        adj = pl.when(num.abs() * scale < 1e14).then(
+                            num * (1.0 + 1e-15)
+                        ).otherwise(num)
+                        rounded = (
+                            pl.when(num.abs() >= float(1 << 53))
+                            .then(num)
+                            .otherwise(adj.round(digits, mode="half_away_from_zero"))
+                        )
                     else:
                         inv = 10.0 ** (-digits)
-                        rounded = (nudged / inv).round(0, mode="half_away_from_zero") * inv
+                        rounded = (num / inv).round(0, mode="half_away_from_zero") * inv
                     rounded = pl.when(rounded == 0.0).then(0.0).otherwise(rounded)
                     return _CompiledNode(val=rounded, err=err, kind="num")
 
@@ -2218,16 +2283,18 @@ class FormulaCompiler:
                         step = 10.0 ** (-digits)
                         r = ax.round(digits)
                         if canon == "ROUNDUP":
-                            mag = pl.when(r >= ax).then(r).otherwise((r + step).round(digits))
+                            raw_mag = pl.when(r >= ax).then(r).otherwise((r + step).round(digits))
                         else:
-                            mag = pl.when(r <= ax).then(r).otherwise((r - step).round(digits))
+                            raw_mag = pl.when(r <= ax).then(r).otherwise((r - step).round(digits))
+                        mag = pl.when(ax >= float(1 << 53)).then(ax).otherwise(raw_mag)
                     else:
                         inv = 10.0 ** (-digits)
                         q = (ax / inv).round(0) * inv
                         if canon == "ROUNDUP":
-                            mag = pl.when(q >= ax).then(q).otherwise(q + inv)
+                            raw_mag = pl.when(q >= ax).then(q).otherwise(q + inv)
                         else:
-                            mag = pl.when(q <= ax).then(q).otherwise(q - inv)
+                            raw_mag = pl.when(q <= ax).then(q).otherwise(q - inv)
+                        mag = pl.when(ax >= inv * float(1 << 53)).then(ax).otherwise(raw_mag)
                     signed = (
                         pl.when(num == 0.0)
                         .then(0.0)
@@ -2600,15 +2667,17 @@ class FormulaCompiler:
 
                     # Case 2: Row-wise relative criteria (e.g. `=COUNTIF($A:$A; A2)`)
                     # -> O(N) 65k-batch Polars hash aggregation + O(1) per-row lookup!
+                    # Dynamic expression criteria like `">" & B1` must fall back to the
+                    # exact evaluator so comparison operators & wildcards are interpreted.
+                    if not isinstance(crit_arg, CellRefNode):
+                        return None
                     if len(crit_cols) != 1 or (sum_cols is not None and len(sum_cols) != 1):
                         return None
                     # Check full criteria column across all batches for dynamic operator/wildcard
                     # syntax (`">10"`, `"*abc*"`); when lookup col == range col, reuse the
                     # deduplicated hash-agg keys in O(unique_keys) instead of scanning twice.
                     same_lookup_col = False
-                    if isinstance(crit_arg, CellRefNode) and 0 <= crit_arg.col_idx < len(
-                        self._snapshot.columns
-                    ):
+                    if 0 <= crit_arg.col_idx < len(self._snapshot.columns):
                         lookup_col_ref = self._snapshot.columns[crit_arg.col_idx]
                         if lookup_col_ref.col_id == crit_cols[0].col_id:
                             same_lookup_col = True
@@ -2732,16 +2801,312 @@ _BLOCKED_PYTHON_NAMES: frozenset[str] = frozenset(
     }
 )
 
+_BLOCKED_ATTR_NAMES: frozenset[str] = _BLOCKED_PYTHON_NAMES | frozenset(
+    {
+        # String format attribute-traversal vectors
+        "format",
+        "format_map",
+        # Frame / generator / coroutine / traceback / code introspection vectors
+        "gi_frame",
+        "gi_code",
+        "gi_yieldfrom",
+        "cr_frame",
+        "cr_code",
+        "cr_await",
+        "ag_frame",
+        "ag_code",
+        "tb_frame",
+        "tb_next",
+        "f_back",
+        "f_globals",
+        "f_builtins",
+        "f_locals",
+        "f_code",
+        "co_consts",
+        "func_globals",
+        "func_code",
+        "im_func",
+        "im_self",
+        "im_class",
+        # Polars callback / I/O / module-leak attributes
+        "map_elements",
+        "map_batches",
+        "map_groups",
+        "map_dict",
+        "selectors",
+        "read_csv",
+        "read_parquet",
+        "read_ipc",
+        "read_json",
+        "read_ndjson",
+        "read_database",
+        "read_excel",
+        "read_clipboard",
+        "scan_csv",
+        "scan_parquet",
+        "scan_ipc",
+        "scan_ndjson",
+        "write_csv",
+        "write_parquet",
+        "write_ipc",
+        "write_json",
+        "write_ndjson",
+        "write_database",
+        "write_excel",
+        "write_clipboard",
+        "sink_csv",
+        "sink_parquet",
+        "sink_ipc",
+        "sink_ndjson",
+        # Common stdlib module leaks on raw modules
+        "os",
+        "sys",
+        "builtins",
+        "bltns",
+        "enum",
+        "subprocess",
+        "importlib",
+        "pathlib",
+    }
+)
+
+_ALLOWED_EXPR_AST_NODES: tuple[type[ast.AST], ...] = (
+    ast.Expression,
+    ast.Constant,
+    ast.Name,
+    ast.Load,
+    ast.Store,
+    ast.Attribute,
+    ast.Subscript,
+    ast.Slice,
+    ast.Call,
+    ast.keyword,
+    ast.BinOp,
+    ast.UnaryOp,
+    ast.BoolOp,
+    ast.Compare,
+    ast.IfExp,
+    ast.JoinedStr,
+    ast.FormattedValue,
+    ast.Tuple,
+    ast.List,
+    ast.Set,
+    ast.Dict,
+    ast.ListComp,
+    ast.SetComp,
+    ast.DictComp,
+    ast.comprehension,
+    # Operators
+    ast.Add,
+    ast.Sub,
+    ast.Mult,
+    ast.Div,
+    ast.FloorDiv,
+    ast.Mod,
+    ast.Pow,
+    ast.BitAnd,
+    ast.BitOr,
+    ast.BitXor,
+    ast.Invert,
+    ast.LShift,
+    ast.RShift,
+    ast.UAdd,
+    ast.USub,
+    ast.Not,
+    ast.And,
+    ast.Or,
+    ast.Eq,
+    ast.NotEq,
+    ast.Lt,
+    ast.LtE,
+    ast.Gt,
+    ast.GtE,
+    ast.Is,
+    ast.IsNot,
+    ast.In,
+    ast.NotIn,
+)
+
+
+class _FrozenNamespace:
+    """Immutable allowlist proxy exposing only explicitly permitted symbols (no raw modules)."""
+
+    __slots__ = ("_ns_name", "_ns_members")
+
+    def __init__(self, name: str, members: Mapping[str, Any]) -> None:
+        object.__setattr__(self, "_ns_name", name)
+        object.__setattr__(self, "_ns_members", MappingProxyType(dict(members)))
+
+    def __getattr__(self, item: str) -> Any:
+        members: Mapping[str, Any] = object.__getattribute__(self, "_ns_members")
+        if item in members:
+            return members[item]
+        ns_name: str = object.__getattribute__(self, "_ns_name")
+        raise AttributeError(f"Safe namespace {ns_name!r} has no allowed attribute {item!r}")
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("Safe namespace proxy is read-only")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("Safe namespace proxy is read-only")
+
+    def __dir__(self) -> list[str]:
+        members: Mapping[str, Any] = object.__getattribute__(self, "_ns_members")
+        return sorted(members.keys())
+
+    def __repr__(self) -> str:
+        ns_name: str = object.__getattribute__(self, "_ns_name")
+        return f"<SafeNamespace {ns_name!r}>"
+
+
+SAFE_MATH_NAMESPACE = _FrozenNamespace(
+    "math",
+    {
+        "ceil": math.ceil,
+        "comb": math.comb,
+        "copysign": math.copysign,
+        "degrees": math.degrees,
+        "e": math.e,
+        "exp": math.exp,
+        "fabs": math.fabs,
+        "factorial": math.factorial,
+        "floor": math.floor,
+        "fmod": math.fmod,
+        "fsum": math.fsum,
+        "gcd": math.gcd,
+        "hypot": math.hypot,
+        "inf": math.inf,
+        "isclose": math.isclose,
+        "isfinite": math.isfinite,
+        "isinf": math.isinf,
+        "isnan": math.isnan,
+        "isqrt": math.isqrt,
+        "lcm": math.lcm,
+        "log": math.log,
+        "log10": math.log10,
+        "log2": math.log2,
+        "modf": math.modf,
+        "nan": math.nan,
+        "perm": math.perm,
+        "pi": math.pi,
+        "pow": math.pow,
+        "prod": math.prod,
+        "radians": math.radians,
+        "remainder": math.remainder,
+        "sin": math.sin,
+        "cos": math.cos,
+        "tan": math.tan,
+        "asin": math.asin,
+        "acos": math.acos,
+        "atan": math.atan,
+        "atan2": math.atan2,
+        "sqrt": math.sqrt,
+        "tau": math.tau,
+        "trunc": math.trunc,
+    },
+)
+
+SAFE_RE_NAMESPACE = _FrozenNamespace(
+    "re",
+    {
+        "match": re.match,
+        "fullmatch": re.fullmatch,
+        "search": re.search,
+        "sub": re.sub,
+        "subn": re.subn,
+        "split": re.split,
+        "findall": re.findall,
+        "escape": re.escape,
+        "IGNORECASE": int(re.IGNORECASE),
+        "I": int(re.I),
+        "MULTILINE": int(re.MULTILINE),
+        "M": int(re.M),
+        "DOTALL": int(re.DOTALL),
+        "S": int(re.S),
+        "ASCII": int(re.ASCII),
+        "A": int(re.A),
+    },
+)
+
+SAFE_DATETIME_NAMESPACE = _FrozenNamespace(
+    "datetime",
+    {
+        "date": datetime.date,
+        "time": datetime.time,
+        "datetime": datetime.datetime,
+        "timedelta": datetime.timedelta,
+        "timezone": datetime.timezone,
+        "MINYEAR": datetime.MINYEAR,
+        "MAXYEAR": datetime.MAXYEAR,
+    },
+)
+
+_SAFE_POLARS_BASE_MEMBERS: Mapping[str, Any] = MappingProxyType(
+    {
+        # Pure expression constructors (NO I/O, NO DataFrame/LazyFrame, NO selectors/os)
+        "lit": pl.lit,
+        "when": pl.when,
+        "coalesce": pl.coalesce,
+        "concat_str": pl.concat_str,
+        "concat_list": pl.concat_list,
+        "min_horizontal": pl.min_horizontal,
+        "max_horizontal": pl.max_horizontal,
+        "sum_horizontal": pl.sum_horizontal,
+        "mean_horizontal": pl.mean_horizontal,
+        "any_horizontal": pl.any_horizontal,
+        "all_horizontal": pl.all_horizontal,
+        "cum_sum": pl.cum_sum,
+        "len": pl.len,
+        "int_range": pl.int_range,
+        "date": pl.date,
+        "datetime": pl.datetime,
+        "time": pl.time,
+        "duration": pl.duration,
+        "struct": pl.struct,
+        # Safe DataType tokens for `.cast(...)`
+        "String": pl.String,
+        "Utf8": pl.String,
+        "Int8": pl.Int8,
+        "Int16": pl.Int16,
+        "Int32": pl.Int32,
+        "Int64": pl.Int64,
+        "UInt8": pl.UInt8,
+        "UInt16": pl.UInt16,
+        "UInt32": pl.UInt32,
+        "UInt64": pl.UInt64,
+        "Float32": pl.Float32,
+        "Float64": pl.Float64,
+        "Boolean": pl.Boolean,
+        "Date": pl.Date,
+        "Datetime": pl.Datetime,
+        "Time": pl.Time,
+        "Duration": pl.Duration,
+        "Null": pl.Null,
+    }
+)
+
+
+def _make_safe_polars_namespace(col_resolver: Any) -> _FrozenNamespace:
+    """Build a frozen `SafePolarsNamespace` binding `pl.col(...)` to tracked column lookup."""
+    members = dict(_SAFE_POLARS_BASE_MEMBERS)
+    members["col"] = col_resolver
+    return _FrozenNamespace("polars", members)
+
 
 def _validate_safe_expr_ast(expr_text: str) -> ast.Expression:
-    """Parse `expr_text` in eval mode and reject dangerous builtins and dunder access."""
+    """Parse `expr_text` in eval mode and enforce a strict AST allowlist and symbol blocklist."""
     tree = ast.parse(expr_text, mode="eval")
     for node in ast.walk(tree):
+        if not isinstance(node, _ALLOWED_EXPR_AST_NODES):
+            raise ValueError(
+                t("engine.formulas.blocked_python_symbol", symbol=type(node).__name__)
+            )
         if isinstance(node, ast.Name):
             if node.id in _BLOCKED_PYTHON_NAMES or node.id.startswith("__"):
                 raise ValueError(t("engine.formulas.blocked_python_symbol", symbol=node.id))
-        elif isinstance(node, ast.Attribute) and node.attr.startswith("__"):
-            raise ValueError(t("engine.formulas.blocked_python_symbol", symbol=node.attr))
+        elif isinstance(node, ast.Attribute):
+            if node.attr in _BLOCKED_ATTR_NAMES or node.attr.startswith("_"):
+                raise ValueError(t("engine.formulas.blocked_python_symbol", symbol=node.attr))
     return tree
 
 
@@ -2781,21 +3146,30 @@ def _build_polars_expr_from_text(
             return _track(by_letter[upper])
         raise KeyError(t("engine.formulas.unknown_column", col=repr(name_or_id)))
 
-    env: dict[str, Any] = {"pl": pl, "c": c, "math": math}
+    # Collect exact identifier names from the validated AST (prevents `col_A` vs `col_AA`)
+    referenced_names: set[str] = {
+        node.id for node in ast.walk(tree) if isinstance(node, ast.Name)
+    }
+
+    safe_pl = _make_safe_polars_namespace(c)
+    env: dict[str, Any] = {"pl": safe_pl, "c": c, "math": SAFE_MATH_NAMESPACE}
     for idx, col in enumerate(columns):
         letter = excel_col_name(idx)
         key = f"col_{letter}"
-        env[key] = _track(col.col_id) if key in expr_text else pl.col(col.col_id)
+        env[key] = _track(col.col_id) if key in referenced_names else pl.col(col.col_id)
 
     result = eval(code_obj, {"__builtins__": {}}, env)  # noqa: S307
     if not isinstance(result, pl.Expr):
         result = pl.lit(result)
 
-    # Also ensure any col_X used via env is tracked
-    for idx, col in enumerate(columns):
-        if f"col_{excel_col_name(idx)}" in expr_text and col.col_id not in seen:
-            seen.add(col.col_id)
-            used_ids.append(col.col_id)
+    # Track any columns discovered by Polars expression root_names() as well
+    try:
+        for root_name in result.meta.root_names():
+            if root_name in by_id and root_name not in seen:
+                seen.add(root_name)
+                used_ids.append(root_name)
+    except Exception:  # noqa: BLE001
+        pass
 
     return result, tuple(used_ids)
 
@@ -2816,9 +3190,9 @@ def _eval_python_batch(
 
     safe_globals: dict[str, Any] = {
         "__builtins__": SAFE_PYTHON_BUILTINS,
-        "math": math,
-        "re": re,
-        "datetime": datetime,
+        "math": SAFE_MATH_NAMESPACE,
+        "re": SAFE_RE_NAMESPACE,
+        "datetime": SAFE_DATETIME_NAMESPACE,
     }
     out: list[Any] = [None] * row_count
     for r in range(row_count):
@@ -3073,8 +3447,15 @@ def apply_expression_column_op(
     ref_cols: tuple[ColumnRef, ...] = ()
     py_code: Any = None
 
+    unfiltered_snap: TableSnapshot | None = (
+        replace(snapshot, view_row_ids_path=None, visible_rows=snapshot.total_rows)
+        if (not only_visible and snapshot.view_row_ids_path is not None)
+        else None
+    )
+    eval_snap = unfiltered_snap if unfiltered_snap is not None else snapshot
+
     if mode == "calc":
-        compiler = FormulaCompiler(snapshot, overlay, temp_store)
+        compiler = FormulaCompiler(eval_snap, overlay, temp_store)
         compiled = compiler.try_compile(expr_text, source_row=None)
         if compiled is not None:
             pl_expr = compiled.expr
@@ -3108,19 +3489,17 @@ def apply_expression_column_op(
     # Build visual-row mapping for non-vectorizable Calc formulas & collect synthetic inserted rows
     phys_to_vis_vrow: np.ndarray | None = None
     phys_to_base_vrow: np.ndarray | None = None
-    unfiltered_snap: TableSnapshot | None = None
     inserted_vis_entries: list[tuple[int, int]] = []
-    inserted_base_only_entries: list[tuple[int, int]] = []
 
     active_ids_path = (
-        snapshot.view_row_ids_path
-        if snapshot.view_row_ids_path is not None
-        else snapshot.base_row_ids_path
+        eval_snap.view_row_ids_path
+        if eval_snap.view_row_ids_path is not None
+        else eval_snap.base_row_ids_path
     )
     active_row_total = (
-        snapshot.visible_rows
-        if snapshot.view_row_ids_path is not None
-        else snapshot.total_rows
+        eval_snap.visible_rows
+        if eval_snap.view_row_ids_path is not None
+        else eval_snap.total_rows
     )
 
     need_calc_map = mode == "calc" and pl_expr is None
@@ -3140,30 +3519,6 @@ def apply_expression_column_op(
                 elif phys_to_vis_vrow is not None and 0 <= pid_i < phys_count:
                     phys_to_vis_vrow[pid_i] = vrow_i
             vpos += int(chunk.size)
-
-    if not only_visible and snapshot.view_row_ids_path is not None:
-        vis_ins_set = {pid_i for _, pid_i in inserted_vis_entries}
-        unfiltered_snap = replace(
-            snapshot, view_row_ids_path=None, visible_rows=snapshot.total_rows
-        )
-        if need_calc_map and phys_count > 0:
-            phys_to_base_vrow = np.full(phys_count, -1, dtype=np.int32)
-        if snapshot.base_row_ids_path is not None or need_calc_map:
-            bpos = 0
-            for chunk in iter_row_id_chunks(
-                snapshot.base_row_ids_path, snapshot.total_rows, temp_store
-            ):
-                if cancel is not None:
-                    cancel.raise_if_cancelled()
-                for off_i, raw_pid in enumerate(chunk.tolist()):
-                    pid_i = int(raw_pid)
-                    brow_i = bpos + off_i
-                    if pid_i >= INSERTED_ROW_BIT:
-                        if pid_i not in vis_ins_set:
-                            inserted_base_only_entries.append((brow_i, pid_i))
-                    elif phys_to_base_vrow is not None and 0 <= pid_i < phys_count:
-                        phys_to_base_vrow[pid_i] = brow_i
-                bpos += int(chunk.size)
 
     progress(0, t("engine.formulas.start", name=target_col_name))
 
@@ -3217,7 +3572,7 @@ def apply_expression_column_op(
                     if phys_to_vis_vrow is None:
                         vals = [
                             evaluate_calc_formula(
-                                expr_text, snapshot, overlay, temp_store, row_shift=r
+                                expr_text, eval_snap, overlay, temp_store, row_shift=r
                             )
                             for r in range(b_start, b_start + expected)
                         ]
@@ -3229,7 +3584,7 @@ def apply_expression_column_op(
                             vrow_i = int(phys_to_vis_vrow[pid_i])
                             if vrow_i >= 0:
                                 vals[i] = evaluate_calc_formula(
-                                    expr_text, snapshot, overlay, temp_store, row_shift=vrow_i
+                                    expr_text, eval_snap, overlay, temp_store, row_shift=vrow_i
                                 )
                             elif (
                                 not only_visible
@@ -3370,9 +3725,7 @@ def apply_expression_column_op(
             for (_, pid_i), val_i in zip(sub, ins_vals, strict=True):
                 inserted_updates[pid_i] = val_i
 
-    _eval_inserted_group(inserted_vis_entries, snapshot)
-    if not only_visible and inserted_base_only_entries and unfiltered_snap is not None:
-        _eval_inserted_group(inserted_base_only_entries, unfiltered_snap)
+    _eval_inserted_group(inserted_vis_entries, eval_snap)
 
     if phys_count == 0 and inserted_updates:
         target_arrow_type = _infer_arrow_type_from_sample(list(inserted_updates.values()))

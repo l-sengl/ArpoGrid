@@ -1,4 +1,4 @@
-"""Generate the macOS `.icns` application icon for PolarsGrid without GUI/Pillow dependencies.
+"""Generate the macOS `.icns` application icon for ArpoGrid without GUI/Pillow dependencies.
 
 Uses NumPy + Python stdlib (`struct`, `zlib`) to render a crisp macOS-style squircle icon
 containing PNG chunks for all standard Retina/non-Retina icon sizes (16..1024 px).
@@ -92,7 +92,7 @@ def _blend_over(
 
 
 def render_icon_rgba(size: int) -> np.ndarray:
-    """Render the PolarsGrid app icon at `size x size` pixels as uint8 RGBA."""
+    """Render the ArpoGrid app icon at `size x size` pixels as uint8 RGBA."""
     coords = (np.arange(size, dtype=np.float32) + 0.5) / float(size)
     xx, yy = np.meshgrid(coords, coords)
     aa = 1.5 / float(size)
@@ -203,7 +203,7 @@ def main(argv: list[str] | None = None) -> int:
         out = build_png(Path(args[1]))
         print(f"Generated Linux PNG icon: {out} ({out.stat().st_size:,} bytes)")
         return 0
-    target = Path(args[0]) if args else Path(__file__).resolve().parent / "PolarsGrid.icns"
+    target = Path(args[0]) if args else Path(__file__).resolve().parent / "ArpoGrid.icns"
     out = build_icns(target)
     print(f"Generated macOS icon: {out} ({out.stat().st_size:,} bytes)")
     return 0
