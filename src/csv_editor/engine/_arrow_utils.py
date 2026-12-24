@@ -17,6 +17,7 @@ from typing import Any
 import numpy as np
 import polars as pl
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from csv_editor.engine.exporter import read_columns_for_physical_ids, read_row_ids_slice
 from csv_editor.engine.temp_store import TempStore
@@ -170,6 +171,33 @@ def coerce_for_arrow(value: Any, target_type: pa.DataType) -> Any:
     if pa.types.is_boolean(target_type):
         return bool(value)
     return value
+
+
+def cast_arrow_array_lossless(
+    src_col: pa.Array,
+    target_arrow_type: pa.DataType,
+) -> pa.Array:
+    """Vectorized Arrow/Polars cast preserving Python string parity (`True`, `2.0`)."""
+    if src_col.type == target_arrow_type:
+        return src_col
+    if pa.types.is_large_string(target_arrow_type) or pa.types.is_string(target_arrow_type):
+        if pa.types.is_boolean(src_col.type):
+            return pc.if_else(
+                src_col,
+                pa.scalar("True", type=target_arrow_type),
+                pa.scalar("False", type=target_arrow_type),
+            )
+        if pa.types.is_floating(src_col.type):
+            s_flt = pl.from_arrow(src_col)
+            if isinstance(s_flt, pl.Series):
+                casted = s_flt.cast(pl.String, strict=False).to_arrow()
+                if isinstance(casted, pa.ChunkedArray):
+                    casted = casted.combine_chunks()
+                if casted.type != target_arrow_type:
+                    casted = pc.cast(casted, target_arrow_type)
+                return casted
+        return pc.cast(src_col, target_arrow_type)
+    return pc.cast(src_col, target_arrow_type)
 
 
 def try_parse_float(value: Any) -> float | None:

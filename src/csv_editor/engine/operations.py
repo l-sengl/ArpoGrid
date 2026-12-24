@@ -24,6 +24,7 @@ from csv_editor.engine._arrow_utils import (
     ROW_ID_SCHEMA,
     build_pid_membership,
     iter_row_id_chunks,
+    resolve_visual_rows,
     try_parse_float,
     write_row_id_chunks,
 )
@@ -43,7 +44,7 @@ from csv_editor.engine.numbers import (
     parse_int_scalar,
 )
 from csv_editor.engine.overlay import EditOverlay
-from csv_editor.engine.temp_store import TempStore
+from csv_editor.engine.temp_store import ManagedIpcWriter, TempStore
 from csv_editor.engine.types import (
     BATCH_SIZE,
     INSERTED_ROW_BIT,
@@ -570,25 +571,85 @@ def distinct_column_sample_op(
                 if snapshot.view_row_ids_path is not None
                 else snapshot.base_row_ids_path
             )
-            processed = 0
-            for chunk in _iter_row_id_chunks(row_ids_path, vis_rows, temp_store):
-                if cancel is not None:
-                    cancel.raise_if_cancelled()
-                df = read_columns_as_polars_frame(
-                    (col_ref,),
-                    chunk,
-                    temp_store,
-                    overlay=overlay,
-                    use_cache=(temp_store.memory_mode != "eco"),
+            use_batch_cache = temp_store.memory_mode != "eco"
+            # Sorted multi-batch view: physical batch scan via bool mask (avoids O(B^2))
+            if (
+                snapshot.active_sorts
+                and row_ids_path is not None
+                and snapshot.physical_row_count > 0
+                and vis_rows > BATCH_SIZE
+            ):
+                phys_count = snapshot.physical_row_count
+                vis_phys_mask, vis_ins_set = build_pid_membership(
+                    row_ids_path, vis_rows, phys_count, temp_store, cancel=cancel
                 )
-                for val in df.get_column(col_id).unique().to_list():
-                    if _add_val(val):
+                num_batches = (phys_count + BATCH_SIZE - 1) // BATCH_SIZE
+                for b_idx in range(num_batches):
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    b_start = b_idx * BATCH_SIZE
+                    b_len = min(BATCH_SIZE, phys_count - b_start)
+                    sub_mask = vis_phys_mask[b_start : b_start + b_len]
+                    if not np.any(sub_mask):
+                        continue
+                    df = read_columns_as_polars_frame(
+                        (col_ref,),
+                        range(b_start, b_start + b_len),
+                        temp_store,
+                        overlay=overlay,
+                        use_cache=use_batch_cache,
+                    )
+                    s_col = df.get_column(col_id)
+                    if not np.all(sub_mask):
+                        s_col = s_col.filter(pl.Series("_m", sub_mask))
+                    for val in s_col.unique().head(limit + 1).to_list():
+                        if _add_val(val):
+                            break
+                    if has_more:
                         break
-                if has_more:
-                    break
-                processed += int(chunk.size)
-                pct = min(99, int((processed * 100) // max(vis_rows, 1)))
-                progress(pct, t("engine.operations.distinct_progress", col=col_ref.name, pct=pct))
+                    pct = min(99, int(((b_idx + 1) * 100) // max(num_batches, 1)))
+                    progress(
+                        pct, t("engine.operations.distinct_progress", col=col_ref.name, pct=pct)
+                    )
+                if not has_more and vis_ins_set:
+                    ins_list = sorted(vis_ins_set)
+                    for off in range(0, len(ins_list), BATCH_SIZE):
+                        if cancel is not None:
+                            cancel.raise_if_cancelled()
+                        df_i = read_columns_as_polars_frame(
+                            (col_ref,),
+                            ins_list[off : off + BATCH_SIZE],
+                            temp_store,
+                            overlay=overlay,
+                            use_cache=use_batch_cache,
+                        )
+                        for val in df_i.get_column(col_id).unique().head(limit + 1).to_list():
+                            if _add_val(val):
+                                break
+                        if has_more:
+                            break
+            else:
+                processed = 0
+                for chunk in _iter_row_id_chunks(row_ids_path, vis_rows, temp_store):
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    df = read_columns_as_polars_frame(
+                        (col_ref,),
+                        chunk,
+                        temp_store,
+                        overlay=overlay,
+                        use_cache=use_batch_cache,
+                    )
+                    for val in df.get_column(col_id).unique().head(limit + 1).to_list():
+                        if _add_val(val):
+                            break
+                    if has_more:
+                        break
+                    processed += int(chunk.size)
+                    pct = min(99, int((processed * 100) // max(vis_rows, 1)))
+                    progress(
+                        pct, t("engine.operations.distinct_progress", col=col_ref.name, pct=pct)
+                    )
 
     # Case 2: Cascading WITH an active filter on `col_id` -> evaluate `other_filters` in 65k batches
     elif other_filters and has_self_filter:
@@ -613,7 +674,7 @@ def distinct_column_sample_op(
             matched_series = _apply_filter_plan(
                 df, other_polars_filters, other_py_regex_filters, cancel=cancel
             )[col_id]
-            for val in matched_series.unique().to_list():
+            for val in matched_series.unique().head(limit + 1).to_list():
                 if _add_val(val):
                     break
             if has_more:
@@ -643,7 +704,10 @@ def distinct_column_sample_op(
                 )
                 if arr.null_count > 0 and _add_val(None):
                     break
-                for val in pc.unique(arr).to_pylist():
+                uniq_arr = pc.unique(arr)
+                if len(uniq_arr) > limit + 1:
+                    uniq_arr = uniq_arr.slice(0, limit + 1)
+                for val in uniq_arr.to_pylist():
                     if _add_val(val):
                         break
                 if has_more:
@@ -665,7 +729,7 @@ def distinct_column_sample_op(
                 overlay=overlay,
                 use_cache=(temp_store.memory_mode != "eco"),
             )
-            for val in df.get_column(col_id).unique().to_list():
+            for val in df.get_column(col_id).unique().head(limit + 1).to_list():
                 if _add_val(val):
                     break
             if has_more:
@@ -815,8 +879,23 @@ def find_next_op(
         best_cid: str = ""
 
         for col_idx, col_ref in cols_with_idx:
+            skip_first_row = (
+                base_vis_row == first_row
+                and (
+                    col_idx < first_min_col
+                    or (max_col is not None and col_idx >= max_col)
+                )
+            )
+            row_offset = 1 if skip_first_row else 0
+            # Subsequent columns (higher col_idx) can only beat best_r at rows strictly < best_r
+            row_limit = best_r if best_r is not None else n_batch
+            if row_offset >= row_limit:
+                continue
+
             s = df.get_column(col_ref.col_id)
-            if s.null_count() == n_batch:
+            if row_offset > 0 or row_limit < n_batch:
+                s = s.slice(row_offset, row_limit - row_offset)
+            if s.null_count() == len(s):
                 continue
             if s.dtype == pl.Boolean and case_sensitive:
                 as_str = (
@@ -848,29 +927,12 @@ def find_next_op(
             if not matched.any():
                 continue
 
-            # Compute earliest local row valid under first_row min/max column bounds
-            skip_first_row = (
-                base_vis_row == first_row
-                and (
-                    col_idx < first_min_col
-                    or (max_col is not None and col_idx >= max_col)
-                )
-            )
-            if skip_first_row:
-                if n_batch <= 1:
-                    continue
-                sub = matched.slice(1)
-                if not sub.any():
-                    continue
-                local_r = 1 + int(sub.arg_true()[0])
-            else:
-                local_r = int(matched.arg_true()[0])
-
+            local_r = row_offset + int(matched.arg_true()[0])
             if best_r is None or local_r < best_r or (local_r == best_r and col_idx < best_c):
                 best_r = local_r
                 best_c = col_idx
                 best_cid = col_ref.col_id
-                if best_r == 0 and col_idx == first_min_col:
+                if best_r == 0:
                     break
 
         if best_r is None:
@@ -887,6 +949,7 @@ def find_next_op(
         else snapshot.base_row_ids_path
     )
     col_refs = tuple(c for _, c in target_cols)
+    use_batch_cache = temp_store.memory_mode != "eco"
 
     if selection_blocks is not None:
         return _find_in_segments(
@@ -910,14 +973,14 @@ def find_next_op(
             take = min(BATCH_SIZE, r_end - pos)
             if row_ids_path is not None:
                 phys_ids: Sequence[int] | np.ndarray = read_row_ids_slice_numpy(
-                    row_ids_path, pos, take, temp_store
+                    row_ids_path, pos, take, temp_store, use_cache=use_batch_cache
                 )
             else:
                 phys_ids = range(pos, pos + take)
 
             if use_polars_match:
                 df = read_columns_as_polars_frame(
-                    col_refs, phys_ids, temp_store, overlay=overlay, use_cache=True
+                    col_refs, phys_ids, temp_store, overlay=overlay, use_cache=use_batch_cache
                 )
                 hit = _find_first_in_frame(df, target_cols, pos, r_start, first_row_min_col, None)
                 if hit is not None:
@@ -927,7 +990,7 @@ def find_next_op(
                     phys_ids.tolist() if isinstance(phys_ids, np.ndarray) else phys_ids
                 )
                 col_data = read_columns_for_physical_ids(
-                    col_refs, phys_seq, temp_store, overlay=overlay
+                    col_refs, phys_seq, temp_store, overlay=overlay, use_cache=use_batch_cache
                 )
                 actual = len(phys_seq)
                 for local_r in range(actual):
@@ -982,6 +1045,8 @@ def _find_in_segments(
 ) -> tuple[int, str] | None:
     """Reading-order search over selection segments from (s_row, s_col) with wrap-around."""
 
+    use_batch_cache = temp_store.memory_mode != "eco"
+
     def _scan(lo: int, hi: int, first_row: int, first_min_col: int, max_col: int | None):
         for seg_start, seg_stop, cols in segments:
             r_start = max(seg_start, lo)
@@ -993,14 +1058,14 @@ def _find_in_segments(
                 take = min(BATCH_SIZE, r_end - pos)
                 if row_ids_path is not None:
                     phys_ids: Sequence[int] | np.ndarray = read_row_ids_slice_numpy(
-                        row_ids_path, pos, take, temp_store
+                        row_ids_path, pos, take, temp_store, use_cache=use_batch_cache
                     )
                 else:
                     phys_ids = range(pos, pos + take)
                 refs = tuple(c for _, c in cols)
                 if polars_finder is not None:
                     df = read_columns_as_polars_frame(
-                        refs, phys_ids, temp_store, overlay=overlay, use_cache=True
+                        refs, phys_ids, temp_store, overlay=overlay, use_cache=use_batch_cache
                     )
                     hit = polars_finder(df, cols, pos, first_row, first_min_col, max_col)
                     if hit is not None:
@@ -1010,7 +1075,7 @@ def _find_in_segments(
                         phys_ids.tolist() if isinstance(phys_ids, np.ndarray) else phys_ids
                     )
                     data = read_columns_for_physical_ids(
-                        refs, phys_seq, temp_store, overlay=overlay
+                        refs, phys_seq, temp_store, overlay=overlay, use_cache=use_batch_cache
                     )
                     for local_r in range(len(phys_seq)):
                         vis_r = pos + local_r
@@ -1040,6 +1105,89 @@ def _find_in_segments(
     return None
 
 
+def _arrow_to_string_series_with_batch_edits(
+    arr: pa.Array | None,
+    expected_rows: int,
+    physical_name: str,
+    batch_edits: list[tuple[int, Any]] | None,
+) -> pl.Series:
+    """Convert an Arrow column batch to `pl.String` and scatter pre-bucketed batch edits."""
+    if arr is None:
+        str_series = pl.repeat(None, expected_rows, dtype=pl.String, eager=True).alias(
+            physical_name
+        )
+    else:
+        if len(arr) > expected_rows:
+            arr = arr.slice(0, expected_rows)
+        s = pl.from_arrow(arr)
+        if not isinstance(s, pl.Series):
+            s = pl.Series(physical_name, arr.to_pylist())
+        str_series = s.cast(pl.String, strict=False).alias(physical_name)
+        if len(str_series) < expected_rows:
+            pad = pl.repeat(None, expected_rows - len(str_series), dtype=pl.String, eager=True)
+            str_series = pl.concat([str_series, pad], rechunk=False).alias(physical_name)
+
+    if batch_edits:
+        offs: list[int] = []
+        vals: list[str | None] = []
+        for off, val in batch_edits:
+            if 0 <= off < expected_rows:
+                offs.append(off)
+                vals.append(None if val is None else (val if isinstance(val, str) else str(val)))
+        if offs:
+            str_series = str_series.clone().scatter(
+                offs, pl.Series(physical_name, vals, dtype=pl.String)
+            )
+    return str_series
+
+
+def _backfill_lazy_string_sidecar(
+    col: ColumnRef,
+    physical_name: str,
+    schema: pa.Schema,
+    up_to_batch: int,
+    phys_count: int,
+    edits_by_batch: dict[int, list[tuple[int, Any]]],
+    temp_store: TempStore,
+    use_batch_cache: bool,
+    cancel: CancelToken | None,
+) -> tuple[Path, ManagedIpcWriter]:
+    """Create a sidecar writer on first match and copy untouched batches `0..up_to_batch-1`."""
+    sidecar_path = temp_store.next_path(prefix="sidecar", suffix=".arrow")
+    writer = temp_store.create_writer(sidecar_path, schema)
+    try:
+        src_reader = temp_store.open_reader(col.ipc_path) if col.ipc_path is not None else None
+        src_col_idx = (
+            src_reader.schema.get_field_index(col.physical_name) if src_reader is not None else -1
+        )
+        for prev_b in range(up_to_batch):
+            if cancel is not None:
+                cancel.raise_if_cancelled()
+            prev_expected = min(BATCH_SIZE, phys_count - prev_b * BATCH_SIZE)
+            prev_arr: pa.Array | None = None
+            if (
+                src_reader is not None
+                and col.ipc_path is not None
+                and src_col_idx >= 0
+                and prev_b < src_reader.num_record_batches
+            ):
+                prev_arr = temp_store.get_column_batch(
+                    col.ipc_path, prev_b, col.physical_name, use_cache=use_batch_cache
+                )
+            prev_s = _arrow_to_string_series_with_batch_edits(
+                prev_arr, prev_expected, physical_name, edits_by_batch.get(prev_b)
+            )
+            out_arr = prev_s.to_arrow().cast(pa.string())
+            writer.write_batch(pa.RecordBatch.from_arrays([out_arr], schema=schema))
+    except BaseException:
+        try:
+            writer.abort()
+        except Exception:
+            pass
+        raise
+    return sidecar_path, writer
+
+
 def replace_all_op(
     snapshot: TableSnapshot,
     query: str,
@@ -1052,7 +1200,7 @@ def replace_all_op(
     cancel: CancelToken | None = None,
     progress: ProgressCallback = noop_progress,
 ) -> tuple[tuple[ColumnRef, ...], EditOverlay, int]:
-    """Vectorized `str.replace_all` into new Arrow sidecar files for target columns."""
+    """Vectorized `str.replace_all` into lazy Arrow sidecars (batch-outer grouped by IPC file)."""
     if not query or not snapshot.columns:
         return snapshot.columns, overlay, 0
 
@@ -1087,9 +1235,13 @@ def replace_all_op(
         polars_literal = False
         py_regex = re.compile(re.escape(query), re.IGNORECASE)
 
+    eff_polars_replacement = (
+        replacement.replace("$", "$$") if (not regex and not polars_literal) else replacement
+    )
+
     phys_count = snapshot.physical_row_count
     num_batches = (phys_count + BATCH_SIZE - 1) // BATCH_SIZE if phys_count > 0 else 0
-    total_target_cols = sum(1 for c in snapshot.columns if c.col_id in target_col_ids)
+    use_batch_cache = temp_store.memory_mode != "eco"
 
     live_phys_mask: np.ndarray | None = None
     live_inserted_set: set[int] | None = None
@@ -1102,32 +1254,26 @@ def replace_all_op(
             cancel=cancel,
         )
 
-    updated_cols: list[ColumnRef] = []
+    updated_cols = list(snapshot.columns)
     cur_overlay = overlay
     total_matches = 0
-    processed_cols = 0
 
+    target_entries: list[tuple[int, ColumnRef]] = [
+        (idx, c) for idx, c in enumerate(snapshot.columns) if c.col_id in target_col_ids
+    ]
+    total_target_cols = len(target_entries)
     progress(0, t("engine.operations.replace_start"))
 
-    for col in snapshot.columns:
-        if col.col_id not in target_col_ids:
-            updated_cols.append(col)
-            continue
-
+    # Pre-bucket physical edits & process inserted-row edits per target column
+    edits_by_col_batch: dict[str, dict[int, list[tuple[int, Any]]]] = {}
+    inserted_updates_by_col: dict[str, dict[int, Any]] = {}
+    for _idx, col in target_entries:
         col_edits = cur_overlay.get(col.col_id) or {}
-        edits_by_batch: dict[int, list[tuple[int, Any]]] = {}
-        inserted_updates: dict[int, Any] = {}
-        col_matches = 0
-
+        eb: dict[int, list[tuple[int, Any]]] = {}
+        ins_upd: dict[int, Any] = {}
         for pid, val in col_edits.items():
             if 0 <= pid < phys_count:
-                b_idx = pid // BATCH_SIZE
-                b_off = pid % BATCH_SIZE
-                bucket = edits_by_batch.get(b_idx)
-                if bucket is None:
-                    edits_by_batch[b_idx] = [(b_off, val)]
-                else:
-                    bucket.append((b_off, val))
+                eb.setdefault(pid // BATCH_SIZE, []).append((pid % BATCH_SIZE, val))
             elif pid >= INSERTED_ROW_BIT and val is not None:
                 if live_inserted_set is not None and pid not in live_inserted_set:
                     continue
@@ -1143,169 +1289,188 @@ def replace_all_op(
                     cnt = text.count(query)
                     new_text = text.replace(query, replacement) if cnt > 0 else text
                 if cnt > 0:
-                    col_matches += cnt
-                    inserted_updates[pid] = new_text
+                    total_matches += cnt
+                    ins_upd[pid] = new_text
+        edits_by_col_batch[col.col_id] = eb
+        if ins_upd:
+            inserted_updates_by_col[col.col_id] = ins_upd
 
+    created_sidecars: list[Path] = []
+    open_writers: list[ManagedIpcWriter] = []
+    done_col_batches = 0
+    total_col_batches = max(total_target_cols * max(num_batches, 1), 1)
+
+    try:
         if phys_count > 0:
-            physical_name = col.physical_name or col.col_id
-            schema = pa.schema([pa.field(physical_name, pa.string())])
-            sidecar_path = temp_store.next_path(prefix="sidecar", suffix=".arrow")
-            src_reader = temp_store.open_reader(col.ipc_path) if col.ipc_path is not None else None
-            src_col_idx = (
-                src_reader.schema.get_field_index(col.physical_name)
-                if src_reader is not None
-                else -1
-            )
+            # Group target columns by ipc_path for batch-outer 1x reads per file
+            groups: dict[Path | None, list[tuple[int, ColumnRef]]] = {}
+            for entry in target_entries:
+                groups.setdefault(entry[1].ipc_path, []).append(entry)
 
-            col_phys_matches = 0
-            with temp_store.create_writer(sidecar_path, schema) as writer:
+            for g_path, g_entries in groups.items():
+                src_reader = temp_store.open_reader(g_path) if g_path is not None else None
+                src_num_batches = src_reader.num_record_batches if src_reader is not None else 0
+                field_ok = [
+                    (
+                        src_reader is not None
+                        and src_reader.schema.get_field_index(col.physical_name) >= 0
+                    )
+                    for _idx, col in g_entries
+                ]
+                n_g = len(g_entries)
+                phys_names = [col.physical_name or col.col_id for _idx, col in g_entries]
+                schemas = [pa.schema([pa.field(pn, pa.string())]) for pn in phys_names]
+                writers: list[ManagedIpcWriter | None] = [None] * n_g
+                sidecar_paths: list[Path | None] = [None] * n_g
+                col_phys_matches = [0] * n_g
+
                 for b_idx in range(num_batches):
                     if cancel is not None:
                         cancel.raise_if_cancelled()
-
-                    expected_rows = min(BATCH_SIZE, phys_count - b_idx * BATCH_SIZE)
-                    if (
-                        src_reader is not None
-                        and src_col_idx >= 0
-                        and b_idx < src_reader.num_record_batches
-                    ):
-                        assert col.ipc_path is not None
-                        batch_edits = edits_by_batch.get(b_idx)
-                        if not batch_edits:
-                            src_col = temp_store.get_column_batch(
-                                col.ipc_path,
-                                b_idx,
-                                col.physical_name,
-                                use_cache=(temp_store.memory_mode != "eco"),
-                            )
-                            if len(src_col) > expected_rows:
-                                src_col = src_col.slice(0, expected_rows)
-                            if len(src_col) == expected_rows:
-                                s = pl.from_arrow(src_col)
-                                if not isinstance(s, pl.Series):
-                                    s = pl.Series(physical_name, src_col.to_pylist())
-                                str_series = s.cast(pl.String, strict=False)
-                            else:
-                                str_series = read_columns_as_polars_frame(
-                                    (col,),
-                                    range(b_idx * BATCH_SIZE, b_idx * BATCH_SIZE + expected_rows),
-                                    temp_store,
-                                    overlay=cur_overlay,
-                                    use_cache=(temp_store.memory_mode != "eco"),
-                                )[col.col_id].cast(pl.String, strict=False)
-                        else:
-                            str_series = read_columns_as_polars_frame(
-                                (col,),
-                                range(b_idx * BATCH_SIZE, b_idx * BATCH_SIZE + expected_rows),
-                                temp_store,
-                                overlay=cur_overlay,
-                                use_cache=(temp_store.memory_mode != "eco"),
-                            )[col.col_id].cast(pl.String, strict=False)
-                    else:
-                        str_series = read_columns_as_polars_frame(
-                            (col,),
-                            range(b_idx * BATCH_SIZE, b_idx * BATCH_SIZE + expected_rows),
-                            temp_store,
-                            overlay=cur_overlay,
-                            use_cache=(temp_store.memory_mode != "eco"),
-                        )[col.col_id].cast(pl.String, strict=False)
-
-                    if use_py_regex and py_regex is not None:
-                        vals_list = str_series.to_list()
-                        b_start = b_idx * BATCH_SIZE
-                        sub_live = (
-                            live_phys_mask[b_start : b_start + expected_rows]
-                            if live_phys_mask is not None
-                            else None
-                        )
-                        out_vals: list[str | None] = []
-                        changed_any = False
-                        for row_off, cell_val in enumerate(vals_list):
-                            if cell_val is None:
-                                out_vals.append(None)
-                                continue
-                            new_val, cnt = py_regex.subn(
-                                lambda m: _expand_polars_replacement(m, replacement),
-                                cell_val,
-                            )
-                            if cnt > 0:
-                                changed_any = True
-                                if sub_live is None or bool(sub_live[row_off]):
-                                    col_phys_matches += cnt
-                                out_vals.append(new_val)
-                            else:
-                                out_vals.append(cell_val)
-                        replaced = (
-                            pl.Series(physical_name, out_vals, dtype=pl.String)
-                            if changed_any
-                            else str_series
-                        )
-                    else:
-                        # Vectorized count + replace_all in Polars (masked to live base_row_ids)
-                        counts_s = str_series.str.count_matches(
-                            polars_pattern, literal=polars_literal
-                        )
-                        if live_phys_mask is not None:
-                            b_start = b_idx * BATCH_SIZE
-                            sub_live = live_phys_mask[b_start : b_start + expected_rows]
-                            cnt_here = int(
-                                counts_s.filter(pl.Series("_m", sub_live)).sum() or 0
-                            )
-                        else:
-                            cnt_here = int(counts_s.sum() or 0)
-                        raw_cnt = int(counts_s.sum() or 0)
-                        if raw_cnt > 0:
-                            col_phys_matches += cnt_here
-                            eff_replacement = (
-                                replacement.replace("$", "$$")
-                                if (not regex and not polars_literal)
-                                else replacement
-                            )
-                            replaced = str_series.str.replace_all(
-                                polars_pattern,
-                                eff_replacement,
-                                literal=polars_literal,
-                            )
-                        else:
-                            replaced = str_series
-
-                    arr = replaced.to_arrow().cast(pa.string())
-                    writer.write_batch(pa.RecordBatch.from_arrays([arr], schema=schema))
-
-                    overall_pct = min(
-                        99,
-                        int(
-                            ((processed_cols * num_batches + b_idx + 1) * 100)
-                            // max(total_target_cols * num_batches, 1)
-                        ),
+                    b_start = b_idx * BATCH_SIZE
+                    expected_rows = min(BATCH_SIZE, phys_count - b_start)
+                    sub_live = (
+                        live_phys_mask[b_start : b_start + expected_rows]
+                        if live_phys_mask is not None
+                        else None
                     )
+                    sub_live_s = pl.Series("_m", sub_live) if sub_live is not None else None
+
+                    # Single multi-column batch read for the entire ipc_path group
+                    batch_arrs: list[pa.Array | None] = [None] * n_g
+                    if g_path is not None and b_idx < src_num_batches:
+                        req_names: list[str] = []
+                        req_pos: list[int] = []
+                        for g_i, (_col_idx, col) in enumerate(g_entries):
+                            if field_ok[g_i]:
+                                req_names.append(col.physical_name)
+                                req_pos.append(g_i)
+                        if req_names:
+                            fetched = temp_store.get_columns_batch(
+                                g_path, b_idx, req_names, use_cache=use_batch_cache
+                            )
+                            for g_i, arr in zip(req_pos, fetched, strict=True):
+                                batch_arrs[g_i] = arr
+
+                    for g_i, (_col_idx, col) in enumerate(g_entries):
+                        pn = phys_names[g_i]
+                        eb = edits_by_col_batch[col.col_id]
+                        str_series = _arrow_to_string_series_with_batch_edits(
+                            batch_arrs[g_i], expected_rows, pn, eb.get(b_idx)
+                        )
+
+                        cnt_here = 0
+                        if use_py_regex and py_regex is not None:
+                            vals_list = str_series.to_list()
+                            out_vals: list[str | None] = []
+                            changed_any = False
+                            for row_off, cell_val in enumerate(vals_list):
+                                if cell_val is None:
+                                    out_vals.append(None)
+                                    continue
+                                new_val, cnt = py_regex.subn(
+                                    lambda m: _expand_polars_replacement(m, replacement),
+                                    cell_val,
+                                )
+                                if cnt > 0:
+                                    changed_any = True
+                                    if sub_live is None or bool(sub_live[row_off]):
+                                        cnt_here += cnt
+                                    out_vals.append(new_val)
+                                else:
+                                    out_vals.append(cell_val)
+                            replaced = (
+                                pl.Series(pn, out_vals, dtype=pl.String)
+                                if changed_any
+                                else str_series
+                            )
+                        else:
+                            counts_s = str_series.str.count_matches(
+                                polars_pattern, literal=polars_literal
+                            )
+                            raw_cnt = int(counts_s.sum() or 0)
+                            if raw_cnt > 0:
+                                cnt_here = (
+                                    int(counts_s.filter(sub_live_s).sum() or 0)
+                                    if sub_live_s is not None
+                                    else raw_cnt
+                                )
+                                replaced = (
+                                    str_series.str.replace_all(
+                                        polars_pattern,
+                                        eff_polars_replacement,
+                                        literal=polars_literal,
+                                    )
+                                    if (cnt_here > 0 or writers[g_i] is not None)
+                                    else str_series
+                                )
+                            else:
+                                replaced = str_series
+
+                        if cnt_here > 0:
+                            col_phys_matches[g_i] += cnt_here
+                            if writers[g_i] is None:
+                                sc_p, sc_w = _backfill_lazy_string_sidecar(
+                                    col,
+                                    pn,
+                                    schemas[g_i],
+                                    b_idx,
+                                    phys_count,
+                                    eb,
+                                    temp_store,
+                                    use_batch_cache,
+                                    cancel,
+                                )
+                                sidecar_paths[g_i] = sc_p
+                                writers[g_i] = sc_w
+                                created_sidecars.append(sc_p)
+                                open_writers.append(sc_w)
+
+                        w = writers[g_i]
+                        if w is not None:
+                            out_arr = replaced.to_arrow().cast(pa.string())
+                            w.write_batch(
+                                pa.RecordBatch.from_arrays([out_arr], schema=schemas[g_i])
+                            )
+
+                        done_col_batches += 1
+
+                    overall_pct = min(99, int((done_col_batches * 100) // total_col_batches))
+                    last_col_name = g_entries[-1][1].name
                     progress(
                         overall_pct,
-                        t("engine.operations.replace_in_col", col=col.name, pct=overall_pct),
+                        t("engine.operations.replace_in_col", col=last_col_name, pct=overall_pct),
                     )
 
-            if col_phys_matches > 0:
-                col_matches += col_phys_matches
-                updated_cols.append(
-                    replace(
-                        col,
-                        ipc_path=sidecar_path,
-                        physical_name=physical_name,
-                        dtype=pl.String(),
-                    )
-                )
-                cur_overlay = cur_overlay.without_physical_edits(col.col_id, phys_count)
-            else:
-                temp_store.remove_file(sidecar_path)
-                updated_cols.append(col)
-        else:
-            updated_cols.append(col)
+                for g_i, (col_idx, col) in enumerate(g_entries):
+                    w = writers[g_i]
+                    sc_path_opt = sidecar_paths[g_i]
+                    if w is not None:
+                        w.close()
+                        open_writers.remove(w)
+                    if col_phys_matches[g_i] > 0 and sc_path_opt is not None:
+                        total_matches += col_phys_matches[g_i]
+                        updated_cols[col_idx] = replace(
+                            col,
+                            ipc_path=sc_path_opt,
+                            physical_name=phys_names[g_i],
+                            dtype=pl.String(),
+                        )
+                        cur_overlay = cur_overlay.without_physical_edits(col.col_id, phys_count)
+                    elif sc_path_opt is not None:
+                        temp_store.remove_file(sc_path_opt)
 
-        if inserted_updates:
-            cur_overlay = cur_overlay.with_edits({col.col_id: inserted_updates})
-
-        total_matches += col_matches
-        processed_cols += 1
+        if inserted_updates_by_col:
+            cur_overlay = cur_overlay.with_edits(inserted_updates_by_col)
+    except BaseException:
+        for w in open_writers:
+            try:
+                w.abort()
+            except Exception:
+                pass
+        for p in created_sidecars:
+            temp_store.remove_file(p)
+        raise
 
     progress(100, t("engine.operations.replace_done", count=total_matches))
     return tuple(updated_cols), cur_overlay, total_matches
@@ -1456,203 +1621,263 @@ def replace_in_selection_op(
         if small_edits:
             cur_overlay = cur_overlay.with_edits(small_edits)
 
-    # 2. Large columns: 65,536-row sidecar IPC streaming with compact boolean mask
+    # 2. Large columns: batch-outer 65k-row lazy sidecar IPC streaming grouped by ipc_path
     if stream_cids:
-        for col_idx, col in enumerate(snapshot.columns):
-            cid = col.col_id
-            if cid not in stream_cids:
-                continue
+        use_batch_cache = temp_store.memory_mode != "eco"
+        ins_bit = np.uint32(INSERTED_ROW_BIT)
+        phys_lim = np.uint32(phys_count)
 
-            sel_phys_mask = np.zeros(phys_count, dtype=np.bool_)
-            sel_inserted_pids: set[int] = set()
-            for r_lo, r_hi in row_ranges_by_col[cid]:
+        # Cache `sel_phys_mask` + `sel_inserted_pids` by row-range signature across columns
+        mask_cache: dict[tuple[tuple[int, int], ...], tuple[np.ndarray, set[int]]] = {}
+
+        def _get_sel_mask(ranges: list[tuple[int, int]]) -> tuple[np.ndarray, set[int]]:
+            key = tuple(ranges)
+            cached = mask_cache.get(key)
+            if cached is not None:
+                return cached
+            m = np.zeros(phys_count, dtype=np.bool_)
+            ins_s: set[int] = set()
+            for r_lo, r_hi in ranges:
                 if row_ids_path is None:
                     hi_clamped = min(r_hi, phys_count)
                     if r_lo < hi_clamped:
-                        sel_phys_mask[r_lo:hi_clamped] = True
+                        m[r_lo:hi_clamped] = True
                 else:
                     pos = r_lo
                     while pos < r_hi:
                         if cancel is not None:
                             cancel.raise_if_cancelled()
                         take = min(BATCH_SIZE, r_hi - pos)
-                        pids_chunk = read_row_ids_slice(row_ids_path, pos, take, temp_store)
-                        for pid in pids_chunk:
-                            if pid >= INSERTED_ROW_BIT:
-                                sel_inserted_pids.add(int(pid))
-                            elif 0 <= pid < phys_count:
-                                sel_phys_mask[pid] = True
+                        arr_ids = read_row_ids_slice_numpy(
+                            row_ids_path, pos, take, temp_store, use_cache=use_batch_cache
+                        )
+                        ins_sel = arr_ids >= ins_bit
+                        if np.any(ins_sel):
+                            ins_s.update(int(x) for x in arr_ids[ins_sel].tolist())
+                            p_arr = arr_ids[~ins_sel]
+                        else:
+                            p_arr = arr_ids
+                        if p_arr.size > 0:
+                            valid = p_arr[p_arr < phys_lim]
+                            if valid.size > 0:
+                                m[valid] = True
                         pos += take
+            mask_cache[key] = (m, ins_s)
+            return m, ins_s
 
+        stream_entries: list[tuple[int, ColumnRef]] = [
+            (col_idx, col)
+            for col_idx, col in enumerate(snapshot.columns)
+            if col.col_id in stream_cids
+        ]
+        sel_mask_by_cid: dict[str, np.ndarray] = {}
+        edits_by_cid_batch: dict[str, dict[int, list[tuple[int, Any]]]] = {}
+        inserted_updates_by_cid: dict[str, dict[int, Any]] = {}
+        for _col_idx, col in stream_entries:
+            cid = col.col_id
+            sel_m, sel_ins = _get_sel_mask(row_ranges_by_col[cid])
+            sel_mask_by_cid[cid] = sel_m
             col_edits = cur_overlay.get(cid) or {}
-            edits_by_batch: dict[int, list[tuple[int, Any]]] = {}
-            inserted_updates: dict[int, Any] = {}
+            eb: dict[int, list[tuple[int, Any]]] = {}
+            ins_upd: dict[int, Any] = {}
             f_pids = tracked_formula_pids.get(cid) if tracked_formula_pids else None
-            col_matches = 0
-
             for pid, val in col_edits.items():
                 if 0 <= pid < phys_count:
-                    b_idx = pid // BATCH_SIZE
-                    b_off = pid % BATCH_SIZE
-                    edits_by_batch.setdefault(b_idx, []).append((b_off, val))
-                elif pid in sel_inserted_pids and val is not None:
+                    eb.setdefault(pid // BATCH_SIZE, []).append((pid % BATCH_SIZE, val))
+                elif pid in sel_ins and val is not None:
                     text = val if isinstance(val, str) else str(val)
                     new_text, cnt = _do(text)
                     if cnt > 0 and new_text != text:
-                        col_matches += cnt
-                        inserted_updates[pid] = new_text
+                        total_matches += cnt
+                        ins_upd[pid] = new_text
                         if f_pids and pid in f_pids:
                             cleared_formulas.setdefault(cid, set()).add(pid)
+            edits_by_cid_batch[cid] = eb
+            if ins_upd:
+                inserted_updates_by_cid[cid] = ins_upd
 
-            physical_name = col.physical_name or cid
-            schema = pa.schema([pa.field(physical_name, pa.string())])
-            sidecar_path = temp_store.next_path(prefix="sidecar", suffix=".arrow")
-            src_reader = temp_store.open_reader(col.ipc_path) if col.ipc_path is not None else None
-            src_col_idx = (
-                src_reader.schema.get_field_index(col.physical_name)
-                if src_reader is not None
-                else -1
-            )
+        created_sidecars: list[Path] = []
+        open_writers: list[ManagedIpcWriter] = []
+        try:
+            groups: dict[Path | None, list[tuple[int, ColumnRef]]] = {}
+            for entry in stream_entries:
+                groups.setdefault(entry[1].ipc_path, []).append(entry)
 
-            col_phys_matches = 0
-            with temp_store.create_writer(sidecar_path, schema) as writer:
+            for g_path, g_entries in groups.items():
+                src_reader = temp_store.open_reader(g_path) if g_path is not None else None
+                src_num_batches = src_reader.num_record_batches if src_reader is not None else 0
+                field_ok = [
+                    (
+                        src_reader is not None
+                        and src_reader.schema.get_field_index(col.physical_name) >= 0
+                    )
+                    for _idx, col in g_entries
+                ]
+                n_g = len(g_entries)
+                phys_names = [col.physical_name or col.col_id for _idx, col in g_entries]
+                schemas = [pa.schema([pa.field(pn, pa.string())]) for pn in phys_names]
+                writers: list[ManagedIpcWriter | None] = [None] * n_g
+                sidecar_paths: list[Path | None] = [None] * n_g
+                col_phys_matches = [0] * n_g
+
                 for b_idx in range(num_batches):
                     if cancel is not None:
                         cancel.raise_if_cancelled()
-
                     b_start = b_idx * BATCH_SIZE
                     expected_rows = min(BATCH_SIZE, phys_count - b_start)
-                    if (
-                        src_reader is not None
-                        and src_col_idx >= 0
-                        and b_idx < src_reader.num_record_batches
-                    ):
-                        assert col.ipc_path is not None
-                        batch_edits = edits_by_batch.get(b_idx)
-                        if not batch_edits:
-                            src_col = temp_store.get_column_batch(
-                                col.ipc_path,
-                                b_idx,
-                                col.physical_name,
-                                use_cache=(temp_store.memory_mode != "eco"),
-                            )
-                            if len(src_col) > expected_rows:
-                                src_col = src_col.slice(0, expected_rows)
-                            if len(src_col) == expected_rows:
-                                s = pl.from_arrow(src_col)
-                                if not isinstance(s, pl.Series):
-                                    s = pl.Series(physical_name, src_col.to_pylist())
-                                str_series = s.cast(pl.String, strict=False)
-                            else:
-                                str_series = read_columns_as_polars_frame(
-                                    (col,),
-                                    range(b_idx * BATCH_SIZE, b_idx * BATCH_SIZE + expected_rows),
-                                    temp_store,
-                                    overlay=cur_overlay,
-                                    use_cache=(temp_store.memory_mode != "eco"),
-                                )[col.col_id].cast(pl.String, strict=False)
-                        else:
-                            str_series = read_columns_as_polars_frame(
-                                (col,),
-                                range(b_idx * BATCH_SIZE, b_idx * BATCH_SIZE + expected_rows),
-                                temp_store,
-                                overlay=cur_overlay,
-                                use_cache=(temp_store.memory_mode != "eco"),
-                            )[col.col_id].cast(pl.String, strict=False)
-                    else:
-                        str_series = read_columns_as_polars_frame(
-                            (col,),
-                            range(b_idx * BATCH_SIZE, b_idx * BATCH_SIZE + expected_rows),
-                            temp_store,
-                            overlay=cur_overlay,
-                            use_cache=(temp_store.memory_mode != "eco"),
-                        )[col.col_id].cast(pl.String, strict=False)
 
-                    sub_mask = sel_phys_mask[b_start : b_start + expected_rows]
-                    if sub_mask.any():
-                        if use_py_regex:
-                            vals_list = str_series.to_list()
-                            out_vals = list(vals_list)
-                            batch_changed = False
-                            for row_off in range(expected_rows):
-                                if not sub_mask[row_off]:
-                                    continue
-                                cell_val = vals_list[row_off]
-                                if cell_val is None:
-                                    continue
-                                new_val, cnt = _do(cell_val)
-                                if cnt > 0 and new_val != cell_val:
-                                    out_vals[row_off] = new_val
-                                    col_phys_matches += cnt
-                                    batch_changed = True
-                                    if f_pids and (b_start + row_off) in f_pids:
-                                        cleared_formulas.setdefault(cid, set()).add(
-                                            b_start + row_off
-                                        )
-                            out_series = (
-                                pl.Series(physical_name, out_vals, dtype=pl.String)
-                                if batch_changed
-                                else str_series
+                    batch_arrs: list[pa.Array | None] = [None] * n_g
+                    if g_path is not None and b_idx < src_num_batches:
+                        req_names: list[str] = []
+                        req_pos: list[int] = []
+                        for g_i, (_col_idx, col) in enumerate(g_entries):
+                            if field_ok[g_i]:
+                                req_names.append(col.physical_name)
+                                req_pos.append(g_i)
+                        if req_names:
+                            fetched = temp_store.get_columns_batch(
+                                g_path, b_idx, req_names, use_cache=use_batch_cache
                             )
-                        else:
-                            mask_s = pl.Series("_m", sub_mask)
-                            counts_s = str_series.str.count_matches(
-                                polars_pattern, literal=polars_literal
-                            )
-                            raw_sel_cnt = int(counts_s.filter(mask_s).sum() or 0)
-                            if raw_sel_cnt > 0:
-                                replaced_all = str_series.str.replace_all(
-                                    polars_pattern,
-                                    polars_replacement,
-                                    literal=polars_literal,
+                            for g_i, arr in zip(req_pos, fetched, strict=True):
+                                batch_arrs[g_i] = arr
+
+                    for g_i, (_col_idx, col) in enumerate(g_entries):
+                        cid = col.col_id
+                        pn = phys_names[g_i]
+                        eb = edits_by_cid_batch[cid]
+                        f_pids = tracked_formula_pids.get(cid) if tracked_formula_pids else None
+                        sub_mask = sel_mask_by_cid[cid][b_start : b_start + expected_rows]
+                        has_sel = bool(sub_mask.any())
+
+                        # Skip decoding completely if no selection hits and writer not yet opened
+                        if not has_sel and writers[g_i] is None:
+                            done_units += expected_rows
+                            continue
+
+                        str_series = _arrow_to_string_series_with_batch_edits(
+                            batch_arrs[g_i], expected_rows, pn, eb.get(b_idx)
+                        )
+
+                        changed_here = 0
+                        if has_sel:
+                            if use_py_regex:
+                                vals_list = str_series.to_list()
+                                out_vals = list(vals_list)
+                                for row_off in np.flatnonzero(sub_mask).tolist():
+                                    cell_val = vals_list[row_off]
+                                    if cell_val is None:
+                                        continue
+                                    new_val, cnt = _do(cell_val)
+                                    if cnt > 0 and new_val != cell_val:
+                                        out_vals[row_off] = new_val
+                                        changed_here += cnt
+                                        if f_pids and (b_start + row_off) in f_pids:
+                                            cleared_formulas.setdefault(cid, set()).add(
+                                                b_start + row_off
+                                            )
+                                out_series = (
+                                    pl.Series(pn, out_vals, dtype=pl.String)
+                                    if changed_here > 0
+                                    else str_series
                                 )
-                                changed_mask = mask_s & (replaced_all != str_series).fill_null(
-                                    False
+                            else:
+                                mask_s = pl.Series("_m", sub_mask)
+                                counts_s = str_series.str.count_matches(
+                                    polars_pattern, literal=polars_literal
                                 )
-                                changed_cnt = int(counts_s.filter(changed_mask).sum() or 0)
-                                if changed_cnt > 0:
-                                    col_phys_matches += changed_cnt
-                                    out_series = pl.select(
-                                        pl.when(changed_mask)
-                                        .then(replaced_all)
-                                        .otherwise(str_series)
-                                    ).to_series()
-                                    if f_pids:
-                                        changed_np = changed_mask.to_numpy()
-                                        for pid in f_pids:
-                                            off = pid - b_start
-                                            if 0 <= off < expected_rows and changed_np[off]:
-                                                cleared_formulas.setdefault(cid, set()).add(pid)
+                                raw_sel_cnt = int(counts_s.filter(mask_s).sum() or 0)
+                                if raw_sel_cnt > 0:
+                                    replaced_all = str_series.str.replace_all(
+                                        polars_pattern,
+                                        polars_replacement,
+                                        literal=polars_literal,
+                                    )
+                                    changed_mask = mask_s & (replaced_all != str_series).fill_null(
+                                        False
+                                    )
+                                    changed_here = int(counts_s.filter(changed_mask).sum() or 0)
+                                    if changed_here > 0:
+                                        out_series = pl.select(
+                                            pl.when(changed_mask)
+                                            .then(replaced_all)
+                                            .otherwise(str_series)
+                                        ).to_series()
+                                        if f_pids:
+                                            changed_np = changed_mask.to_numpy()
+                                            for pid in f_pids:
+                                                off = pid - b_start
+                                                if 0 <= off < expected_rows and changed_np[off]:
+                                                    cleared_formulas.setdefault(cid, set()).add(pid)
+                                    else:
+                                        out_series = str_series
                                 else:
                                     out_series = str_series
-                            else:
-                                out_series = str_series
-                    else:
-                        out_series = str_series
+                        else:
+                            out_series = str_series
 
-                    arr = out_series.to_arrow().cast(pa.string())
-                    writer.write_batch(pa.RecordBatch.from_arrays([arr], schema=schema))
+                        if changed_here > 0:
+                            col_phys_matches[g_i] += changed_here
+                            if writers[g_i] is None:
+                                sc_p, sc_w = _backfill_lazy_string_sidecar(
+                                    col,
+                                    pn,
+                                    schemas[g_i],
+                                    b_idx,
+                                    phys_count,
+                                    eb,
+                                    temp_store,
+                                    use_batch_cache,
+                                    cancel,
+                                )
+                                sidecar_paths[g_i] = sc_p
+                                writers[g_i] = sc_w
+                                created_sidecars.append(sc_p)
+                                open_writers.append(sc_w)
 
-                    done_units += expected_rows
+                        w = writers[g_i]
+                        if w is not None:
+                            out_arr = out_series.to_arrow().cast(pa.string())
+                            w.write_batch(
+                                pa.RecordBatch.from_arrays([out_arr], schema=schemas[g_i])
+                            )
+
+                        done_units += expected_rows
+
                     pct = min(99, int(done_units * 100 // max(work_units, 1)))
-                    progress(pct, t("engine.operations.replace_in_col", col=col.name, pct=pct))
+                    progress(
+                        pct,
+                        t("engine.operations.replace_in_col", col=g_entries[-1][1].name, pct=pct),
+                    )
 
-            if col_phys_matches > 0:
-                col_matches += col_phys_matches
-                updated_cols[col_idx] = replace(
-                    col,
-                    ipc_path=sidecar_path,
-                    physical_name=physical_name,
-                    dtype=pl.String(),
-                )
-                cur_overlay = cur_overlay.without_physical_edits(cid, phys_count)
-            else:
-                temp_store.remove_file(sidecar_path)
+                for g_i, (col_idx, col) in enumerate(g_entries):
+                    w = writers[g_i]
+                    sc_path_opt = sidecar_paths[g_i]
+                    if w is not None:
+                        w.close()
+                        open_writers.remove(w)
+                    if col_phys_matches[g_i] > 0 and sc_path_opt is not None:
+                        total_matches += col_phys_matches[g_i]
+                        updated_cols[col_idx] = replace(
+                            col,
+                            ipc_path=sc_path_opt,
+                            physical_name=phys_names[g_i],
+                            dtype=pl.String(),
+                        )
+                        cur_overlay = cur_overlay.without_physical_edits(col.col_id, phys_count)
+                    elif sc_path_opt is not None:
+                        temp_store.remove_file(sc_path_opt)
 
-            if inserted_updates:
-                cur_overlay = cur_overlay.with_edits({cid: inserted_updates})
-
-            total_matches += col_matches
+            if inserted_updates_by_cid:
+                cur_overlay = cur_overlay.with_edits(inserted_updates_by_cid)
+        except BaseException:
+            for w in open_writers:
+                try:
+                    w.abort()
+                except Exception:
+                    pass
+            for p in created_sidecars:
+                temp_store.remove_file(p)
+            raise
 
     progress(100, t("engine.operations.replace_done", count=total_matches))
     return tuple(updated_cols), cur_overlay, total_matches, cleared_formulas
@@ -1966,18 +2191,173 @@ def compute_selection_stats_op(
                     pct = min(99, int((done_cells * 100) // total_cell_work))
                     progress(pct, t("engine.operations.stats_progress", pct=pct))
     else:
-        for start, stop in merged_intervals:
-            pos = start
-            while pos < stop:
-                if cancel is not None:
-                    cancel.raise_if_cancelled()
-                take = min(BATCH_SIZE, stop - pos)
-                pids_arr = read_row_ids_slice_numpy(row_ids_path, pos, take, temp_store)
-                _accumulate_frame(target_cols, pids_arr)
-                pos += take
-                done_cells += take * len(target_cols)
-                pct = min(99, int((done_cells * 100) // total_cell_work))
-                progress(pct, t("engine.operations.stats_progress", pct=pct))
+        use_batch_cache = temp_store.memory_mode != "eco"
+        phys_count = snapshot.physical_row_count
+        # Sorted or multi-batch non-identity views: scan in physical batch order via bool mask
+        if phys_count > 0 and (bool(snapshot.active_sorts) or total_rows_work > BATCH_SIZE):
+            sel_phys_mask = np.zeros(phys_count, dtype=np.bool_)
+            sel_ins_pids: list[int] = []
+            ins_bit = np.uint32(INSERTED_ROW_BIT)
+            phys_lim = np.uint32(phys_count)
+
+            for start, stop in merged_intervals:
+                pos = start
+                while pos < stop:
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    take = min(BATCH_SIZE, stop - pos)
+                    pids_arr = read_row_ids_slice_numpy(
+                        row_ids_path, pos, take, temp_store, use_cache=use_batch_cache
+                    )
+                    ins_sel = pids_arr >= ins_bit
+                    if np.any(ins_sel):
+                        sel_ins_pids.extend(int(x) for x in pids_arr[ins_sel].tolist())
+                        p_arr = pids_arr[~ins_sel]
+                    else:
+                        p_arr = pids_arr
+                    if p_arr.size > 0:
+                        valid = p_arr[p_arr < phys_lim]
+                        if valid.size > 0:
+                            sel_phys_mask[valid] = True
+                    pos += take
+
+            if extra_indices:
+                for off in range(0, len(extra_indices), BATCH_SIZE):
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    chunk_vrows = extra_indices[off : off + BATCH_SIZE]
+                    pids_arr = np.asarray(
+                        resolve_visual_rows(snapshot, chunk_vrows, temp_store), dtype=np.uint32
+                    )
+                    ins_sel = pids_arr >= ins_bit
+                    if np.any(ins_sel):
+                        sel_ins_pids.extend(int(x) for x in pids_arr[ins_sel].tolist())
+                        p_arr = pids_arr[~ins_sel]
+                    else:
+                        p_arr = pids_arr
+                    if p_arr.size > 0:
+                        valid = p_arr[p_arr < phys_lim]
+                        if valid.size > 0:
+                            sel_phys_mask[valid] = True
+                extra_indices = []  # already absorbed into sel_phys_mask / sel_ins_pids
+
+            null_cols = [c for c in target_cols if c.ipc_path is None]
+            by_ipc_path_s: dict[Path, list[ColumnRef]] = {}
+            for col in target_cols:
+                if col.ipc_path is not None:
+                    by_ipc_path_s.setdefault(col.ipc_path, []).append(col)
+
+            num_batches = (phys_count + BATCH_SIZE - 1) // BATCH_SIZE
+            if null_cols:
+                total_phys_hits = int(np.count_nonzero(sel_phys_mask))
+                for col in null_cols:
+                    if dirty_batches_by_col.get(col.col_id):
+                        for b_idx in range(num_batches):
+                            if cancel is not None:
+                                cancel.raise_if_cancelled()
+                            b_start = b_idx * BATCH_SIZE
+                            b_len = min(BATCH_SIZE, phys_count - b_start)
+                            sub_m = sel_phys_mask[b_start : b_start + b_len]
+                            hit_offs = np.flatnonzero(sub_m)
+                            if hit_offs.size == 0:
+                                continue
+                            _accumulate_frame([col], b_start + hit_offs)
+                            done_cells += int(hit_offs.size)
+                            pct = min(99, int((done_cells * 100) // total_cell_work))
+                            progress(pct, t("engine.operations.stats_progress", pct=pct))
+                    else:
+                        cell_count += total_phys_hits
+                        done_cells += total_phys_hits
+                        pct = min(99, int((done_cells * 100) // total_cell_work))
+                        progress(pct, t("engine.operations.stats_progress", pct=pct))
+
+            for ipc_path, file_cols in by_ipc_path_s.items():
+                reader = temp_store.open_reader(ipc_path)
+                file_batches = reader.num_record_batches
+                schema = reader.schema
+                col_meta = [
+                    (
+                        col,
+                        schema.get_field_index(col.physical_name),
+                        dirty_batches_by_col.get(col.col_id),
+                    )
+                    for col in file_cols
+                ]
+                for b_idx in range(num_batches):
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    b_start = b_idx * BATCH_SIZE
+                    b_len = min(BATCH_SIZE, phys_count - b_start)
+                    sub_m = sel_phys_mask[b_start : b_start + b_len]
+                    hits = int(np.count_nonzero(sub_m))
+                    if hits == 0:
+                        continue
+                    full_b = hits == b_len
+                    clean_cols_s: list[ColumnRef] = []
+                    fallback_cols_s: list[ColumnRef] = []
+                    for col, arrow_idx, dirty_batches in col_meta:
+                        if (
+                            arrow_idx >= 0
+                            and b_idx < file_batches
+                            and (dirty_batches is None or b_idx not in dirty_batches)
+                        ):
+                            clean_cols_s.append(col)
+                        else:
+                            fallback_cols_s.append(col)
+
+                    if clean_cols_s:
+                        batch_arrays = temp_store.get_columns_batch(
+                            ipc_path,
+                            b_idx,
+                            [c.physical_name for c in clean_cols_s],
+                            use_cache=use_batch_cache,
+                        )
+                        pa_mask = None if full_b else pa.array(sub_m)
+                        for col_c, arr in zip(clean_cols_s, batch_arrays, strict=True):
+                            if len(arr) > b_len:
+                                arr = arr.slice(0, b_len)
+                            if len(arr) == b_len:
+                                target_arr = arr if full_b else pc.filter(arr, pa_mask)
+                                _merge_partial(*_polars_accumulate_arrow_array(target_arr))
+                            else:
+                                hit_pids = b_start + np.flatnonzero(sub_m)
+                                _accumulate_frame([col_c], hit_pids)
+                    if fallback_cols_s:
+                        fb_pids: Sequence[int] | np.ndarray = (
+                            range(b_start, b_start + b_len)
+                            if full_b
+                            else (b_start + np.flatnonzero(sub_m))
+                        )
+                        _accumulate_frame(fallback_cols_s, fb_pids)
+
+                    done_cells += hits * len(file_cols)
+                    pct = min(99, int((done_cells * 100) // total_cell_work))
+                    progress(pct, t("engine.operations.stats_progress", pct=pct))
+
+            if sel_ins_pids:
+                for off in range(0, len(sel_ins_pids), BATCH_SIZE):
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    chunk_ins = sel_ins_pids[off : off + BATCH_SIZE]
+                    _accumulate_frame(target_cols, chunk_ins)
+                    done_cells += len(chunk_ins) * len(target_cols)
+                    pct = min(99, int((done_cells * 100) // total_cell_work))
+                    progress(pct, t("engine.operations.stats_progress", pct=pct))
+        else:
+            for start, stop in merged_intervals:
+                pos = start
+                while pos < stop:
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    take = min(BATCH_SIZE, stop - pos)
+                    pids_arr = read_row_ids_slice_numpy(
+                        row_ids_path, pos, take, temp_store, use_cache=use_batch_cache
+                    )
+                    _accumulate_frame(target_cols, pids_arr)
+                    pos += take
+                    done_cells += take * len(target_cols)
+                    pct = min(99, int((done_cells * 100) // total_cell_work))
+                    progress(pct, t("engine.operations.stats_progress", pct=pct))
 
     if extra_indices:
         for off in range(0, len(extra_indices), BATCH_SIZE):
@@ -1985,10 +2365,7 @@ def compute_selection_stats_op(
                 cancel.raise_if_cancelled()
             chunk_vrows = extra_indices[off : off + BATCH_SIZE]
             if row_ids_path is not None:
-                pids: Sequence[int] = [
-                    read_row_ids_slice(row_ids_path, vr, 1, temp_store)[0]
-                    for vr in chunk_vrows
-                ]
+                pids: Sequence[int] = resolve_visual_rows(snapshot, chunk_vrows, temp_store)
             else:
                 pids = chunk_vrows
             _accumulate_frame(target_cols, pids)
@@ -2429,7 +2806,7 @@ def transform_text_op(
     cancel: CancelToken | None = None,
     progress: ProgressCallback = noop_progress,
 ) -> tuple[tuple[ColumnRef, ...], EditOverlay]:
-    """Stream target columns through Polars string transforms into new sidecar Arrow files."""
+    """Stream target columns through Polars string transforms (batch-outer grouped by IPC file)."""
     if mode not in ("trim", "upper", "lower", "title"):
         raise ValueError(f"Unsupported text transform mode: {mode!r}")
     col_map = {c.col_id: c for c in snapshot.columns}
@@ -2442,121 +2819,134 @@ def transform_text_op(
 
     phys_count = snapshot.physical_row_count
     num_batches = (phys_count + BATCH_SIZE - 1) // BATCH_SIZE if phys_count > 0 else 0
-    total_target_cols = sum(1 for c in snapshot.columns if c.col_id in target_set)
+    use_batch_cache = temp_store.memory_mode != "eco"
 
-    updated_cols: list[ColumnRef] = []
+    updated_cols = list(snapshot.columns)
     cur_overlay = overlay
-    processed_cols = 0
+    target_entries: list[tuple[int, ColumnRef]] = [
+        (idx, c) for idx, c in enumerate(snapshot.columns) if c.col_id in target_set
+    ]
+    total_col_batches = max(len(target_entries) * max(num_batches, 1), 1)
+    done_col_batches = 0
 
     progress(0, t("engine.operations.text_transform_start", mode=mode))
 
-    for col in snapshot.columns:
-        if col.col_id not in target_set:
-            updated_cols.append(col)
-            continue
-
+    edits_by_col_batch: dict[str, dict[int, list[tuple[int, Any]]]] = {}
+    inserted_updates_by_col: dict[str, dict[int, Any]] = {}
+    for _idx, col in target_entries:
         col_edits = cur_overlay.get(col.col_id) or {}
-        edits_by_batch: dict[int, list[tuple[int, Any]]] = {}
-        inserted_updates: dict[int, Any] = {}
-
+        eb: dict[int, list[tuple[int, Any]]] = {}
+        ins_upd: dict[int, Any] = {}
         for pid, val in col_edits.items():
             if 0 <= pid < phys_count:
-                b_idx = pid // BATCH_SIZE
-                b_off = pid % BATCH_SIZE
-                bucket = edits_by_batch.get(b_idx)
-                if bucket is None:
-                    edits_by_batch[b_idx] = [(b_off, val)]
-                else:
-                    bucket.append((b_off, val))
+                eb.setdefault(pid // BATCH_SIZE, []).append((pid % BATCH_SIZE, val))
             elif pid >= INSERTED_ROW_BIT and val is not None:
                 text = val if isinstance(val, str) else str(val)
-                inserted_updates[pid] = _apply_python_text_transform(text, mode)
+                ins_upd[pid] = _apply_python_text_transform(text, mode)
+        edits_by_col_batch[col.col_id] = eb
+        if ins_upd:
+            inserted_updates_by_col[col.col_id] = ins_upd
 
+    created_sidecars: list[Path] = []
+    open_writers: list[ManagedIpcWriter] = []
+    try:
         if phys_count > 0:
-            physical_name = col.physical_name or col.col_id
-            schema = pa.schema([pa.field(physical_name, pa.string())])
-            sidecar_path = temp_store.next_path(prefix="sidecar", suffix=".arrow")
-            src_reader = temp_store.open_reader(col.ipc_path) if col.ipc_path is not None else None
-            src_col_idx = (
-                src_reader.schema.get_field_index(col.physical_name)
-                if src_reader is not None
-                else -1
-            )
+            groups: dict[Path | None, list[tuple[int, ColumnRef]]] = {}
+            for entry in target_entries:
+                groups.setdefault(entry[1].ipc_path, []).append(entry)
 
-            with temp_store.create_writer(sidecar_path, schema) as writer:
+            for g_path, g_entries in groups.items():
+                src_reader = temp_store.open_reader(g_path) if g_path is not None else None
+                src_num_batches = src_reader.num_record_batches if src_reader is not None else 0
+                field_ok = [
+                    (
+                        src_reader is not None
+                        and src_reader.schema.get_field_index(col.physical_name) >= 0
+                    )
+                    for _idx, col in g_entries
+                ]
+                n_g = len(g_entries)
+                phys_names = [col.physical_name or col.col_id for _idx, col in g_entries]
+                schemas = [pa.schema([pa.field(pn, pa.string())]) for pn in phys_names]
+                sidecar_paths = [
+                    temp_store.next_path(prefix="sidecar", suffix=".arrow") for _ in range(n_g)
+                ]
+                writers: list[ManagedIpcWriter] = []
+                for sc_p, sc_schema in zip(sidecar_paths, schemas, strict=True):
+                    w = temp_store.create_writer(sc_p, sc_schema)
+                    writers.append(w)
+                    open_writers.append(w)
+                    created_sidecars.append(sc_p)
+
                 for b_idx in range(num_batches):
                     if cancel is not None:
                         cancel.raise_if_cancelled()
-
                     expected_rows = min(BATCH_SIZE, phys_count - b_idx * BATCH_SIZE)
-                    batch_edits = edits_by_batch.get(b_idx)
-                    use_batch_cache = temp_store.memory_mode != "eco"
-                    if (
-                        src_reader is not None
-                        and src_col_idx >= 0
-                        and b_idx < src_reader.num_record_batches
-                        and not batch_edits
-                    ):
-                        assert col.ipc_path is not None
-                        src_col = temp_store.get_column_batch(
-                            col.ipc_path, b_idx, col.physical_name, use_cache=use_batch_cache
-                        )
-                        if len(src_col) > expected_rows:
-                            src_col = src_col.slice(0, expected_rows)
-                        if len(src_col) == expected_rows:
-                            s = pl.from_arrow(src_col)
-                            if not isinstance(s, pl.Series):
-                                s = pl.Series(physical_name, src_col.to_pylist())
-                            str_series = s.cast(pl.String, strict=False)
+
+                    batch_arrs: list[pa.Array | None] = [None] * n_g
+                    if g_path is not None and b_idx < src_num_batches:
+                        req_names: list[str] = []
+                        req_pos: list[int] = []
+                        for g_i, (_col_idx, col) in enumerate(g_entries):
+                            if field_ok[g_i]:
+                                req_names.append(col.physical_name)
+                                req_pos.append(g_i)
+                        if req_names:
+                            fetched = temp_store.get_columns_batch(
+                                g_path, b_idx, req_names, use_cache=use_batch_cache
+                            )
+                            for g_i, arr in zip(req_pos, fetched, strict=True):
+                                batch_arrs[g_i] = arr
+
+                    for g_i, (_col_idx, col) in enumerate(g_entries):
+                        pn = phys_names[g_i]
+                        b_edits = edits_by_col_batch[col.col_id].get(b_idx)
+                        if batch_arrs[g_i] is None and not b_edits:
+                            out_arr: pa.Array = pa.nulls(expected_rows, type=pa.string())
                         else:
-                            str_series = read_columns_as_polars_frame(
-                                (col,),
-                                range(b_idx * BATCH_SIZE, b_idx * BATCH_SIZE + expected_rows),
-                                temp_store,
-                                overlay=cur_overlay,
-                                use_cache=use_batch_cache,
-                            )[col.col_id].cast(pl.String, strict=False)
-                    else:
-                        str_series = read_columns_as_polars_frame(
-                            (col,),
-                            range(b_idx * BATCH_SIZE, b_idx * BATCH_SIZE + expected_rows),
-                            temp_store,
-                            overlay=cur_overlay,
-                            use_cache=use_batch_cache,
-                        )[col.col_id].cast(pl.String, strict=False)
+                            str_series = _arrow_to_string_series_with_batch_edits(
+                                batch_arrs[g_i], expected_rows, pn, b_edits
+                            )
+                            transformed = _apply_polars_text_transform(str_series, mode)
+                            out_arr = transformed.to_arrow().cast(pa.string())
+                        writers[g_i].write_batch(
+                            pa.RecordBatch.from_arrays([out_arr], schema=schemas[g_i])
+                        )
+                        done_col_batches += 1
 
-                    transformed = _apply_polars_text_transform(str_series, mode)
-                    arr = transformed.to_arrow().cast(pa.string())
-                    writer.write_batch(pa.RecordBatch.from_arrays([arr], schema=schema))
-
-                    overall_pct = min(
-                        99,
-                        int(
-                            ((processed_cols * num_batches + b_idx + 1) * 100)
-                            // max(total_target_cols * num_batches, 1)
-                        ),
-                    )
+                    overall_pct = min(99, int((done_col_batches * 100) // total_col_batches))
                     progress(
                         overall_pct,
-                        t("engine.operations.text_transform_col", col=col.name, pct=overall_pct),
+                        t(
+                            "engine.operations.text_transform_col",
+                            col=g_entries[-1][1].name,
+                            pct=overall_pct,
+                        ),
                     )
 
-            updated_cols.append(
-                replace(
-                    col,
-                    ipc_path=sidecar_path,
-                    physical_name=physical_name,
-                    dtype=pl.String(),
-                )
-            )
-            cur_overlay = cur_overlay.without_physical_edits(col.col_id, phys_count)
-        else:
-            updated_cols.append(col)
+                for g_i, (col_idx, col) in enumerate(g_entries):
+                    w = writers[g_i]
+                    w.close()
+                    open_writers.remove(w)
+                    updated_cols[col_idx] = replace(
+                        col,
+                        ipc_path=sidecar_paths[g_i],
+                        physical_name=phys_names[g_i],
+                        dtype=pl.String(),
+                    )
+                    cur_overlay = cur_overlay.without_physical_edits(col.col_id, phys_count)
 
-        if inserted_updates:
-            cur_overlay = cur_overlay.with_edits({col.col_id: inserted_updates})
-
-        processed_cols += 1
+        if inserted_updates_by_col:
+            cur_overlay = cur_overlay.with_edits(inserted_updates_by_col)
+    except BaseException:
+        for w in open_writers:
+            try:
+                w.abort()
+            except Exception:
+                pass
+        for p in created_sidecars:
+            temp_store.remove_file(p)
+        raise
 
     progress(100, t("engine.operations.text_transform_done"))
     return tuple(updated_cols), cur_overlay

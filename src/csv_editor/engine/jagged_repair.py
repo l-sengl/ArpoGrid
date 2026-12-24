@@ -26,6 +26,7 @@ import pyarrow as pa
 from csv_editor.engine._arrow_utils import (
     active_row_ids_path,
     arrow_to_polars_type,
+    cast_arrow_array_lossless,
     coerce_for_arrow,
     drop_formulas_for_columns,
     drop_formulas_for_edits,
@@ -40,6 +41,7 @@ from csv_editor.engine.exporter import (
     read_columns_as_polars_frame,
     read_columns_for_physical_ids,
     read_row_ids_slice,
+    read_row_ids_slice_numpy,
 )
 from csv_editor.engine.importer import (
     RawCsvStreamStats,
@@ -55,6 +57,7 @@ from csv_editor.engine.overlay import (
 from csv_editor.engine.temp_store import TempStore
 from csv_editor.engine.types import (
     BATCH_SIZE,
+    INSERTED_ROW_BIT,
     OVERLAY_PROMOTION_THRESHOLD,
     CancelToken,
     ColumnRef,
@@ -141,6 +144,7 @@ class JaggedRepairSummary:
 
 
 PREVIEW_CACHE_MAX_ROWS: int = 25_000
+PREVIEW_CACHE_MAX_BYTES: int = 32 * 1024 * 1024
 _PREVIEW_CACHE_LOOKAHEAD_PAD: int = 64
 
 
@@ -422,8 +426,11 @@ def _solve_delimiter_excess(
     joiner: str,
     trim: bool,
     max_solutions: int = 3,
+    cancel: CancelToken | None = None,
 ) -> list[list[str]]:
     """Find up to `max_solutions` valid N-column assignments for `raw` obeying all anchors."""
+    if cancel is not None:
+        cancel.raise_if_cancelled()
     n_cols = len(compiled_rules)
     m_fields = len(raw)
     excess = m_fields - n_cols
@@ -493,6 +500,8 @@ def _solve_delimiter_excess(
         found_any = False
         for e in range(e_min, e_max + 1):
             steps += 1
+            if (steps & 1023) == 0 and cancel is not None:
+                cancel.raise_if_cancelled()
             if steps >= max_solver_steps:
                 return found_any
             new_offset = prev_offset + e
@@ -649,6 +658,7 @@ def _is_standalone_next_record(
     has_any_anchor: bool,
     joiner: str,
     trim: bool,
+    cancel: CancelToken | None = None,
 ) -> bool:
     """Return True if `nxt_row` looks like an intact or self-contained new record."""
     n_cols = len(compiled_rules)
@@ -672,6 +682,7 @@ def _is_standalone_next_record(
                 joiner=joiner,
                 trim=trim,
                 max_solutions=1,
+                cancel=cancel,
             )
         ):
             return True
@@ -719,6 +730,7 @@ def _try_lookahead_merge(
     joiner: str,
     lookahead_cap: int,
     trim: bool,
+    cancel: CancelToken | None = None,
 ) -> tuple[RepairStatus | None, list[list[str]], int, list[tuple[str, ...]], int]:
     """Try merging `buf[0]` with `1..max_k` following rows via unquoted `\\n`."""
     n_cols = len(compiled_rules)
@@ -732,6 +744,8 @@ def _try_lookahead_merge(
 
     max_k = min(lookahead_cap, len(buf) - 1)
     for k_lines in range(1, max_k + 1):
+        if cancel is not None:
+            cancel.raise_if_cancelled()
         _nxt_line, nxt_row = buf[k_lines]
         if _is_standalone_next_record(
             nxt_row,
@@ -740,6 +754,7 @@ def _try_lookahead_merge(
             has_any_anchor=has_any_anchor,
             joiner=joiner,
             trim=trim,
+            cancel=cancel,
         ):
             break
 
@@ -761,6 +776,7 @@ def _try_lookahead_merge(
             freetext_cols,
             joiner=joiner,
             trim=trim,
+            cancel=cancel,
         )
         excess = len(combined) - n_cols
         if len(sols) == 1:
@@ -781,6 +797,7 @@ def _try_newlines_first_merge(
     joiner: str,
     lookahead_cap: int,
     trim: bool,
+    cancel: CancelToken | None = None,
 ) -> tuple[RepairStatus | None, list[list[str]], int, list[tuple[str, ...]], int]:
     """Bundle continuation lines failing prefix anchors (before first free-text col) first."""
     n_cols = len(compiled_rules)
@@ -800,6 +817,8 @@ def _try_newlines_first_merge(
 
     max_k = min(lookahead_cap, len(buf) - 1)
     for k_lines in range(1, max_k + 1):
+        if cancel is not None:
+            cancel.raise_if_cancelled()
         _nxt_line, nxt_row = buf[k_lines]
         if _matches_prefix_start_anchors(nxt_row, prefix_anchors, trim=trim):
             break
@@ -810,6 +829,7 @@ def _try_newlines_first_merge(
             has_any_anchor=has_any_anchor,
             joiner=joiner,
             trim=trim,
+            cancel=cancel,
         ):
             break
         if _looks_like_full_row_with_bad_prefix_anchor(nxt_row, compiled_rules, trim=trim):
@@ -835,6 +855,7 @@ def _try_newlines_first_merge(
             freetext_cols,
             joiner=joiner,
             trim=trim,
+            cancel=cancel,
         )
         excess = len(cand_combined) - n_cols
         if len(sols) == 1:
@@ -1050,6 +1071,7 @@ def _stream_solve_rows(
                     joiner=joiner,
                     lookahead_cap=lookahead_cap,
                     trim=trim,
+                    cancel=cancel,
                 )
                 if nf_status in ("repaired", "ambiguous"):
                     yield _emit_merged_outcome(
@@ -1079,6 +1101,7 @@ def _stream_solve_rows(
                     joiner=joiner,
                     lookahead_cap=lookahead_cap,
                     trim=trim,
+                    cancel=cancel,
                 )
                 if fb_status in ("repaired", "ambiguous"):
                     yield _emit_merged_outcome(
@@ -1114,6 +1137,7 @@ def _stream_solve_rows(
                 freetext_cols,
                 joiner=joiner,
                 trim=trim,
+                cancel=cancel,
             )
             if len(sols) == 1:
                 buf_popleft()
@@ -1168,6 +1192,7 @@ def _stream_solve_rows(
                     joiner=joiner,
                     lookahead_cap=lookahead_cap,
                     trim=trim,
+                    cancel=cancel,
                 )
                 if fb_status in ("repaired", "ambiguous"):
                     yield _emit_merged_outcome(
@@ -1234,6 +1259,7 @@ def _stream_solve_rows(
                 joiner=joiner,
                 lookahead_cap=lookahead_cap,
                 trim=trim,
+                cancel=cancel,
             )
         )
         if resolved_status in ("repaired", "ambiguous"):
@@ -1277,16 +1303,22 @@ def read_csv_preview_headers(
     return tuple(headers)
 
 
+def _estimate_raw_row_bytes(row: Sequence[str]) -> int:
+    """Approximate heap footprint of a parsed Python `list[str]` row for cache budgeting."""
+    return 64 + 64 * len(row) + sum(len(cell) for cell in row)
+
+
 def load_raw_csv_preview_cache(
     import_cfg: CsvImportConfig,
     *,
     max_cache_rows: int = PREVIEW_CACHE_MAX_ROWS,
+    max_cache_bytes: int = PREVIEW_CACHE_MAX_BYTES,
     expected_col_count: int | None = None,
     start_at_first_jagged: bool = True,
     context_rows_before: int = 2,
     cancel: CancelToken | None = None,
 ) -> RawCsvPreviewCache:
-    """Read up to `max_cache_rows` (+ lookahead pad) raw CSV rows for instant dialog preview.
+    """Read up to `max_cache_rows` (+ lookahead pad) and `max_cache_bytes` raw CSV rows.
 
     When `start_at_first_jagged=True`, locates the first row whose field count differs from
     `len(headers)` and anchors the cache window `context_rows_before` lines before it (with O(1)
@@ -1294,6 +1326,7 @@ def load_raw_csv_preview_cache(
     no row has a mismatched column count).
     """
     cap = max(1, min(int(max_cache_rows), PREVIEW_CACHE_MAX_ROWS))
+    byte_cap = max(4096, int(max_cache_bytes))
     target_read = cap + _PREVIEW_CACHE_LOOKAHEAD_PAD
     ctx_before = max(0, int(context_rows_before))
     probe_cfg = JaggedRepairConfig(expected_col_count=expected_col_count)
@@ -1313,10 +1346,12 @@ def load_raw_csv_preview_cache(
 
         fallback_start_line = initial_buf[0][0] if initial_buf else next_line_no
         fallback_rows: list[list[str]] = []
+        fallback_bytes = 0
         fallback_eof = True
         ring: deque[tuple[int, list[str]]] = deque(maxlen=ctx_before)
         found_jagged = False
         window_rows: list[list[str]] = []
+        window_bytes = 0
         window_start_line = fallback_start_line
         skipped_leading = 0
         eof_reached = True
@@ -1329,26 +1364,37 @@ def load_raw_csv_preview_cache(
                 if start_at_first_jagged and expected_n > 0 and len(row) != expected_n:
                     found_jagged = True
                     fallback_rows.clear()
+                    fallback_bytes = 0
                     skipped_leading = max(0, data_idx - len(ring))
                     window_start_line = ring[0][0] if ring else ln
                     for _cln, crow in ring:
                         window_rows.append(crow)
+                        window_bytes += _estimate_raw_row_bytes(crow)
                     window_rows.append(row)
-                    if len(window_rows) >= target_read:
+                    window_bytes += _estimate_raw_row_bytes(row)
+                    if len(window_rows) >= target_read or window_bytes >= byte_cap:
                         eof_reached = False
                         break
                 else:
-                    if len(fallback_rows) < target_read:
+                    row_b = _estimate_raw_row_bytes(row)
+                    if len(fallback_rows) < target_read and (
+                        not fallback_rows or fallback_bytes + row_b <= byte_cap
+                    ):
                         fallback_rows.append(row)
+                        fallback_bytes += row_b
                     else:
                         fallback_eof = False
                     if ctx_before > 0:
                         ring.append((ln, row))
             else:
-                if len(window_rows) >= target_read:
+                row_b = _estimate_raw_row_bytes(row)
+                if len(window_rows) >= target_read or (
+                    window_rows and window_bytes + row_b > byte_cap
+                ):
                     eof_reached = False
                     break
                 window_rows.append(row)
+                window_bytes += row_b
 
         if found_jagged:
             return RawCsvPreviewCache(
@@ -1840,20 +1886,34 @@ def collapse_cells_and_shift_left_op(
 
     created_sidecars: list[Path] = []
     modified_rows = 0
+    phys_count = snapshot.physical_row_count
+    global_limit = global_overlay_limit_for_mode(temp_store.memory_mode)
     is_full_identity = (
         mode == "to_target_width"
         and scope == "all"
         and snapshot.base_row_ids_path is None
-        and snapshot.total_rows == snapshot.physical_row_count
+        and snapshot.total_rows == phys_count
         and total_candidate_rows > 20_000
     )
+    needs_sidecar_stream = phys_count > 0 and (
+        is_full_identity
+        or total_candidate_rows > OVERLAY_PROMOTION_THRESHOLD
+        or any(
+            total_candidate_rows + cur_overlay.col_edit_count(cid) > OVERLAY_PROMOTION_THRESHOLD
+            for cid in affected_col_ids
+        )
+        or cur_overlay.total_edit_count() + total_candidate_rows * n_aff > global_limit
+    )
+    overhang_non_empty = [False] * n_aff
+    overhang_non_empty_valid = False
 
     try:
         new_cols_list = list(snapshot.columns)
         working_overlay = cur_overlay
 
-        if is_full_identity:
-            # Fast single-pass 65k-batch streaming sidecar write for large unfiltered tables
+        if needs_sidecar_stream:
+            # Single O(N) 65k-batch streaming sidecar pass (identity, filtered & selection)
+            use_batch_cache = temp_store.memory_mode != "eco"
             target_arrow_types: list[pa.DataType] = []
             for rel_i in range(n_aff):
                 dst_abs = start_col_idx + rel_i
@@ -1866,6 +1926,46 @@ def collapse_cells_and_shift_left_op(
                     )
                 )
 
+            # Build candidate row selection (zero-mask fast path for single identity span)
+            contig_span: tuple[int, int] | None = None
+            cand_mask: np.ndarray | None = None
+            cand_ins_pids: list[int] = []
+            if row_ids_path is None and len(spans) == 1:
+                contig_span = spans[0]
+            else:
+                cand_mask = np.zeros(phys_count, dtype=np.bool_)
+                ins_bit = np.uint32(INSERTED_ROW_BIT)
+                phys_lim = np.uint32(phys_count)
+                for span_s, span_e in spans:
+                    if row_ids_path is None:
+                        s_clamped = max(0, min(span_s, phys_count))
+                        e_clamped = max(s_clamped, min(span_e, phys_count))
+                        if s_clamped < e_clamped:
+                            cand_mask[s_clamped:e_clamped] = True
+                        continue
+                    pos = span_s
+                    while pos < span_e:
+                        if cancel is not None:
+                            cancel.raise_if_cancelled()
+                        chunk_len = min(BATCH_SIZE, span_e - pos)
+                        arr = read_row_ids_slice_numpy(
+                            row_ids_path, pos, chunk_len, temp_store, use_cache=use_batch_cache
+                        )
+                        ins_sel = arr >= ins_bit
+                        if np.any(ins_sel):
+                            cand_ins_pids.extend(int(x) for x in arr[ins_sel].tolist())
+                            p_arr = arr[~ins_sel]
+                        else:
+                            p_arr = arr
+                        if p_arr.size > 0:
+                            valid = p_arr[p_arr < phys_lim]
+                            if valid.size > 0:
+                                cand_mask[valid] = True
+                        pos += chunk_len
+
+            track_overhang = (
+                snapshot.base_row_ids_path is None and snapshot.total_rows == phys_count
+            )
             sidecar_path = temp_store.next_path("sidecar")
             sidecar_schema = pa.schema(
                 [
@@ -1873,49 +1973,158 @@ def collapse_cells_and_shift_left_op(
                     for col, dt in zip(affected_cols, target_arrow_types, strict=True)
                 ]
             )
-            num_batches = (snapshot.physical_row_count + BATCH_SIZE - 1) // BATCH_SIZE
-            overhang_non_empty = [False] * n_aff
+            num_batches = (phys_count + BATCH_SIZE - 1) // BATCH_SIZE
+
+            def _series_non_empty_mask(s: pl.Series) -> pl.Series:
+                if s.dtype == pl.String:
+                    return s.is_not_null() & (s != "")
+                return s.is_not_null()
+
+            def _write_passthrough_df(
+                writer_obj: Any, df_batch: pl.DataFrame
+            ) -> None:
+                pa_arrays: list[pa.Array] = []
+                for rel_c, (cid, dt) in enumerate(
+                    zip(affected_col_ids, target_arrow_types, strict=True)
+                ):
+                    s_col = df_batch[cid]
+                    if (
+                        track_overhang
+                        and rel_c >= min_overhang_rel
+                        and not overhang_non_empty[rel_c]
+                    ):
+                        if bool(_series_non_empty_mask(s_col).any()):
+                            overhang_non_empty[rel_c] = True
+                    arr_c = s_col.to_arrow()
+                    if isinstance(arr_c, pa.ChunkedArray):
+                        arr_c = arr_c.combine_chunks()
+                    pa_arrays.append(cast_arrow_array_lossless(arr_c, dt))
+                writer_obj.write_batch(pa.RecordBatch.from_arrays(pa_arrays, schema=sidecar_schema))
 
             with temp_store.create_writer(sidecar_path, sidecar_schema) as writer:
                 for b_idx in range(num_batches):
                     if cancel is not None:
                         cancel.raise_if_cancelled()
                     b_start = b_idx * BATCH_SIZE
-                    b_len = min(BATCH_SIZE, snapshot.physical_row_count - b_start)
-                    batch_data = read_columns_for_physical_ids(
+                    b_len = min(BATCH_SIZE, phys_count - b_start)
+                    b_end = b_start + b_len
+
+                    # Determine candidate rows in this batch
+                    if contig_span is not None:
+                        if contig_span[1] <= b_start or contig_span[0] >= b_end:
+                            batch_has_cands = False
+                            full_batch_cands = False
+                            sub_cand_mask: np.ndarray | None = None
+                        elif contig_span[0] <= b_start and contig_span[1] >= b_end:
+                            batch_has_cands = True
+                            full_batch_cands = True
+                            sub_cand_mask = None
+                        else:
+                            batch_has_cands = True
+                            full_batch_cands = False
+                            sub_cand_mask = np.zeros(b_len, dtype=np.bool_)
+                            sub_cand_mask[
+                                max(b_start, contig_span[0]) - b_start : min(b_end, contig_span[1])
+                                - b_start
+                            ] = True
+                    else:
+                        assert cand_mask is not None
+                        sub_cand_mask = cand_mask[b_start:b_end]
+                        hits = int(np.count_nonzero(sub_cand_mask))
+                        batch_has_cands = hits > 0
+                        full_batch_cands = hits == b_len
+
+                    df_batch = read_columns_as_polars_frame(
                         affected_cols,
-                        range(b_start, b_start + b_len),
+                        range(b_start, b_end),
                         temp_store,
                         overlay=cur_overlay,
+                        use_cache=use_batch_cache,
                     )
-                    in_cols = [batch_data[cid] for cid in affected_col_ids]
-                    out_cols: list[list[Any]] = [[] for _ in range(n_aff)]
 
-                    for r_off in range(b_len):
-                        last_present = -1
-                        for rel_c in range(n_aff - 1, min_overhang_rel - 1, -1):
-                            if not _is_empty_cell(in_cols[rel_c][r_off]):
-                                last_present = rel_c
-                                break
-                        if last_present >= min_overhang_rel:
-                            k = last_present - min_overhang_rel + 1
-                            joined = joiner.join(
-                                "" if in_cols[c][r_off] is None else str(in_cols[c][r_off])
-                                for c in range(0, k + 1)
-                            )
-                            out_cols[0].append(joined)
+                    # Fast path 1: no candidate rows in this batch -> zero-copy pass-through
+                    if not batch_has_cands:
+                        _write_passthrough_df(writer, df_batch)
+                        pct = min(95, int(((b_idx + 1) * 95) // max(1, num_batches)))
+                        progress(pct, t("engine.jagged.collapsing_progress", pct=pct))
+                        continue
+
+                    # Fast path 2: to_target_width with zero non-empty overhang cells -> skip loop
+                    hit_offs: np.ndarray | None = None
+                    if mode == "to_target_width":
+                        overhang_any: pl.Series | None = None
+                        for rel_c in range(min_overhang_rel, n_aff):
+                            m_c = _series_non_empty_mask(df_batch[affected_col_ids[rel_c]])
+                            overhang_any = m_c if overhang_any is None else (overhang_any | m_c)
+                        if overhang_any is None or not bool(overhang_any.any()):
+                            _write_passthrough_df(writer, df_batch)
+                            pct = min(95, int(((b_idx + 1) * 95) // max(1, num_batches)))
+                            progress(pct, t("engine.jagged.collapsing_progress", pct=pct))
+                            continue
+                        ov_np = overhang_any.to_numpy()
+                        if sub_cand_mask is not None and not full_batch_cands:
+                            ov_np = ov_np & sub_cand_mask
+                        hit_offs = np.flatnonzero(ov_np)
+                        if hit_offs.size == 0:
+                            _write_passthrough_df(writer, df_batch)
+                            pct = min(95, int(((b_idx + 1) * 95) // max(1, num_batches)))
+                            progress(pct, t("engine.jagged.collapsing_progress", pct=pct))
+                            continue
+
+                    in_cols = [df_batch[cid].to_list() for cid in affected_col_ids]
+                    out_cols = [list(col_vals) for col_vals in in_cols]
+
+                    if mode == "to_target_width":
+                        assert hit_offs is not None
+                        for r_off in hit_offs.tolist():
+                            last_present = -1
+                            for rel_c in range(n_aff - 1, min_overhang_rel - 1, -1):
+                                if not _is_empty_cell(in_cols[rel_c][r_off]):
+                                    last_present = rel_c
+                                    break
+                            if last_present >= min_overhang_rel:
+                                k = last_present - min_overhang_rel + 1
+                                out_cols[0][r_off] = joiner.join(
+                                    "" if in_cols[c][r_off] is None else str(in_cols[c][r_off])
+                                    for c in range(0, k + 1)
+                                )
+                                for dst_rel in range(1, n_aff):
+                                    src_rel = dst_rel + k
+                                    out_cols[dst_rel][r_off] = (
+                                        in_cols[src_rel][r_off] if src_rel < n_aff else None
+                                    )
+                                modified_rows += 1
+                    else:
+                        cand_iter = (
+                            range(b_len)
+                            if full_batch_cands
+                            else np.flatnonzero(sub_cand_mask).tolist()  # type: ignore[arg-type]
+                        )
+                        k = fixed_k
+                        for r_off in cand_iter:
+                            if all(_is_empty_cell(in_cols[c][r_off]) for c in range(0, k + 1)):
+                                if all(
+                                    _is_empty_cell(in_cols[c][r_off]) for c in range(k + 1, n_aff)
+                                ):
+                                    continue
+                                joined_val: Any = None
+                            else:
+                                joined_val = joiner.join(
+                                    "" if in_cols[c][r_off] is None else str(in_cols[c][r_off])
+                                    for c in range(0, k + 1)
+                                )
+                            out_cols[0][r_off] = joined_val
                             for dst_rel in range(1, n_aff):
                                 src_rel = dst_rel + k
-                                val = in_cols[src_rel][r_off] if src_rel < n_aff else None
-                                out_cols[dst_rel].append(val)
-                                if dst_rel >= min_overhang_rel and not _is_empty_cell(val):
-                                    overhang_non_empty[dst_rel] = True
+                                out_cols[dst_rel][r_off] = (
+                                    in_cols[src_rel][r_off] if src_rel < n_aff else None
+                                )
                             modified_rows += 1
-                        else:
-                            for rel_c in range(n_aff):
-                                val = in_cols[rel_c][r_off]
-                                out_cols[rel_c].append(val)
-                                if rel_c >= min_overhang_rel and not _is_empty_cell(val):
+
+                    if track_overhang:
+                        for rel_c in range(min_overhang_rel, n_aff):
+                            if not overhang_non_empty[rel_c]:
+                                if any(not _is_empty_cell(v) for v in out_cols[rel_c]):
                                     overhang_non_empty[rel_c] = True
 
                     pa_arrays = [
@@ -1929,6 +2138,9 @@ def collapse_cells_and_shift_left_op(
                     pct = min(95, int(((b_idx + 1) * 95) // max(1, num_batches)))
                     progress(pct, t("engine.jagged.collapsing_progress", pct=pct))
 
+            if track_overhang:
+                overhang_non_empty_valid = True
+
             if modified_rows > 0:
                 created_sidecars.append(sidecar_path)
                 for rel_c, col_ref in enumerate(affected_cols):
@@ -1941,14 +2153,58 @@ def collapse_cells_and_shift_left_op(
                         dtype=arrow_to_polars_type(dt),
                     )
                     working_overlay = working_overlay.without_physical_edits(
-                        col_ref.col_id, snapshot.physical_row_count
+                        col_ref.col_id, phys_count
                     )
             else:
                 temp_store.remove_file(sidecar_path)
+
+            # Apply collapse to any synthetic inserted rows (`pid >= INSERTED_ROW_BIT`)
+            if cand_ins_pids:
+                ins_data = read_columns_for_physical_ids(
+                    affected_cols, cand_ins_pids, temp_store, overlay=cur_overlay
+                )
+                in_ins = [ins_data[cid] for cid in affected_col_ids]
+                ins_edits: dict[str, dict[int, Any]] = {cid: {} for cid in affected_col_ids}
+                for r_off, pid in enumerate(cand_ins_pids):
+                    if mode == "selection":
+                        k = fixed_k
+                        if all(_is_empty_cell(in_ins[c][r_off]) for c in range(0, k + 1)):
+                            if all(_is_empty_cell(in_ins[c][r_off]) for c in range(k + 1, n_aff)):
+                                continue
+                            joined_ins: Any = None
+                        else:
+                            joined_ins = joiner.join(
+                                "" if in_ins[c][r_off] is None else str(in_ins[c][r_off])
+                                for c in range(0, k + 1)
+                            )
+                    else:
+                        last_present = -1
+                        for rel_c in range(n_aff - 1, min_overhang_rel - 1, -1):
+                            if not _is_empty_cell(in_ins[rel_c][r_off]):
+                                last_present = rel_c
+                                break
+                        if last_present < min_overhang_rel:
+                            continue
+                        k = last_present - min_overhang_rel + 1
+                        joined_ins = joiner.join(
+                            "" if in_ins[c][r_off] is None else str(in_ins[c][r_off])
+                            for c in range(0, k + 1)
+                        )
+                    ins_edits[affected_col_ids[0]][pid] = joined_ins
+                    for dst_rel in range(1, n_aff):
+                        src_rel = dst_rel + k
+                        ins_edits[affected_col_ids[dst_rel]][pid] = (
+                            in_ins[src_rel][r_off] if src_rel < n_aff else None
+                        )
+                    modified_rows += 1
+                non_empty_ins = {cid: m for cid, m in ins_edits.items() if m}
+                if non_empty_ins:
+                    working_overlay = working_overlay.with_edits(non_empty_ins)
         else:
-            # Chunked 65k-batch EditOverlay updates + automatic sidecar promotion
+            # Small EditOverlay update path + single end-of-op sidecar promotion (no O(N^2) loop)
             processed = 0
             new_cols_tuple = snapshot.columns
+            cur_affected_cols = affected_cols
             for span_s, span_e in spans:
                 pos = span_s
                 while pos < span_e:
@@ -1961,24 +2217,23 @@ def collapse_cells_and_shift_left_op(
                         else range(pos, pos + chunk_len)
                     )
                     batch_data = read_columns_for_physical_ids(
-                        affected_cols, chunk_pids, temp_store, overlay=working_overlay
+                        cur_affected_cols, chunk_pids, temp_store, overlay=working_overlay
                     )
                     in_cols = [batch_data[cid] for cid in affected_col_ids]
                     chunk_edits: dict[str, dict[int, Any]] = {cid: {} for cid in affected_col_ids}
 
                     for r_off, pid in enumerate(chunk_pids):
-                        joined_val: Any
+                        joined_val_o: Any
                         if mode == "selection":
                             k = fixed_k
                             if all(_is_empty_cell(in_cols[c][r_off]) for c in range(0, k + 1)):
-                                # Still shift right cells if any right cells exist
                                 if all(
                                     _is_empty_cell(in_cols[c][r_off]) for c in range(k + 1, n_aff)
                                 ):
                                     continue
-                                joined_val = None
+                                joined_val_o = None
                             else:
-                                joined_val = joiner.join(
+                                joined_val_o = joiner.join(
                                     "" if in_cols[c][r_off] is None else str(in_cols[c][r_off])
                                     for c in range(0, k + 1)
                                 )
@@ -1991,12 +2246,12 @@ def collapse_cells_and_shift_left_op(
                             if last_present < min_overhang_rel:
                                 continue
                             k = last_present - min_overhang_rel + 1
-                            joined_val = joiner.join(
+                            joined_val_o = joiner.join(
                                 "" if in_cols[c][r_off] is None else str(in_cols[c][r_off])
                                 for c in range(0, k + 1)
                             )
 
-                        chunk_edits[affected_col_ids[0]][pid] = joined_val
+                        chunk_edits[affected_col_ids[0]][pid] = joined_val_o
                         for dst_rel in range(1, n_aff):
                             src_rel = dst_rel + k
                             val = in_cols[src_rel][r_off] if src_rel < n_aff else None
@@ -2006,28 +2261,30 @@ def collapse_cells_and_shift_left_op(
                     non_empty_edits = {cid: m for cid, m in chunk_edits.items() if m}
                     if non_empty_edits:
                         working_overlay = working_overlay.with_edits(non_empty_edits)
-                        if working_overlay.columns_exceeding(
-                            OVERLAY_PROMOTION_THRESHOLD,
-                            physical_row_count=snapshot.physical_row_count,
-                            global_threshold=global_overlay_limit_for_mode(temp_store.memory_mode),
-                        ):
-                            pre_p = {c.ipc_path for c in new_cols_tuple if c.ipc_path is not None}
-                            new_cols_tuple, working_overlay = promote_oversized_columns(
-                                columns=new_cols_tuple,
-                                physical_row_count=snapshot.physical_row_count,
-                                overlay=working_overlay,
-                                temp_store=temp_store,
-                                cancel=cancel,
-                                progress=progress,
-                            )
-                            for c in new_cols_tuple:
-                                if c.ipc_path is not None and c.ipc_path not in pre_p:
-                                    created_sidecars.append(c.ipc_path)
 
                     pos += chunk_len
                     processed += chunk_len
-                    pct = min(95, int((processed * 95) // max(1, total_candidate_rows)))
+                    pct = min(90, int((processed * 90) // max(1, total_candidate_rows)))
                     progress(pct, t("engine.jagged.collapsing_progress", pct=pct))
+
+            if working_overlay.columns_exceeding(
+                OVERLAY_PROMOTION_THRESHOLD,
+                physical_row_count=phys_count,
+                global_threshold=global_limit,
+            ):
+                pre_p = {c.ipc_path for c in new_cols_tuple if c.ipc_path is not None}
+                new_cols_tuple, working_overlay = promote_oversized_columns(
+                    columns=new_cols_tuple,
+                    physical_row_count=phys_count,
+                    overlay=working_overlay,
+                    temp_store=temp_store,
+                    cancel=cancel,
+                    progress=progress,
+                )
+                for c in new_cols_tuple:
+                    if c.ipc_path is not None and c.ipc_path not in pre_p:
+                        created_sidecars.append(c.ipc_path)
+                cur_affected_cols = [new_cols_tuple[i] for i in affected_col_indices]
 
             new_cols_list = list(new_cols_tuple)
 
@@ -2039,7 +2296,14 @@ def collapse_cells_and_shift_left_op(
                 if cancel is not None:
                     cancel.raise_if_cancelled()
                 col_ref = new_cols_list[check_idx]
-                if _column_is_all_empty(temp_snap, col_ref, working_overlay, temp_store, cancel):
+                rel_idx = check_idx - start_col_idx
+                if overhang_non_empty_valid and 0 <= rel_idx < n_aff:
+                    is_empty_col = not overhang_non_empty[rel_idx]
+                else:
+                    is_empty_col = _column_is_all_empty(
+                        temp_snap, col_ref, working_overlay, temp_store, cancel
+                    )
+                if is_empty_col:
                     dropped_col_ids.append(col_ref.col_id)
                 else:
                     break

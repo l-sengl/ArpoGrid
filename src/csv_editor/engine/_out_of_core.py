@@ -43,7 +43,10 @@ from csv_editor.i18n import t
 
 ECO_OOC_KEY_BUDGET_CAP_BYTES: int = 32 * 1024 * 1024
 ECO_RUN_MERGE_TARGET_BYTES: int = 24 * 1024 * 1024
+ECO_DEDUP_PARTITION_TARGET_BYTES: int = 24 * 1024 * 1024
+MAX_HASH_PARTITIONS: int = 64
 RUN_MERGE_BATCH_ROWS: int = 32_768
+RUN_MERGE_TARGET_CHUNK_BYTES: int = 1_536 * 1024
 MAX_MERGE_FAN_IN: int = 32
 MIN_OOC_KEY_BUDGET_BYTES: int = 1 * 1024 * 1024
 
@@ -413,19 +416,121 @@ def _prepare_run_frame(
     )
 
 
+def _compute_run_chunk_rows(df: pl.DataFrame) -> int:
+    """Target ~1.5 MB per run buffer chunk (capped at `RUN_MERGE_BATCH_ROWS`)."""
+    if df.height <= 0:
+        return RUN_MERGE_BATCH_ROWS
+    avg_row_bytes = max(16.0, float(df.estimated_size()) / float(df.height))
+    target_rows = int(RUN_MERGE_TARGET_CHUNK_BYTES // avg_row_bytes)
+    return max(256, min(RUN_MERGE_BATCH_ROWS, target_rows))
+
+
+def _scalar_sort_cmp(a: Any, b: Any, dt: pl.DataType, desc: bool, nl: bool) -> int:
+    """Compare scalar `a` vs `b` matching Polars sort order (`-1` if `a < b`, `0`, `+1`)."""
+    if a is None:
+        if b is None:
+            return 0
+        return 1 if nl else -1
+    if b is None:
+        return -1 if nl else 1
+    if dt in (pl.Float32, pl.Float64):
+        a_nan = isinstance(a, float) and math.isnan(a)
+        b_nan = isinstance(b, float) and math.isnan(b)
+        if a_nan:
+            if b_nan:
+                return 0
+            return -1 if desc else 1
+        if b_nan:
+            return 1 if desc else -1
+    if a == b:
+        return 0
+    if a < b:
+        return 1 if desc else -1
+    return -1 if desc else 1
+
+
+def _row_le_winner(
+    cols: Sequence[pl.Series],
+    row_idx: int,
+    win_vals: Sequence[Any],
+    dtypes: Sequence[pl.DataType],
+    desc_flags: Sequence[bool],
+    nl_flags: Sequence[bool],
+) -> bool:
+    """Return True iff row `row_idx` sorts `<= win_vals` under Polars sort order."""
+    for s, w, dt, desc, nl in zip(cols, win_vals, dtypes, desc_flags, nl_flags, strict=True):
+        c = _scalar_sort_cmp(s[row_idx], w, dt, desc, nl)
+        if c != 0:
+            return c < 0
+    return True
+
+
+def _find_le_cutoff_len(
+    buf_r: pl.DataFrame,
+    full_keys: Sequence[str],
+    full_dtypes: Sequence[pl.DataType],
+    full_desc: Sequence[bool],
+    full_nl: Sequence[bool],
+    win_row: Mapping[str, Any],
+) -> int:
+    """Find number of leading rows in sorted `buf_r` that are `<= win_row` in `O(log N)`."""
+    n = buf_r.height
+    if n == 0:
+        return 0
+
+    cols = [buf_r[c] for c in full_keys]
+    win_vals = [win_row[c] for c in full_keys]
+
+    # O(1) endpoint checks
+    if not _row_le_winner(cols, 0, win_vals, full_dtypes, full_desc, full_nl):
+        return 0
+    if _row_le_winner(cols, n - 1, win_vals, full_dtypes, full_desc, full_nl):
+        return n
+
+    # Fast Rust search_sorted path for single ascending non-null key + __seq__ tie-breaker
+    if len(full_keys) == 2 and not full_desc[0]:
+        s0 = cols[0]
+        dt0 = full_dtypes[0]
+        w0 = win_vals[0]
+        if w0 is not None and s0.null_count() == 0:
+            is_clean_float = True
+            if dt0 in (pl.Float32, pl.Float64):
+                if (isinstance(w0, float) and math.isnan(w0)) or bool(s0.is_nan().any()):
+                    is_clean_float = False
+            if is_clean_float:
+                left = int(s0.search_sorted(w0, side="left"))
+                right = int(s0.search_sorted(w0, side="right"))
+                if left == right:
+                    return left
+                seq_slice = cols[1].slice(left, right - left)
+                return left + int(seq_slice.search_sorted(win_vals[1], side="right"))
+
+    # General O(log N) binary search across all dtypes / descending / nulls / NaN / multi-keys
+    lo = 1
+    hi = n - 1
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if _row_le_winner(cols, mid, win_vals, full_dtypes, full_desc, full_nl):
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+
+
 def _write_sorted_run_to_disk(
     run_df: pl.DataFrame,
     temp_store: TempStore,
     expected_pa_schema: pa.Schema | None,
 ) -> tuple[Path, pa.Schema]:
-    """Write one sorted run to an LZ4 Arrow IPC file in `RUN_MERGE_BATCH_ROWS` chunks."""
+    """Write one sorted run to an LZ4 Arrow IPC file in byte-bounded chunks (~1.5 MB)."""
     run_path = temp_store.next_path(prefix="sort_run", suffix=".arrow")
+    chunk_rows = _compute_run_chunk_rows(run_df)
     tbl = run_df.to_arrow()
     if expected_pa_schema is not None and tbl.schema != expected_pa_schema:
         tbl = tbl.cast(expected_pa_schema)
     pa_schema = expected_pa_schema if expected_pa_schema is not None else tbl.schema
     with temp_store.create_writer(run_path, pa_schema, force_disk=True) as writer:
-        for rb in tbl.to_batches(max_chunksize=RUN_MERGE_BATCH_ROWS):
+        for rb in tbl.to_batches(max_chunksize=chunk_rows):
             writer.write_batch(rb)
     return run_path, pa_schema
 
@@ -503,7 +608,6 @@ def _iter_merged_run_frames(
         ).head(1)
         win_r = int(winner_df["__run__"][0])
         win_row = {c: winner_df[c][0] for c in full_keys}
-        mask_expr = _build_le_cutoff_expr(full_keys, full_dtypes, full_desc, full_nl, win_row)
 
         parts: list[pl.DataFrame] = []
         for r in active:
@@ -513,10 +617,9 @@ def _iter_merged_run_frames(
                 parts.append(buf_r)
                 _refill(r)
             else:
-                # O(1) skip if run head is already strictly greater than cutoff
-                if not bool(buf_r.head(1).select(mask_expr).item()):
-                    continue
-                take_len = int(buf_r.select(mask_expr.sum()).item())
+                take_len = _find_le_cutoff_len(
+                    buf_r, full_keys, full_dtypes, full_desc, full_nl, win_row
+                )
                 if take_len > 0:
                     parts.append(buf_r.head(take_len))
                     if take_len >= buf_r.height:
@@ -584,7 +687,7 @@ def _merge_sorted_runs_to_row_ids(
                                 )
                             elif out_schema is not None and tbl.schema != out_schema:
                                 tbl = tbl.cast(out_schema)
-                            for rb in tbl.to_batches(max_chunksize=RUN_MERGE_BATCH_ROWS):
+                            for rb in tbl.to_batches(max_chunksize=_compute_run_chunk_rows(frame)):
                                 writer.write_batch(rb)
                         if writer is not None:
                             writer.close()
@@ -671,11 +774,6 @@ def sort_key_batches_hybrid(
             return False
         if ooc_strategy == "auto" and temp_store.memory_mode != "eco":
             return False
-        # Require a full 200-value sample in auto/eco mode so date sort detection matches RAM path
-        min_samples = 200 if ooc_strategy == "auto" else 1
-        for cid in string_sort_col_ids:
-            if len(date_samples[cid]) < min_samples:
-                return False
         return True
 
     def _flush_current_run() -> None:
@@ -879,6 +977,383 @@ def sort_key_batches_hybrid(
         pa.default_memory_pool().release_unused()
 
 
+def _flush_partition_buffer(
+    p_idx: int,
+    buffers: list[list[pl.DataFrame]],
+    buf_bytes: list[int],
+    writers: list[ManagedIpcWriter | None],
+    paths: list[Path | None],
+    part_bytes: list[int],
+    temp_store: TempStore,
+    pa_schema: pa.Schema | None,
+) -> pa.Schema | None:
+    """Flush buffered sub-frames for partition `p_idx` into its disk-backed LZ4 IPC file."""
+    chunks = buffers[p_idx]
+    if not chunks:
+        return pa_schema
+    df_out = chunks[0] if len(chunks) == 1 else pl.concat(chunks, rechunk=False)
+    chunks.clear()
+    buf_bytes[p_idx] = 0
+    part_bytes[p_idx] += int(df_out.estimated_size())
+
+    tbl = df_out.to_arrow()
+    if pa_schema is None:
+        pa_schema = tbl.schema
+    elif tbl.schema != pa_schema:
+        tbl = tbl.cast(pa_schema)
+
+    writer = writers[p_idx]
+    if writer is None:
+        p_path = temp_store.next_path(prefix="dedup_part", suffix=".arrow")
+        paths[p_idx] = p_path
+        writer = temp_store.create_writer(p_path, pa_schema, force_disk=True)
+        writers[p_idx] = writer
+    for rb in tbl.to_batches(max_chunksize=BATCH_SIZE):
+        writer.write_batch(rb)
+    return pa_schema
+
+
+def _deduplicate_single_partition(
+    part_path: Path,
+    est_bytes: int,
+    target_ids: list[str],
+    keep: Literal["first", "last"],
+    target_part_bytes: int,
+    keep_seq_mask: np.ndarray,
+    temp_store: TempStore,
+    cancel: CancelToken | None,
+    *,
+    seed: int = 0,
+    depth: int = 0,
+) -> None:
+    """Deduplicate one hash partition `(__seq__, *target_ids)` into `keep_seq_mask`."""
+    try:
+        # Case 1: Fits comfortably in RAM budget -> direct Polars unique
+        if est_bytes <= target_part_bytes:
+            reader = temp_store.open_reader(part_path)
+            frames: list[pl.DataFrame] = []
+            for b_idx in range(reader.num_record_batches):
+                if cancel is not None:
+                    cancel.raise_if_cancelled()
+                rb = reader.get_batch(b_idx)
+                df_b = pl.from_arrow(rb)
+                if isinstance(df_b, pl.DataFrame) and df_b.height > 0:
+                    frames.append(df_b)
+            if not frames:
+                return
+            part_df = frames[0] if len(frames) == 1 else pl.concat(frames, rechunk=False)
+            del frames
+            surviving_seqs = part_df.unique(
+                subset=target_ids,
+                keep=keep,
+                maintain_order=True,
+            )["__seq__"].to_numpy()
+            del part_df
+            if surviving_seqs.size > 0:
+                keep_seq_mask[surviving_seqs] = True
+            return
+
+        # Case 2: Oversized partition -> try one level of re-hashing with a new seed
+        if depth < 2:
+            sub_p = max(
+                2,
+                min(MAX_HASH_PARTITIONS, int(math.ceil(est_bytes / max(target_part_bytes, 1)))),
+            )
+            sub_paths: list[Path | None] = [None] * sub_p
+            sub_writers: list[ManagedIpcWriter | None] = [None] * sub_p
+            sub_bufs: list[list[pl.DataFrame]] = [[] for _ in range(sub_p)]
+            sub_buf_bytes = [0] * sub_p
+            sub_est_bytes = [0] * sub_p
+            sub_rows = [0] * sub_p
+            total_sub_rows = 0
+            sub_pa_schema: pa.Schema | None = None
+            flush_thresh = max(64 * 1024, min(256 * 1024, target_part_bytes // max(sub_p, 1)))
+            try:
+                reader = temp_store.open_reader(part_path)
+                for b_idx in range(reader.num_record_batches):
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    rb = reader.get_batch(b_idx)
+                    df_b = pl.from_arrow(rb)
+                    if not isinstance(df_b, pl.DataFrame) or df_b.height == 0:
+                        continue
+                    total_sub_rows += df_b.height
+                    part_expr = (pl.struct(target_ids).hash(seed=seed + 1) % sub_p).alias("__p__")
+                    part_col = df_b.select(part_expr).to_series()
+                    split_map = df_b.with_columns(part_col).partition_by(
+                        "__p__", as_dict=True, include_key=False
+                    )
+                    for key_tuple, sub_df in split_map.items():
+                        p_idx = int(key_tuple[0])
+                        sub_rows[p_idx] += sub_df.height
+                        sub_bufs[p_idx].append(sub_df)
+                        sub_buf_bytes[p_idx] += int(sub_df.estimated_size())
+                        if sub_buf_bytes[p_idx] >= flush_thresh:
+                            sub_pa_schema = _flush_partition_buffer(
+                                p_idx,
+                                sub_bufs,
+                                sub_buf_bytes,
+                                sub_writers,
+                                sub_paths,
+                                sub_est_bytes,
+                                temp_store,
+                                sub_pa_schema,
+                            )
+                for p_idx in range(sub_p):
+                    sub_pa_schema = _flush_partition_buffer(
+                        p_idx,
+                        sub_bufs,
+                        sub_buf_bytes,
+                        sub_writers,
+                        sub_paths,
+                        sub_est_bytes,
+                        temp_store,
+                        sub_pa_schema,
+                    )
+                    w = sub_writers[p_idx]
+                    if w is not None:
+                        w.close()
+                        sub_writers[p_idx] = None
+            except BaseException:
+                for w in sub_writers:
+                    if w is not None:
+                        try:
+                            w.abort()
+                        except Exception:
+                            pass
+                for sp in sub_paths:
+                    _safe_remove_temp_file(temp_store, sp)
+                raise
+
+            # Free parent partition before recursing on children
+            _safe_remove_temp_file(temp_store, part_path)
+            pa.default_memory_pool().release_unused()
+
+            max_child_ratio = (
+                max(sub_rows) / max(total_sub_rows, 1) if total_sub_rows > 0 else 1.0
+            )
+            next_depth = 2 if max_child_ratio > 0.85 else (depth + 1)
+            try:
+                for p_idx in range(sub_p):
+                    sp = sub_paths[p_idx]
+                    if sp is None:
+                        continue
+                    _deduplicate_single_partition(
+                        sp,
+                        sub_est_bytes[p_idx],
+                        target_ids,
+                        keep,
+                        target_part_bytes,
+                        keep_seq_mask,
+                        temp_store,
+                        cancel,
+                        seed=seed + 1,
+                        depth=next_depth,
+                    )
+                    sub_paths[p_idx] = None
+            finally:
+                for sp in sub_paths:
+                    _safe_remove_temp_file(temp_store, sp)
+            return
+
+        # Case 3: Heavy-hitter duplicate key (skew could not be split) -> incremental batch dedup
+        reader = temp_store.open_reader(part_path)
+        acc: pl.DataFrame | None = None
+        for b_idx in range(reader.num_record_batches):
+            if cancel is not None:
+                cancel.raise_if_cancelled()
+            rb = reader.get_batch(b_idx)
+            df_b = pl.from_arrow(rb)
+            if not isinstance(df_b, pl.DataFrame) or df_b.height == 0:
+                continue
+            b_uniq = df_b.unique(subset=target_ids, keep=keep, maintain_order=True)
+            if acc is None:
+                acc = b_uniq
+            else:
+                acc = pl.concat([acc, b_uniq], rechunk=False).unique(
+                    subset=target_ids, keep=keep, maintain_order=True
+                )
+        if acc is not None and acc.height > 0:
+            surviving_seqs = acc["__seq__"].to_numpy()
+            if surviving_seqs.size > 0:
+                keep_seq_mask[surviving_seqs] = True
+    finally:
+        _safe_remove_temp_file(temp_store, part_path)
+        pa.default_memory_pool().release_unused()
+
+
+def _deduplicate_hash_partitioned(
+    keys_path: Path,
+    total_seen: int,
+    total_key_bytes: int,
+    target_ids: list[str],
+    keep: Literal["first", "last"],
+    total_base: int,
+    target_part_bytes: int,
+    temp_store: TempStore,
+    write_row_ids_fn: Callable[[Iterable[np.ndarray]], tuple[Path, int]],
+    cancel: CancelToken | None = None,
+    progress: ProgressCallback = noop_progress,
+) -> tuple[Path | None, int, bool]:
+    """Bounded-RAM `eco` deduplication via hash partitioning (`<= 24 MB` partitions) + `__seq__`."""
+    num_parts = max(
+        2,
+        min(
+            MAX_HASH_PARTITIONS,
+            int(math.ceil(max(total_key_bytes, 1) / max(target_part_bytes, 1))),
+        ),
+    )
+    part_paths: list[Path | None] = [None] * num_parts
+    part_writers: list[ManagedIpcWriter | None] = [None] * num_parts
+    part_bufs: list[list[pl.DataFrame]] = [[] for _ in range(num_parts)]
+    part_buf_bytes = [0] * num_parts
+    part_est_bytes = [0] * num_parts
+    part_pa_schema: pa.Schema | None = None
+    flush_thresh = max(64 * 1024, min(256 * 1024, target_part_bytes // max(num_parts, 1)))
+
+    rids_path = temp_store.next_path(prefix="dedup_rids", suffix=".arrow")
+    rids_schema = pa.schema([pa.field("__row_id__", pa.uint32())])
+    rids_writer: ManagedIpcWriter | None = None
+
+    try:
+        with ExitStack() as pin_stack:
+            pin_stack.enter_context(temp_store.pin_paths(keys_path, rids_path))
+            rids_writer = temp_store.create_writer(rids_path, rids_schema, force_disk=True)
+
+            # Pass 1: Hash-partition `keys_path` into `P` partitions & save compact `__row_id__`
+            reader = temp_store.open_reader(keys_path)
+            n_batches = reader.num_record_batches
+            seq_cursor = 0
+            for b_idx in range(n_batches):
+                if cancel is not None:
+                    cancel.raise_if_cancelled()
+                rb = reader.get_batch(b_idx)
+                df_b = pl.from_arrow(rb)
+                if not isinstance(df_b, pl.DataFrame) or df_b.height == 0:
+                    continue
+                n_here = df_b.height
+                rids_arr = df_b["__row_id__"].to_arrow().cast(pa.uint32())
+                rids_writer.write_batch(pa.RecordBatch.from_arrays([rids_arr], schema=rids_schema))
+
+                seq_arr = np.arange(seq_cursor, seq_cursor + n_here, dtype=np.uint32)
+                seq_cursor += n_here
+                df_part_in = df_b.select(
+                    [
+                        pl.Series("__seq__", seq_arr, dtype=pl.UInt32),
+                        *(pl.col(c) for c in target_ids),
+                        (pl.struct(target_ids).hash(seed=0) % num_parts).alias("__p__"),
+                    ]
+                )
+                split_map = df_part_in.partition_by("__p__", as_dict=True, include_key=False)
+                for key_tuple, sub_df in split_map.items():
+                    p_idx = int(key_tuple[0])
+                    part_bufs[p_idx].append(sub_df)
+                    part_buf_bytes[p_idx] += int(sub_df.estimated_size())
+                    if part_buf_bytes[p_idx] >= flush_thresh:
+                        part_pa_schema = _flush_partition_buffer(
+                            p_idx,
+                            part_bufs,
+                            part_buf_bytes,
+                            part_writers,
+                            part_paths,
+                            part_est_bytes,
+                            temp_store,
+                            part_pa_schema,
+                        )
+                pct = 80 + min(7, int(((b_idx + 1) * 7) // max(n_batches, 1)))
+                progress(pct, t("engine.operations.dedup_removing"))
+
+            for p_idx in range(num_parts):
+                part_pa_schema = _flush_partition_buffer(
+                    p_idx,
+                    part_bufs,
+                    part_buf_bytes,
+                    part_writers,
+                    part_paths,
+                    part_est_bytes,
+                    temp_store,
+                    part_pa_schema,
+                )
+                w = part_writers[p_idx]
+                if w is not None:
+                    w.close()
+                    part_writers[p_idx] = None
+            rids_writer.close()
+            rids_writer = None
+
+            # Delete raw keys_path immediately before per-partition dedup
+            _safe_remove_temp_file(temp_store, keys_path)
+            pa.default_memory_pool().release_unused()
+
+            # Pass 2: Deduplicate each partition (<= 24 MB) independently into `keep_seq_mask`
+            keep_seq_mask = np.zeros(total_seen, dtype=np.bool_)
+            for p_idx in range(num_parts):
+                if cancel is not None:
+                    cancel.raise_if_cancelled()
+                p_path = part_paths[p_idx]
+                if p_path is None:
+                    continue
+                _deduplicate_single_partition(
+                    p_path,
+                    part_est_bytes[p_idx],
+                    target_ids,
+                    keep,
+                    target_part_bytes,
+                    keep_seq_mask,
+                    temp_store,
+                    cancel,
+                    seed=0,
+                    depth=0,
+                )
+                part_paths[p_idx] = None
+                pct = 87 + min(8, int(((p_idx + 1) * 8) // max(num_parts, 1)))
+                progress(pct, t("engine.operations.dedup_removing"))
+
+            surviving_count = int(np.count_nonzero(keep_seq_mask))
+            if surviving_count == total_base:
+                return None, surviving_count, True
+
+            # Pass 3: Emit surviving `__row_id__`s in exact original `__seq__` order
+            def _ordered_unique_chunks() -> Iterator[np.ndarray]:
+                r_reader = temp_store.open_reader(rids_path)
+                pos = 0
+                for b_idx in range(r_reader.num_record_batches):
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    col_arr = r_reader.get_batch(b_idx).column(0).to_numpy(zero_copy_only=False)
+                    if col_arr.dtype != np.uint32:
+                        col_arr = col_arr.astype(np.uint32, copy=False)
+                    n_here = int(col_arr.size)
+                    sub_m = keep_seq_mask[pos : pos + n_here]
+                    pos += n_here
+                    if np.all(sub_m):
+                        yield col_arr
+                    elif np.any(sub_m):
+                        yield col_arr[sub_m]
+
+            new_base_path, written_base = write_row_ids_fn(_ordered_unique_chunks())
+            return new_base_path, written_base, True
+    except BaseException:
+        if rids_writer is not None:
+            try:
+                rids_writer.abort()
+            except Exception:
+                pass
+        for w in part_writers:
+            if w is not None:
+                try:
+                    w.abort()
+                except Exception:
+                    pass
+        raise
+    finally:
+        for p in part_paths:
+            _safe_remove_temp_file(temp_store, p)
+        _safe_remove_temp_file(temp_store, rids_path)
+        _safe_remove_temp_file(temp_store, keys_path)
+        pa.default_memory_pool().release_unused()
+
+
 def deduplicate_key_batches_hybrid(
     key_batches: Iterable[pl.DataFrame],
     target_ids: Sequence[str],
@@ -891,8 +1366,9 @@ def deduplicate_key_batches_hybrid(
     cancel: CancelToken | None = None,
     progress: ProgressCallback = noop_progress,
     ooc_threshold_bytes: int | None = None,
+    ooc_strategy: Literal["auto", "polars_ooc", "hash_partition"] = "auto",
 ) -> tuple[Path | None, int, bool]:
-    """Deduplicate streamed `(__row_id__, *target_ids)` batches via RAM-First or Polars 2.2 OOC.
+    """Deduplicate streamed key batches via RAM-First, Eco Hash-Partition, or Polars OOC.
 
     Returns `(new_base_row_ids_path_or_None, surviving_count, used_out_of_core)`.
     When zero duplicates are removed, returns `(None, total_base, used_out_of_core)`.
@@ -904,6 +1380,7 @@ def deduplicate_key_batches_hybrid(
 
     ram_frames: list[pl.DataFrame] = []
     ram_bytes = 0
+    total_key_bytes = 0
     total_seen = 0
     spill_writer: _KeyIpcSpillWriter | None = None
 
@@ -914,9 +1391,10 @@ def deduplicate_key_batches_hybrid(
             if key_df.height == 0:
                 continue
             total_seen += key_df.height
+            batch_bytes = int(key_df.estimated_size())
+            total_key_bytes += batch_bytes
 
             if spill_writer is None:
-                batch_bytes = int(key_df.estimated_size())
                 if ram_bytes + batch_bytes > spill_threshold:
                     temp_store.evict_read_cache()
                     spill_writer = _KeyIpcSpillWriter(
@@ -982,8 +1460,33 @@ def deduplicate_key_batches_hybrid(
         new_base_path, written_base = write_row_ids_fn(_ram_unique_chunks())
         return new_base_path, written_base, False
 
-    # Path B: Polars 2.2 Out-of-Core Streaming Unique over spilled Arrow IPC file
     keys_path = spill_writer.close()
+
+    # Path B: Bounded-RAM Eco Hash-Partitioned Deduplication (<= 24 MB partitions)
+    use_hash_partition = ooc_strategy == "hash_partition" or (
+        ooc_strategy == "auto" and temp_store.memory_mode == "eco"
+    )
+    if use_hash_partition:
+        eff_part_target = (
+            min(ECO_DEDUP_PARTITION_TARGET_BYTES, max(64 * 1024, spill_threshold))
+            if ooc_threshold_bytes is not None
+            else ECO_DEDUP_PARTITION_TARGET_BYTES
+        )
+        return _deduplicate_hash_partitioned(
+            keys_path=keys_path,
+            total_seen=total_seen,
+            total_key_bytes=total_key_bytes,
+            target_ids=list(target_ids),
+            keep=keep,
+            total_base=total_base,
+            target_part_bytes=eff_part_target,
+            temp_store=temp_store,
+            write_row_ids_fn=write_row_ids_fn,
+            cancel=cancel,
+            progress=progress,
+        )
+
+    # Path C: Polars 2.2 Out-of-Core Streaming Unique over spilled Arrow IPC file
     lf: pl.LazyFrame | None = None
     query: pl.LazyFrame | None = None
     try:

@@ -176,6 +176,23 @@ class EditOverlay(Mapping[str, Mapping[int, Any]]):
             return self
         return EditOverlay._from_owned(new_data)
 
+    def with_mutable_scratch(
+        self, col_ids: Iterable[str]
+    ) -> tuple[EditOverlay, dict[str, dict[int, Any]]]:
+        """Return a private `EditOverlay` + mutable per-column scratch dicts for `O(1)` updates.
+
+        Unlisted columns are shared CoW with `self`; writing into `scratch[col_id][pid] = val`
+        updates the returned view in `O(1)` without mutating `self` or copying dicts per row.
+        """
+        new_data: dict[str, dict[int, Any]] = dict(self._data)
+        scratch: dict[str, dict[int, Any]] = {}
+        for col_id in col_ids:
+            existing = self._data.get(col_id)
+            col_copy = dict(existing) if existing is not None else {}
+            new_data[col_id] = col_copy
+            scratch[col_id] = col_copy
+        return EditOverlay._from_owned(new_data), scratch
+
     def without_columns(self, col_ids: Iterable[str]) -> EditOverlay:
         """Return a new `EditOverlay` with the specified columns removed (CoW)."""
         remove_set = set(col_ids)

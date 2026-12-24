@@ -9,23 +9,25 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import polars as pl
+import pyarrow as pa
 
 from csv_editor.engine._arrow_utils import (
+    build_pid_membership,
     drop_formulas_for_columns,
     next_default_column_name,
 )
-from csv_editor.engine.mojibake import (
-    MojibakeRepairConfig,
-    collect_non_ascii_sample_from_snapshot,
-)
+from csv_editor.engine.mojibake import MojibakeRepairConfig
 from csv_editor.engine.operations import reconcile_view_after_column_drop
 from csv_editor.engine.overlay import EditOverlay
 from csv_editor.engine.recipe import RecipeStep, RecipeStepKind
 from csv_editor.engine.temp_store import TempStore
 from csv_editor.engine.types import (
+    BATCH_SIZE,
+    INSERTED_ROW_BIT,
     CancelToken,
     ColumnRef,
     ColumnTypeConversionConfig,
@@ -349,40 +351,142 @@ def sample_non_ascii_values_multi_op(
     max_scan_batches: int = 20,
     cancel_token: CancelToken | None = None,
 ) -> list[str]:
-    """Collect a balanced global sample of non-ASCII values across multiple columns."""
+    """Collect a balanced sample of non-ASCII values across columns (single mask + batch-outer)."""
     col_map = {c.col_id: c for c in snapshot.columns}
     target_refs = [col_map[cid] for cid in col_ids if cid in col_map]
-    if not target_refs:
+    if not target_refs or max_samples <= 0:
         return []
 
     per_col_limit = max(20, (max_samples + len(target_refs) - 1) // len(target_refs))
     seen: set[str] = set()
     merged: list[str] = []
+    col_counts: dict[str, int] = {c.col_id: 0 for c in target_refs}
 
+    # 1. Include non-ASCII column header names (e.g. broken BOM 'ï»¿id')
     for col_ref in target_refs:
         if cancel_token is not None:
             cancel_token.raise_if_cancelled()
-        # Also include non-ASCII column header names (e.g. broken BOM 'ï»¿id')
         if col_ref.name and not col_ref.name.isascii() and col_ref.name not in seen:
             seen.add(col_ref.name)
             merged.append(col_ref.name)
             if len(merged) >= max_samples:
-                break
-        col_samples = collect_non_ascii_sample_from_snapshot(
-            snapshot=snapshot,
-            col_ref=col_ref,
-            overlay=overlay,
-            temp_store=temp_store,
-            max_samples=per_col_limit,
-            max_scan_batches=max_scan_batches,
+                return merged
+
+    # 2. Build live_phys_mask ONCE for all columns (instead of up to 200x)
+    live_phys_mask = None
+    live_inserted_set: set[int] | None = None
+    if snapshot.base_row_ids_path is not None:
+        live_phys_mask, live_inserted_set = build_pid_membership(
+            snapshot.base_row_ids_path,
+            snapshot.total_rows,
+            snapshot.physical_row_count,
+            temp_store,
             cancel=cancel_token,
         )
-        for s in col_samples:
-            if s not in seen:
-                seen.add(s)
-                merged.append(s)
-                if len(merged) >= max_samples:
-                    return merged
+
+    def _add_for_col(cid: str, val: Any) -> bool:
+        if val is None or col_counts[cid] >= per_col_limit:
+            return False
+        s = val if isinstance(val, str) else str(val)
+        if not s or s.isascii() or s in seen:
+            return False
+        seen.add(s)
+        merged.append(s)
+        col_counts[cid] += 1
+        return len(merged) >= max_samples
+
+    # 3. Scan overlay edits first
+    for col_ref in target_refs:
+        cid = col_ref.col_id
+        col_edits = overlay.get(cid)
+        if not col_edits:
+            continue
+        for pid, val in col_edits.items():
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
+            if live_phys_mask is not None and 0 <= pid < len(live_phys_mask):
+                if not live_phys_mask[pid]:
+                    continue
+            elif live_inserted_set is not None and pid >= INSERTED_ROW_BIT:
+                if pid not in live_inserted_set:
+                    continue
+            if _add_for_col(cid, val):
+                return merged
+            if col_counts[cid] >= per_col_limit:
+                break
+
+    # 4. Batch-outer Polars scan grouped by ipc_path (single read per (file, batch))
+    phys_count = snapshot.physical_row_count
+    if phys_count <= 0 or max_scan_batches <= 0:
+        return merged
+
+    groups: dict[Path, list[ColumnRef]] = {}
+    for col_ref in target_refs:
+        if col_ref.ipc_path is not None and col_counts[col_ref.col_id] < per_col_limit:
+            groups.setdefault(col_ref.ipc_path, []).append(col_ref)
+
+    for g_path, g_cols in groups.items():
+        if len(merged) >= max_samples:
+            break
+        reader = temp_store.open_reader(g_path)
+        schema = reader.schema
+        active_cols: list[ColumnRef] = []
+        for col_ref in g_cols:
+            f_idx = schema.get_field_index(col_ref.physical_name)
+            if f_idx < 0:
+                continue
+            f_type = schema.field(f_idx).type
+            if pa.types.is_string(f_type) or pa.types.is_large_string(f_type):
+                active_cols.append(col_ref)
+        if not active_cols:
+            continue
+
+        batches_to_scan = min(reader.num_record_batches, max_scan_batches)
+        for b_idx in range(batches_to_scan):
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
+            still_needed = [c for c in active_cols if col_counts[c.col_id] < per_col_limit]
+            if not still_needed or len(merged) >= max_samples:
+                break
+            b_start = b_idx * BATCH_SIZE
+            expected = min(BATCH_SIZE, phys_count - b_start)
+            if expected <= 0:
+                break
+            sub_live_s = (
+                pl.Series("_m", live_phys_mask[b_start : b_start + expected])
+                if live_phys_mask is not None
+                else None
+            )
+            arrs = temp_store.get_columns_batch(
+                g_path,
+                b_idx,
+                [c.physical_name for c in still_needed],
+                use_cache=False,
+            )
+            for col_ref, arr in zip(still_needed, arrs, strict=True):
+                cid = col_ref.col_id
+                rem_col = per_col_limit - col_counts[cid]
+                if rem_col <= 0:
+                    continue
+                if len(arr) > expected:
+                    arr = arr.slice(0, expected)
+                s_raw = pl.from_arrow(arr)
+                if not isinstance(s_raw, pl.Series) or s_raw.dtype != pl.String:
+                    continue
+                if sub_live_s is not None and len(sub_live_s) == len(s_raw):
+                    s_raw = s_raw.filter(sub_live_s)
+                if len(s_raw) == 0:
+                    continue
+                non_ascii = s_raw.filter(
+                    s_raw.str.contains(r"[^\x00-\x7F]", literal=False).fill_null(False)
+                )
+                if len(non_ascii) == 0:
+                    continue
+                for val in non_ascii.unique().head(rem_col + len(seen)).to_list():
+                    if _add_for_col(cid, val):
+                        return merged
+                    if col_counts[cid] >= per_col_limit:
+                        break
     return merged
 
 
