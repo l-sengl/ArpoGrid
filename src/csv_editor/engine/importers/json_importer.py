@@ -86,6 +86,10 @@ class JsonImportError(ValueError):
     """Raised for syntactically broken, empty or non-tabular JSON files."""
 
 
+class _JsonIntegerOverflowError(Exception):
+    """Internal signal to retry `ijson` with `use_float=False` for >64-bit JSON integers."""
+
+
 def _require_ijson() -> Any:
     try:
         import ijson
@@ -122,13 +126,11 @@ class _Utf8Reader(io.RawIOBase):
     def readable(self) -> bool:
         return True
 
-    def read(self, size: int = -1) -> bytes:
-        if size is None or size < 0:
-            size = _READ_CHUNK
+    def _refill(self, min_bytes: int) -> None:
         prev = getattr(_json_decode_tls, "counter", None)
         _json_decode_tls.counter = self._stats
         try:
-            while (len(self._pending) - self._offset) < size and not self._eof:
+            while (len(self._pending) - self._offset) < min_bytes and not self._eof:
                 raw = self._fh.read(_READ_CHUNK)
                 text = self._decoder.decode(raw, final=not raw)
                 if not raw:
@@ -142,6 +144,10 @@ class _Utf8Reader(io.RawIOBase):
         finally:
             _json_decode_tls.counter = prev
 
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            size = _READ_CHUNK
+        self._refill(size)
         avail = len(self._pending) - self._offset
         take = min(size, avail)
         out = bytes(self._pending[self._offset : self._offset + take])
@@ -155,13 +161,34 @@ class _Utf8Reader(io.RawIOBase):
         return out
 
     def readinto(self, buffer: Any) -> int:
-        data = self.read(len(buffer))
-        buffer[: len(data)] = data
-        return len(data)
+        mv_dst = memoryview(buffer).cast("B")
+        want = len(mv_dst)
+        if want == 0:
+            return 0
+        avail = len(self._pending) - self._offset
+        if avail == 0 and not self._eof:
+            self._refill(min(want, _READ_CHUNK))
+            avail = len(self._pending) - self._offset
+        if avail <= 0:
+            return 0
+        take = min(want, avail)
+        with memoryview(self._pending) as mv_src:
+            mv_dst[:take] = mv_src[self._offset : self._offset + take]
+        self._offset += take
+        if self._offset >= len(self._pending):
+            self._pending.clear()
+            self._offset = 0
+        elif self._offset >= _READ_CHUNK:
+            del self._pending[: self._offset]
+            self._offset = 0
+        return take
+
+
+_NDJSON_DECODER = json.JSONDecoder(strict=False)
 
 
 def _open_file(path: Path) -> tuple[Any, str]:
-    fh = open(path, "rb")  # noqa: SIM115 - closed by callers via try/finally
+    fh = open(path, "rb", buffering=_READ_CHUNK)  # noqa: SIM115 - closed by callers via try/finally
     head = fh.read(4)
     fh.seek(0)
     return fh, _detect_encoding(head)
@@ -169,7 +196,9 @@ def _open_file(path: Path) -> tuple[Any, str]:
 
 def _parse_line(text: str) -> Any:
     """Parse one NDJSON line; raises `ValueError` for broken lines."""
-    return json.loads(text.replace("\x00", ""), strict=False)
+    if "\x00" in text:
+        text = text.replace("\x00", "")
+    return _NDJSON_DECODER.decode(text)
 
 
 # ----------------------------------------------------------------------------
@@ -244,7 +273,7 @@ def _discover_array_paths(sample_bytes: bytes) -> tuple[list[str], bool]:
     depth = 0
     pending: str | None = None
     try:
-        for prefix, event, _value in ijson.parse(io.BytesIO(sample_bytes), use_float=False):
+        for prefix, event, _value in ijson.parse(io.BytesIO(sample_bytes), use_float=True):
             if pending is not None:
                 if event == "start_map" and pending not in paths:
                     paths.append(pending)
@@ -451,6 +480,8 @@ def _iter_json(
     stats: _Stats,
     cancel: CancelToken | None,
     position_cb: Any,
+    *,
+    use_float: bool = True,
 ) -> Iterator[Any]:
     ijson = _require_ijson()
     if array_path == JSON_PATH_ROOT_OBJECT:
@@ -465,7 +496,7 @@ def _iter_json(
             )
     fh, enc = _open_file(path)
     try:
-        stream = io.BufferedReader(_Utf8Reader(fh, enc, stats=stats))
+        stream = io.BufferedReader(_Utf8Reader(fh, enc, stats=stats), buffer_size=_READ_CHUNK)
         if array_path == JSON_PATH_ROOT_OBJECT:
             prefix = ""
         elif array_path:
@@ -473,13 +504,15 @@ def _iter_json(
         else:
             prefix = "item"
         try:
-            for n, rec in enumerate(ijson.items(stream, prefix, use_float=False)):
+            for n, rec in enumerate(ijson.items(stream, prefix, use_float=use_float)):
                 if n % _CANCEL_INTERVAL == 0:
                     if cancel is not None:
                         cancel.raise_if_cancelled()
                     position_cb(fh.tell())
                 yield rec
         except ijson.JSONError as exc:
+            if use_float and "integer overflow" in str(exc).lower():
+                raise _JsonIntegerOverflowError from exc
             raise JsonImportError(
                 t("engine.importer.json_invalid_detail", name=name, error=str(exc))
             ) from exc
@@ -493,10 +526,14 @@ def _iter_records(
     stats: _Stats,
     cancel: CancelToken | None,
     position_cb: Any,
+    *,
+    use_float: bool = True,
 ) -> Iterator[Any]:
     if layout.kind == KIND_NDJSON:
         return _iter_ndjson(path, stats, cancel, position_cb)
-    return _iter_json(path, layout.array_path, path.name, stats, cancel, position_cb)
+    return _iter_json(
+        path, layout.array_path, path.name, stats, cancel, position_cb, use_float=use_float
+    )
 
 
 # ----------------------------------------------------------------------------
@@ -524,12 +561,20 @@ def _sample_records(path: Path, layout: JsonLayout, limit: int) -> tuple[list[An
     ap = layout.array_path
     prefix = "" if ap == JSON_PATH_ROOT_OBJECT else (f"{ap}.item" if ap else "item")
     records = []
-    data = io.BytesIO(sample.lstrip("\ufeff").encode("utf-8"))
+    raw_bytes = sample.lstrip("\ufeff").encode("utf-8")
     try:
-        for rec in islice(ijson.items(data, prefix, use_float=False), limit):
+        for rec in islice(ijson.items(io.BytesIO(raw_bytes), prefix, use_float=True), limit):
             records.append(rec)
-    except Exception:  # noqa: BLE001 - truncated sample ends mid-document
-        pass
+    except Exception as exc:  # noqa: BLE001 - truncated sample or >64-bit int overflow
+        if "integer overflow" in str(exc).lower():
+            records = []
+            try:
+                for rec in islice(
+                    ijson.items(io.BytesIO(raw_bytes), prefix, use_float=False), limit
+                ):
+                    records.append(rec)
+            except Exception:  # noqa: BLE001 - truncated sample ends mid-document
+                pass
     return records, had_repl
 
 
@@ -621,76 +666,93 @@ def import_json_to_ipc(
     unparsable_overrides_out: dict[str, dict[int, str]] | None = None,
     diagnostics_out: list[ImportDiagnostics] | None = None,
 ) -> TableSnapshot:
-    """Stream a JSON/NDJSON file into 65,536-row Arrow IPC batches inside the `TempStore`."""
+    """Single-pass stream a JSON/NDJSON file into 65,536-row Arrow IPC batches via `TempStore`.
+
+    Schema drift (keys appearing in later batches) is handled dynamically via the overhang sidecar
+    mechanism in `importer.import_row_iterator_to_ipc()` — no second file pass is required.
+    """
     file_path = Path(cfg.path)
     progress(0, t("engine.importer.opening", name=file_path.name))
     layout = detect_layout(file_path, cfg.json_array_path)
     total_bytes = max(1, os.path.getsize(file_path))
     flatten, depth = cfg.json_flatten, cfg.json_flatten_depth
 
-    # Pass 1: discover the union of all keys (schema drift) without keeping any record.
-    keys: dict[str, None] = {}
-    scan_stats = _Stats()
-    record_count = 0
+    def _run_single_pass(*, use_float: bool) -> TableSnapshot:
+        key_to_idx: dict[str, int] = {}
+        ordered_keys: list[str] = []
+        row_stats = _Stats()
+        emitted = 0
 
-    def _scan_pos(pos: int) -> None:
-        pct = min(_SCAN_PROGRESS_SHARE - 1, int(pos * _SCAN_PROGRESS_SHARE // total_bytes))
-        progress(pct, t("engine.importer.json_scanning", rows=record_count))
+        def _row_pos(pos: int) -> None:
+            pct = min(99, int(pos * 99 // total_bytes))
+            progress(pct, t("engine.importer.json_reading", rows=emitted))
 
-    for rec in _iter_records(file_path, layout, scan_stats, cancel, _scan_pos):
-        record_count += 1
-        for k in flatten_record(rec, flatten=flatten, max_depth=depth):
-            if k not in keys:
-                if len(keys) >= MAX_TOTAL_COLUMNS:
-                    raise JsonImportError(
-                        t(
-                            "engine.importer.json_invalid_detail",
-                            name=file_path.name,
-                            error=f"Schema exceeds {MAX_TOTAL_COLUMNS} columns",
-                        )
-                    )
-                keys[k] = None
-    if record_count == 0 or not keys:
-        raise JsonImportError(t("engine.importer.json_no_records", name=file_path.name))
-    key_list = list(keys)
-    headers = _unique_headers(key_list)
+        def _rows() -> Iterator[list[str]]:
+            nonlocal emitted
+            for rec in _iter_records(
+                file_path, layout, row_stats, cancel, _row_pos, use_float=use_float
+            ):
+                flat = flatten_record(rec, flatten=flatten, max_depth=depth)
+                for k in flat:
+                    if k not in key_to_idx:
+                        if len(ordered_keys) >= MAX_TOTAL_COLUMNS:
+                            raise JsonImportError(
+                                t(
+                                    "engine.importer.json_invalid_detail",
+                                    name=file_path.name,
+                                    error=f"Schema exceeds {MAX_TOTAL_COLUMNS} columns",
+                                )
+                            )
+                        key_to_idx[k] = len(ordered_keys)
+                        ordered_keys.append(k)
+                row = [""] * len(ordered_keys)
+                for k, v in flat.items():
+                    row[key_to_idx[k]] = _to_text(v)
+                emitted += 1
+                yield row
+            if emitted == 0 or not ordered_keys:
+                raise JsonImportError(t("engine.importer.json_no_records", name=file_path.name))
 
-    # Pass 2: emit text rows in stable column order.
-    row_stats = _Stats()
-    emitted = 0
-
-    def _row_pos(pos: int) -> None:
-        pct = _SCAN_PROGRESS_SHARE + int(pos * (99 - _SCAN_PROGRESS_SHARE) // total_bytes)
-        progress(min(99, pct), t("engine.importer.json_reading", rows=emitted))
-
-    def _rows() -> Iterator[list[str]]:
-        nonlocal emitted
-        yield headers
-        for rec in _iter_records(file_path, layout, row_stats, cancel, _row_pos):
-            flat = flatten_record(rec, flatten=flatten, max_depth=depth)
-            get = flat.get
-            emitted += 1
-            yield [_to_text(get(k)) for k in key_list]
-
-    local_diag: list[ImportDiagnostics] = []
-    snapshot = importer.import_row_iterator_to_ipc(
-        _rows(),
-        dataclasses.replace(cfg, has_header=True, skip_rows=0),
-        temp_store,
-        cancel=cancel,
-        progress=progress,
-        batch_size=batch_size,
-        unparsable_overrides_out=unparsable_overrides_out,
-        diagnostics_out=local_diag,
-    )
-    if diagnostics_out is not None:
-        diag = local_diag[-1] if local_diag else ImportDiagnostics()
-        diagnostics_out.append(
-            dataclasses.replace(
-                diag,
-                skipped_record_count=row_stats.skipped,
-                decoding_error_count=diag.decoding_error_count + row_stats.decoding_error_count,
-                nul_byte_count=diag.nul_byte_count + row_stats.nul_byte_count,
-            )
+        local_diag: list[ImportDiagnostics] = []
+        snapshot = importer.import_row_iterator_to_ipc(
+            _rows(),
+            dataclasses.replace(cfg, has_header=False, skip_rows=0),
+            temp_store,
+            consume_header_and_skip=False,
+            short_row_fill="",
+            cancel=cancel,
+            progress=progress,
+            batch_size=batch_size,
+            unparsable_overrides_out=unparsable_overrides_out,
+            diagnostics_out=local_diag,
         )
-    return snapshot
+        headers = _unique_headers(ordered_keys)
+        named_cols = tuple(
+            dataclasses.replace(col, name=headers[idx])
+            if idx < len(headers)
+            else col
+            for idx, col in enumerate(snapshot.columns)
+        )
+        snapshot = dataclasses.replace(snapshot, columns=named_cols)
+
+        if diagnostics_out is not None:
+            diag = local_diag[-1] if local_diag else ImportDiagnostics()
+            n_cols = len(named_cols)
+            diagnostics_out.append(
+                dataclasses.replace(
+                    diag,
+                    header_col_count=n_cols,
+                    max_col_count=n_cols,
+                    too_long_row_count=0,
+                    too_short_row_count=0,
+                    skipped_record_count=row_stats.skipped,
+                    decoding_error_count=diag.decoding_error_count + row_stats.decoding_error_count,
+                    nul_byte_count=diag.nul_byte_count + row_stats.nul_byte_count,
+                )
+            )
+        return snapshot
+
+    try:
+        return _run_single_pass(use_float=True)
+    except _JsonIntegerOverflowError:
+        return _run_single_pass(use_float=False)

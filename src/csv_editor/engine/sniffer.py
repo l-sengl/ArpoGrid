@@ -137,7 +137,7 @@ def _detect_encoding(raw: bytes, *, is_truncated: bool = False) -> str:
 
     # 3. Fallback to charset-normalizer without overwriting confident Central/Eastern encodings
     has_western_ext = _WESTERN_EXT_RE.search(raw) is not None
-    matches = cn_from_bytes(raw)
+    matches = cn_from_bytes(raw[:65_536])
     best = matches.best()
     if best is None:
         return "cp1252"
@@ -281,25 +281,33 @@ def _parse_csv_record(record: str, delimiter: str, quote_char: str | None) -> li
     i = 0
     while True:
         if i < n and record[i] == quote_char:
-            # Quoted field
+            # Quoted field (C-speed str.find() jumps + substring slices)
             i += 1
             buf: list[str] = []
             while i < n:
-                ch = record[i]
-                if ch == quote_char:
-                    if i + 1 < n and record[i + 1] == quote_char:
-                        buf.append(quote_char)
-                        i += 2
-                        continue
-                    i += 1
+                q_pos = record.find(quote_char, i)
+                if q_pos == -1:
+                    buf.append(record[i:])
+                    i = n
                     break
-                buf.append(ch)
-                i += 1
+                if q_pos > i:
+                    buf.append(record[i:q_pos])
+                if q_pos + 1 < n and record[q_pos + 1] == quote_char:
+                    buf.append(quote_char)
+                    i = q_pos + 2
+                    continue
+                i = q_pos + 1
+                break
             # Fault-tolerant: consume any trailing chars before next delimiter
-            while i < n and record[i] != delimiter:
-                buf.append(record[i])
-                i += 1
-            fields.append("".join(buf))
+            if i < n and record[i] != delimiter:
+                next_delim = record.find(delimiter, i)
+                if next_delim == -1:
+                    buf.append(record[i:])
+                    i = n
+                else:
+                    buf.append(record[i:next_delim])
+                    i = next_delim
+            fields.append(buf[0] if len(buf) == 1 else "".join(buf))
         else:
             # Unquoted field (unescaped quotes mid-field are preserved literally)
             next_delim = record.find(delimiter, i)
@@ -330,38 +338,57 @@ def advance_quote_state(
 ) -> tuple[bool, bool]:
     """Advance RFC-4180 quote state across `text`, returning `(in_quotes, at_field_start)`."""
     n = len(text)
-    i = 0
+    if n == 0:
+        return in_quotes, at_field_start
     is_auto = line_terminator == "auto"
     eol_len = len(line_terminator) if not is_auto else 0
+    i = 0
+
     while i < n:
-        ch = text[i]
+        pos = text.find(quote_char, i)
         if in_quotes:
-            if ch == quote_char:
-                if i + 1 < n and text[i + 1] == quote_char:
-                    i += 2
-                    continue
-                in_quotes = False
-                at_field_start = False
-        else:
-            if at_field_start and ch == quote_char:
-                in_quotes = True
-                at_field_start = False
-            elif ch == delimiter:
-                at_field_start = True
-            elif is_auto and (ch == "\n" or ch == "\r"):
-                at_field_start = True
-            elif (
-                not is_auto
-                and eol_len > 0
-                and ch == line_terminator[0]
-                and text.startswith(line_terminator, i)
-            ):
-                at_field_start = True
-                i += eol_len
+            if pos == -1:
+                return True, False
+            if pos + 1 < n and text[pos + 1] == quote_char:
+                i = pos + 2
                 continue
+            in_quotes = False
+            at_field_start = False
+            i = pos + 1
+            continue
+
+        if pos == -1:
+            last_ch = text[-1]
+            if last_ch == delimiter:
+                at_field_start = True
+            elif is_auto:
+                at_field_start = last_ch == "\n" or last_ch == "\r"
             else:
-                at_field_start = False
-        i += 1
+                at_field_start = (
+                    eol_len > 0 and (n - i) >= eol_len and text.endswith(line_terminator)
+                )
+            return False, at_field_start
+
+        if pos == i:
+            is_start = at_field_start
+        else:
+            prev_ch = text[pos - 1]
+            if prev_ch == delimiter:
+                is_start = True
+            elif is_auto:
+                is_start = prev_ch == "\n" or prev_ch == "\r"
+            else:
+                is_start = (
+                    eol_len > 0
+                    and (pos - i) >= eol_len
+                    and text.startswith(line_terminator, pos - eol_len)
+                )
+
+        if is_start:
+            in_quotes = True
+        at_field_start = False
+        i = pos + 1
+
     return in_quotes, at_field_start
 
 

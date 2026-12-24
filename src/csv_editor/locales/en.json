@@ -878,14 +878,12 @@
       "json_invalid_detail": "'{name}' contains invalid JSON: {error}",
       "json_not_tabular": "'{name}' contains no list of records and cannot be shown as a table.",
       "json_no_records": "'{name}' contains no records at the selected path.",
-      "json_scanning": "Analysing JSON structure ({rows:,} records)...",
       "json_reading": "Reading JSON ({rows:,} records)...",
       "json_skipped_records": "{count:,} unreadable JSON lines were skipped.",
       "xml_empty": "'{name}' is empty and contains no XML data.",
       "xml_invalid_detail": "'{name}' contains invalid XML: {error}",
       "xml_not_tabular": "'{name}' contains no repeating record structure (e.g. prose/document XML) and cannot be automatically imported as a table.",
       "xml_no_records": "'{name}' contains no records at the selected record path.",
-      "xml_scanning": "Analysing XML structure ({rows:,} records)...",
       "xml_reading": "Reading XML ({rows:,} records)..."
     },
     "exporter": {

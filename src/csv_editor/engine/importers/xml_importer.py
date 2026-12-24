@@ -49,8 +49,9 @@ from csv_editor.i18n import t
 
 XML_SAMPLE_BYTES = 512 * 1024
 _SAMPLE_MAX_ELEMENTS = 4_000
-_READ_CHUNK = 64 * 1024
+_READ_CHUNK = 256 * 1024
 _CANCEL_INTERVAL = 1_024
+_END_EVENT_CANCEL_INTERVAL = 4_096
 _MAX_PATH_CANDIDATES = 24
 _SCAN_PROGRESS_SHARE = 45
 _REPEAT_SEP = "; "
@@ -164,13 +165,11 @@ class _XmlUtf8Reader(io.RawIOBase):
     def readable(self) -> bool:
         return True
 
-    def read(self, size: int = -1) -> bytes:
-        if size is None or size < 0:
-            size = _READ_CHUNK
+    def _refill(self, min_bytes: int) -> None:
         prev = getattr(_xml_decode_tls, "reader", None)
         _xml_decode_tls.reader = self
         try:
-            while (len(self._pending) - self._offset) < size and not self._eof:
+            while (len(self._pending) - self._offset) < min_bytes and not self._eof:
                 raw = self._fh.read(_READ_CHUNK)
                 text = self._decoder.decode(raw, final=not raw)
                 if not raw:
@@ -187,6 +186,10 @@ class _XmlUtf8Reader(io.RawIOBase):
         finally:
             _xml_decode_tls.reader = prev
 
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            size = _READ_CHUNK
+        self._refill(size)
         avail = len(self._pending) - self._offset
         take = min(size, avail)
         out = bytes(self._pending[self._offset : self._offset + take])
@@ -200,9 +203,27 @@ class _XmlUtf8Reader(io.RawIOBase):
         return out
 
     def readinto(self, buffer: Any) -> int:
-        data = self.read(len(buffer))
-        buffer[: len(data)] = data
-        return len(data)
+        mv_dst = memoryview(buffer).cast("B")
+        want = len(mv_dst)
+        if want == 0:
+            return 0
+        avail = len(self._pending) - self._offset
+        if avail == 0 and not self._eof:
+            self._refill(min(want, _READ_CHUNK))
+            avail = len(self._pending) - self._offset
+        if avail <= 0:
+            return 0
+        take = min(want, avail)
+        with memoryview(self._pending) as mv_src:
+            mv_dst[:take] = mv_src[self._offset : self._offset + take]
+        self._offset += take
+        if self._offset >= len(self._pending):
+            self._pending.clear()
+            self._offset = 0
+        elif self._offset >= _READ_CHUNK:
+            del self._pending[: self._offset]
+            self._offset = 0
+        return take
 
 
 def _open_xml_stream(path: Path) -> tuple[Any, _XmlUtf8Reader, io.BufferedReader]:
@@ -212,7 +233,7 @@ def _open_xml_stream(path: Path) -> tuple[Any, _XmlUtf8Reader, io.BufferedReader
         fh.seek(0)
         enc = _detect_encoding(head)
         reader = _XmlUtf8Reader(fh, enc)
-        return fh, reader, io.BufferedReader(reader)
+        return fh, reader, io.BufferedReader(reader, buffer_size=_READ_CHUNK)
     except Exception:
         fh.close()
         raise
@@ -543,6 +564,7 @@ def flatten_element(
     *,
     include_attributes: bool = True,
     strip_namespaces: bool = True,
+    tag_cache: dict[str, str] | None = None,
 ) -> dict[str, str]:
     """Iteratively flatten a single XML record element into `{column: text}`.
 
@@ -553,6 +575,18 @@ def flatten_element(
     # Stack items: ("node", elem, prefix, depth) or ("tail", text_col, tail_str, 0)
     stack: list[tuple[str, Any, str, int]] = [("node", elem, "", 0)]
     visited_nodes = 0
+    cache = tag_cache if tag_cache is not None else {}
+
+    def _fmt(raw_tag: str) -> str:
+        if not strip_namespaces:
+            return raw_tag
+        cached = cache.get(raw_tag)
+        if cached is not None:
+            return cached
+        formatted = _format_tag(raw_tag, True)
+        if len(cache) < 4096:
+            cache[raw_tag] = formatted
+        return formatted
 
     while stack:
         kind, payload, prefix, depth = stack.pop()
@@ -581,22 +615,21 @@ def flatten_element(
 
         if include_attributes and cur.attrib:
             for raw_attr, val in cur.attrib.items():
-                attr_name = _format_tag(raw_attr, strip_namespaces)
+                attr_name = _fmt(raw_attr)
                 col = f"{prefix}@{attr_name}" if prefix else f"@{attr_name}"
                 _append_part(parts, col, val)
 
-        children = list(cur)
-        if children:
+        if len(cur):
             text_col = f"{prefix}/#text" if prefix else "#text"
             direct_text = (cur.text or "").strip()
             if direct_text:
                 _append_part(parts, text_col, direct_text)
             # Push in reverse order so children & their tails are visited in exact document order
-            for child in reversed(children):
+            for child in reversed(cur):
                 tail_text = (child.tail or "").strip()
                 if tail_text:
                     stack.append(("tail", tail_text, text_col, 0))
-                child_tag = _format_tag(child.tag, strip_namespaces)
+                child_tag = _fmt(child.tag)
                 child_prefix = f"{prefix}/{child_tag}" if prefix else child_tag
                 stack.append(("node", child, child_prefix, depth + 1))
         else:
@@ -608,7 +641,7 @@ def flatten_element(
                 if text.strip():
                     _append_part(parts, "#text", text)
             elif not cur.attrib or text:
-                tag_name = _format_tag(cur.tag, strip_namespaces)
+                tag_name = _fmt(cur.tag)
                 _append_part(parts, tag_name, text)
 
     out: dict[str, str] = {}
@@ -643,8 +676,10 @@ def _iter_records(
         return
 
     fh, reader, stream = _open_xml_stream(path)
-    stack: list[tuple[ET.Element, bool]] = []  # (elem, inside_record)
+    outer_stack: list[ET.Element] = []
     path_parts: list[str] = []
+    tag_cache: dict[str, str] = {}
+    inside_depth = 0
     record_idx = 0
     ended_idx = 0
 
@@ -653,7 +688,7 @@ def _iter_records(
             xml_parser = _create_safe_xml_parser(path.name)
             for event, elem in ET.iterparse(stream, events=("start", "end"), parser=xml_parser):
                 if event == "start":
-                    if len(path_parts) >= MAX_XML_DEPTH:
+                    if len(path_parts) + inside_depth >= MAX_XML_DEPTH:
                         raise XmlImportError(
                             t(
                                 "engine.importer.xml_invalid_detail",
@@ -661,16 +696,35 @@ def _iter_records(
                                 error=f"XML nesting exceeds {MAX_XML_DEPTH} levels",
                             )
                         )
-                    tag = _format_tag(elem.tag, strip_namespaces)
+                    if inside_depth > 0:
+                        inside_depth += 1
+                        continue
+                    raw_tag = elem.tag
+                    if strip_namespaces:
+                        tag = tag_cache.get(raw_tag)
+                        if tag is None:
+                            tag = _format_tag(raw_tag, True)
+                            if len(tag_cache) < 4096:
+                                tag_cache[raw_tag] = tag
+                    else:
+                        tag = raw_tag
                     path_parts.append(tag)
-                    parent_inside = stack[-1][1] if stack else False
-                    is_record = (not parent_inside) and _path_matches(path_parts, target_parts)
-                    stack.append((elem, parent_inside or is_record))
+                    if _path_matches(path_parts, target_parts):
+                        inside_depth = 1
+                    else:
+                        outer_stack.append(elem)
                 else:  # "end"
-                    _, inside = stack.pop()
-                    parent_inside = stack[-1][1] if stack else False
-                    is_record_end = inside and not parent_inside
-                    if is_record_end:
+                    ended_idx += 1
+                    if cancel is not None and (ended_idx & (_END_EVENT_CANCEL_INTERVAL - 1)) == 0:
+                        cancel.raise_if_cancelled()
+
+                    if inside_depth > 1:
+                        inside_depth -= 1
+                        continue
+
+                    if inside_depth == 1:
+                        inside_depth = 0
+                        path_parts.pop()
                         if record_idx % _CANCEL_INTERVAL == 0:
                             if cancel is not None:
                                 cancel.raise_if_cancelled()
@@ -678,21 +732,20 @@ def _iter_records(
                         record_idx += 1
                         yield elem
                         elem.clear()
-                        if stack:
-                            stack[-1][0].remove(elem)
-                    elif not inside:
+                        if outer_stack:
+                            outer_stack[-1].remove(elem)
+                    else:
+                        outer_stack.pop()
+                        path_parts.pop()
                         elem.clear()
-                        if stack:
-                            stack[-1][0].remove(elem)
-                    path_parts.pop()
-                    ended_idx += 1
-                    if (
-                        max_bytes is not None
-                        and not parent_inside
-                        and ended_idx % 256 == 0
-                        and fh.tell() >= max_bytes
-                    ):
-                        break
+                        if outer_stack:
+                            outer_stack[-1].remove(elem)
+                        if (
+                            max_bytes is not None
+                            and (ended_idx & 255) == 0
+                            and fh.tell() >= max_bytes
+                        ):
+                            break
         except ET.ParseError as exc:
             raise XmlImportError(
                 t("engine.importer.xml_invalid_detail", name=path.name, error=str(exc))
@@ -839,7 +892,11 @@ def import_xml_to_ipc(
     unparsable_overrides_out: dict[str, dict[int, str]] | None = None,
     diagnostics_out: list[ImportDiagnostics] | None = None,
 ) -> TableSnapshot:
-    """Stream an XML file into 65,536-row Arrow IPC batches inside the `TempStore`."""
+    """Single-pass stream an XML file into 65,536-row Arrow IPC batches inside the `TempStore`.
+
+    Schema drift (optional tags appearing in later batches) is handled dynamically via overhang
+    sidecar columns in `importer.import_row_iterator_to_ipc()` — no second XML pass is needed.
+    """
     file_path = Path(cfg.path)
     progress(0, t("engine.importer.opening", name=file_path.name))
     include_attributes = cfg.xml_include_attributes
@@ -851,54 +908,18 @@ def import_xml_to_ipc(
     )
     total_bytes = max(1, os.path.getsize(file_path))
 
-    # Pass 1: discover the union of all column keys (schema drift / optional tags) in O(1) RAM.
-    keys: dict[str, None] = {}
-    record_count = 0
-
-    def _scan_pos(pos: int) -> None:
-        pct = min(_SCAN_PROGRESS_SHARE - 1, int(pos * _SCAN_PROGRESS_SHARE // total_bytes))
-        progress(pct, t("engine.importer.xml_scanning", rows=record_count))
-
-    for elem in _iter_records(
-        file_path,
-        layout.record_path,
-        strip_namespaces=strip_namespaces,
-        cancel=cancel,
-        position_cb=_scan_pos,
-    ):
-        record_count += 1
-        for k in flatten_element(
-            elem,
-            include_attributes=include_attributes,
-            strip_namespaces=strip_namespaces,
-        ):
-            if k not in keys:
-                if len(keys) >= MAX_XML_COLUMNS:
-                    raise XmlImportError(
-                        t(
-                            "engine.importer.xml_invalid_detail",
-                            name=file_path.name,
-                            error=f"XML schema exceeds {MAX_XML_COLUMNS} columns",
-                        )
-                    )
-                keys[k] = None
-
-    if record_count == 0 or not keys:
-        raise XmlImportError(t("engine.importer.xml_no_records", name=file_path.name))
-    key_list = list(keys)
-    headers = _unique_headers(key_list)
-
-    # Pass 2: stream text rows in stable column order into the shared Arrow IPC pipeline.
+    key_to_idx: dict[str, int] = {}
+    ordered_keys: list[str] = []
     emitted = 0
     stream_diag: dict[str, int] = {}
+    flatten_tag_cache: dict[str, str] = {}
 
     def _row_pos(pos: int) -> None:
-        pct = _SCAN_PROGRESS_SHARE + int(pos * (99 - _SCAN_PROGRESS_SHARE) // total_bytes)
-        progress(min(99, pct), t("engine.importer.xml_reading", rows=emitted))
+        pct = min(99, int(pos * 99 // total_bytes))
+        progress(pct, t("engine.importer.xml_reading", rows=emitted))
 
     def _rows() -> Iterator[list[str]]:
         nonlocal emitted
-        yield headers
         for elem in _iter_records(
             file_path,
             layout.record_path,
@@ -911,27 +932,60 @@ def import_xml_to_ipc(
                 elem,
                 include_attributes=include_attributes,
                 strip_namespaces=strip_namespaces,
+                tag_cache=flatten_tag_cache,
             )
-            get = flat.get
+            for k in flat:
+                if k not in key_to_idx:
+                    if len(ordered_keys) >= MAX_XML_COLUMNS:
+                        raise XmlImportError(
+                            t(
+                                "engine.importer.xml_invalid_detail",
+                                name=file_path.name,
+                                error=f"XML schema exceeds {MAX_XML_COLUMNS} columns",
+                            )
+                        )
+                    key_to_idx[k] = len(ordered_keys)
+                    ordered_keys.append(k)
+            row = [""] * len(ordered_keys)
+            for k, v in flat.items():
+                row[key_to_idx[k]] = v
             emitted += 1
-            yield [get(k, "") for k in key_list]
+            yield row
+        if emitted == 0 or not ordered_keys:
+            raise XmlImportError(t("engine.importer.xml_no_records", name=file_path.name))
 
     local_diag: list[ImportDiagnostics] = []
     snapshot = importer.import_row_iterator_to_ipc(
         _rows(),
-        dataclasses.replace(cfg, has_header=True, skip_rows=0),
+        dataclasses.replace(cfg, has_header=False, skip_rows=0),
         temp_store,
+        consume_header_and_skip=False,
+        short_row_fill="",
         cancel=cancel,
         progress=progress,
         batch_size=batch_size,
         unparsable_overrides_out=unparsable_overrides_out,
         diagnostics_out=local_diag,
     )
+    headers = _unique_headers(ordered_keys)
+    named_cols = tuple(
+        dataclasses.replace(col, name=headers[idx])
+        if idx < len(headers)
+        else col
+        for idx, col in enumerate(snapshot.columns)
+    )
+    snapshot = dataclasses.replace(snapshot, columns=named_cols)
+
     if diagnostics_out is not None:
         diag = local_diag[-1] if local_diag else ImportDiagnostics()
+        n_cols = len(named_cols)
         diagnostics_out.append(
             dataclasses.replace(
                 diag,
+                header_col_count=n_cols,
+                max_col_count=n_cols,
+                too_long_row_count=0,
+                too_short_row_count=0,
                 decoding_error_count=(
                     diag.decoding_error_count + stream_diag.get("decoding_error_count", 0)
                 ),

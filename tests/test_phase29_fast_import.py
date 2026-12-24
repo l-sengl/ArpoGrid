@@ -242,7 +242,10 @@ def test_gang2_cp1252_lf_and_crlf_use_c_csv_reader_not_python_state_machine(
             has_header=True,
             all_as_text=True,
         )
-        assert _can_use_polars_fast_import(cfg, p, p.stat().st_size, "turbo") is False
+        # Phase 40b: clean CP1252 LF/CRLF uses Gang-1 PyArrow streaming (never explicit-EOL loop);
+        # Gang-2 fallback also uses C csv.reader rather than the explicit-EOL state machine.
+        backend, _ = _choose_fast_import_backend(cfg, p, p.stat().st_size, "turbo")
+        assert backend == "pyarrow"
         assert _gang2_needs_explicit_eol(cfg, p) is False
 
         with TempStore(temp_root=tmp_csv_dir / f"s_{label}") as store:

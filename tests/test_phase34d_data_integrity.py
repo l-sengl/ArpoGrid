@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 from PySide6.QtWidgets import QMessageBox
 
@@ -105,6 +106,11 @@ def test_export_aborts_on_row_id_chunk_mismatch_without_overwriting_target(
         # Simulate truncated row_ids slice returning only 4 of 10 rows
         with (
             patch.object(exporter, "read_row_ids_slice", return_value=[10, 11, 12, 13]),
+            patch.object(
+                exporter,
+                "read_row_ids_slice_numpy",
+                return_value=np.array([10, 11, 12, 13], dtype=np.uint32),
+            ),
             pytest.raises(RuntimeError),
         ):
             engine.export_csv(
@@ -117,6 +123,11 @@ def test_export_aborts_on_row_id_chunk_mismatch_without_overwriting_target(
         # Simulate empty row_ids slice returning 0 rows
         with (
             patch.object(exporter, "read_row_ids_slice", return_value=[]),
+            patch.object(
+                exporter,
+                "read_row_ids_slice_numpy",
+                return_value=np.empty(0, dtype=np.uint32),
+            ),
             pytest.raises(RuntimeError),
         ):
             engine.export_csv(

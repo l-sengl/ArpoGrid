@@ -878,14 +878,12 @@
       "json_invalid_detail": "'{name}' enthält ungültiges JSON: {error}",
       "json_not_tabular": "'{name}' enthält keine Liste von Datensätzen und lässt sich nicht als Tabelle darstellen.",
       "json_no_records": "'{name}' enthält am gewählten Pfad keine Datensätze.",
-      "json_scanning": "Analysiere JSON-Struktur ({rows:,} Datensätze)...",
       "json_reading": "Lese JSON ({rows:,} Datensätze)...",
       "json_skipped_records": "{count:,} nicht lesbare JSON-Zeilen wurden übersprungen.",
       "xml_empty": "'{name}' ist leer und enthält keine XML-Daten.",
       "xml_invalid_detail": "'{name}' enthält ungültiges XML: {error}",
       "xml_not_tabular": "'{name}' enthält keine wiederholte Datensatz-Struktur (z. B. reines Dokument-/Fließtext-XML) und lässt sich nicht automatisch als Tabelle darstellen.",
       "xml_no_records": "'{name}' enthält am gewählten Record-Pfad keine Datensätze.",
-      "xml_scanning": "Analysiere XML-Struktur ({rows:,} Datensätze)...",
       "xml_reading": "Lese XML ({rows:,} Datensätze)..."
     },
     "exporter": {

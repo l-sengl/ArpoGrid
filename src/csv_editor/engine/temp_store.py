@@ -825,6 +825,14 @@ class TempStore:
         with self._lock:
             return len(self._in_memory_files)
 
+    def is_path_spilled(self, path: Path) -> bool:
+        """Return True if `path` is backed by a spilled disk IPC file rather than RAM."""
+        resolved = self._resolve_path(path)
+        with self._lock:
+            if resolved in self._in_memory_files:
+                return False
+            return resolved in self._spilled_files or resolved.exists()
+
     def evict_read_cache(self) -> int:
         """Drop all clean read-cached disk blocks (0 disk writes) and release unused Arrow RAM."""
         with self._lock:

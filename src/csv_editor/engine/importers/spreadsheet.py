@@ -18,7 +18,7 @@ import re
 import threading
 import zipfile
 from collections import OrderedDict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from itertools import islice
 from pathlib import Path
 from typing import Any
@@ -59,7 +59,8 @@ _SHEET_CELL_SCAN_MAX_BYTES = 2 * 1024 * 1024
 _DIMENSION_REF_RE = re.compile(
     rb"<(?:[A-Za-z0-9_]+:)?dimension\b[^>]*\bref=[\"']([A-Za-z]{1,4})(\d+)(?::([A-Za-z]{1,4})(\d+))?[\"']"
 )
-_CELL_REF_RE = re.compile(rb"<(?:[A-Za-z0-9_]+:)?c\b[^>]*\br=[\"']([A-Za-z]{1,4})(\d+)[\"']")
+_CELL_REF_RE = re.compile(rb'\br=["\']([A-Za-z]{1,4})(\d+)["\']')
+_LEADING_COL_PROBE_ROWS = 1_024
 _EXCEL_ERROR_TOKENS: frozenset[str] = frozenset(
     {"#DIV/0!", "#N/A", "#NAME?", "#NULL!", "#NUM!", "#REF!", "#VALUE!", "#GETTING_DATA"}
 )
@@ -131,27 +132,42 @@ def _validate_zip_spreadsheet_safety(file_path: Path) -> None:
                             t("engine.importer.spreadsheet_unreadable", name=file_path.name)
                         )
                 elif info.file_size <= _SHEET_CELL_SCAN_MAX_BYTES:
-                    # Dimension omitted -> scan bounded XML for extreme sparse coordinates
-                    with zf.open(info, "r") as member:
-                        data = member.read(_SHEET_CELL_SCAN_MAX_BYTES)
+                    # Dimension omitted -> bounded scan for extreme sparse coordinates with
+                    # early exit and memoized column-letter parsing.
+                    if info.file_size <= _SHEET_HEAD_SCAN_BYTES:
+                        data = head
+                    else:
+                        with zf.open(info, "r") as member:
+                            data = member.read(_SHEET_CELL_SCAN_MAX_BYTES)
                     min_c = 1 << 30
                     max_c = -1
                     min_r = 1 << 30
                     max_r = -1
+                    col_cache: dict[bytes, int] = {}
                     for cm in _CELL_REF_RE.finditer(data):
-                        ci = parse_excel_col_name(cm.group(1).decode("ascii"))
+                        col_raw = cm.group(1)
+                        ci = col_cache.get(col_raw)
+                        if ci is None:
+                            ci = parse_excel_col_name(col_raw.decode("ascii"))
+                            col_cache[col_raw] = ci
                         ri = int(cm.group(2))
+                        changed = False
                         if ci < min_c:
                             min_c = ci
+                            changed = True
                         if ci > max_c:
                             max_c = ci
+                            changed = True
                         if ri < min_r:
                             min_r = ri
+                            changed = True
                         if ri > max_r:
                             max_r = ri
-                    if max_c >= min_c and max_r >= min_r:
-                        span = (max_c - min_c + 1) * (max_r - min_r + 1)
-                        if span > MAX_SPREADSHEET_CELLS:
+                            changed = True
+                        if (
+                            changed
+                            and (max_c - min_c + 1) * (max_r - min_r + 1) > MAX_SPREADSHEET_CELLS
+                        ):
                             raise SpreadsheetImportError(
                                 t("engine.importer.spreadsheet_unreadable", name=file_path.name)
                             )
@@ -325,44 +341,116 @@ def _scan_extent(
     return first_row, last_row, first_col, last_col
 
 
-def _iter_text_rows(
+class _LeadingColShiftError(Exception):
+    """Internal signal when an indented sheet later introduces data left of `first_col`."""
+
+    def __init__(self, new_first_col: int) -> None:
+        super().__init__(str(new_first_col))
+        self.new_first_col = new_first_col
+
+
+def _iter_text_rows_single_pass(
     sheet: Any,
-    extent: tuple[int, int, int, int],
     date_fmt: Callable[[Any], str],
     cancel: CancelToken | None,
     progress: ProgressCallback,
     formula_errors_out: list[int] | None = None,
+    *,
+    forced_first_col: int | None = None,
 ) -> Iterator[list[str]]:
-    """Yield text rows of the used rectangle (uniform width, no jagged rows)."""
-    first_row, last_row, first_col, last_col = extent
-    if first_row < 0:
-        return
-    width = last_col - first_col + 1
-    span = max(1, last_row - first_row + 1)
+    """Stream text rows of the used rectangle in a single `sheet.iter_rows()` pass.
+
+    - Leading blank rows are skipped on the fly.
+    - Trailing blank rows are withheld via a counter and discarded at EOF (interior blanks kept).
+    - Leading blank columns (`first_col == 0` in 99.9% of sheets) stream immediately; indented
+      tables (`first_col > 0`) probe up to `_LEADING_COL_PROBE_ROWS` rows before streaming.
+    - Late-widening rows are handled cleanly by `importer.import_row_iterator_to_ipc()`.
+    """
+    est_rows = max(1, int(getattr(sheet, "height", 0) or 1))
+    first_col: int | None = forced_first_col
+    cur_width = 0
+    started = False
+    pending_blanks = 0
     err_count = 0
-    for r_idx, row in enumerate(sheet.iter_rows()):
-        if r_idx < first_row:
-            continue
-        if r_idx > last_row:
-            break
-        done = r_idx - first_row
-        if done % BATCH_SIZE == 0:
-            if cancel is not None:
-                cancel.raise_if_cancelled()
-            progress(
-                min(99, int(done * 100 // span)),
-                t("engine.importer.reading_rows", rows=done),
-            )
-        cells = row[first_col : last_col + 1]
+    emitted_rows = 0
+    lead_buf: list[tuple[int, int, list[Any]]] = []
+    lead_flushed = forced_first_col == 0
+
+    def _convert_slice(row: Sequence[Any], fc: int, last_c: int) -> list[str]:
+        nonlocal err_count, cur_width
+        row_w = last_c - fc + 1
+        if row_w > cur_width:
+            cur_width = row_w
         out: list[str] = []
-        for v in cells:
+        for v in row[fc : last_c + 1]:
             text = _cell_to_str(v, date_fmt)
             if text in _EXCEL_ERROR_TOKENS:
                 err_count += 1
             out.append(text)
-        if len(out) < width:
-            out.extend([""] * (width - len(out)))
-        yield out
+        if len(out) < cur_width:
+            out.extend([""] * (cur_width - len(out)))
+        return out
+
+    def _flush_lead_buf() -> Iterator[list[str]]:
+        nonlocal lead_flushed, emitted_rows, cur_width
+        assert first_col is not None
+        fc = first_col
+        max_w = max((last_c - fc + 1 for _b, last_c, _r in lead_buf), default=0)
+        if max_w > cur_width:
+            cur_width = max_w
+        for blanks_before, last_c, buf_row in lead_buf:
+            for _ in range(blanks_before):
+                emitted_rows += 1
+                yield [""] * cur_width
+            emitted_rows += 1
+            yield _convert_slice(buf_row, fc, last_c)
+        lead_buf.clear()
+        lead_flushed = True
+
+    for r_idx, row in enumerate(sheet.iter_rows()):
+        if (r_idx & 4095) == 0:
+            if cancel is not None:
+                cancel.raise_if_cancelled()
+            progress(
+                min(99, int(r_idx * 99 // est_rows)),
+                t("engine.importer.reading_rows", rows=emitted_rows),
+            )
+
+        f, last = _row_extent(row)
+        if f < 0:
+            if started:
+                pending_blanks += 1
+            continue
+
+        if not started:
+            started = True
+            if first_col is None:
+                first_col = f
+                if first_col == 0:
+                    lead_flushed = True
+
+        assert first_col is not None
+        if lead_flushed:
+            if f < first_col:
+                raise _LeadingColShiftError(f)
+            if pending_blanks > 0:
+                for _ in range(pending_blanks):
+                    emitted_rows += 1
+                    yield [""] * cur_width
+                pending_blanks = 0
+            emitted_rows += 1
+            yield _convert_slice(row, first_col, last)
+        else:
+            if f < first_col:
+                first_col = f
+            lead_buf.append((pending_blanks, last, list(row)))
+            pending_blanks = 0
+            if first_col == 0 or len(lead_buf) >= _LEADING_COL_PROBE_ROWS:
+                yield from _flush_lead_buf()
+
+    if lead_buf:
+        yield from _flush_lead_buf()
+
     if formula_errors_out is not None:
         formula_errors_out.append(err_count)
 
@@ -579,34 +667,48 @@ def import_spreadsheet_to_ipc(
             )
         if cancel is not None:
             cancel.raise_if_cancelled()
-        extent = _scan_extent(sheet, cancel)
-        formula_errs: list[int] = []
-        rows = _iter_text_rows(
-            sheet,
-            extent,
-            _make_date_formatter(cfg.import_date_target_format),
-            cancel,
-            progress,
-            formula_errors_out=formula_errs,
-        )
-        inner_diag: list[ImportDiagnostics] = []
-        snap = importer.import_row_iterator_to_ipc(
-            rows,
-            cfg,
-            temp_store,
-            cancel=cancel,
-            progress=progress,
-            batch_size=batch_size,
-            unparsable_overrides_out=unparsable_overrides_out,
-            diagnostics_out=inner_diag,
-        )
+        date_fmt = _make_date_formatter(cfg.import_date_target_format)
+        forced_fc: int | None = None
+        while True:
+            formula_errs: list[int] = []
+            inner_diag: list[ImportDiagnostics] = []
+            rows = _iter_text_rows_single_pass(
+                sheet,
+                date_fmt,
+                cancel,
+                progress,
+                formula_errors_out=formula_errs,
+                forced_first_col=forced_fc,
+            )
+            try:
+                snap = importer.import_row_iterator_to_ipc(
+                    rows,
+                    cfg,
+                    temp_store,
+                    short_row_fill="",
+                    cancel=cancel,
+                    progress=progress,
+                    batch_size=batch_size,
+                    unparsable_overrides_out=unparsable_overrides_out,
+                    diagnostics_out=inner_diag,
+                )
+                break
+            except _LeadingColShiftError as shift_exc:
+                forced_fc = shift_exc.new_first_col
         if diagnostics_out is not None:
+            from dataclasses import replace
+
             base_diag = inner_diag[0] if inner_diag else ImportDiagnostics()
             err_cells = formula_errs[0] if formula_errs else 0
-            if err_cells > 0:
-                from dataclasses import replace
-
-                base_diag = replace(base_diag, formula_error_cell_count=err_cells)
+            n_cols = len(snap.columns)
+            base_diag = replace(
+                base_diag,
+                header_col_count=n_cols,
+                max_col_count=n_cols,
+                too_long_row_count=0,
+                too_short_row_count=0,
+                formula_error_cell_count=err_cells,
+            )
             diagnostics_out.append(base_diag)
         return snap
     finally:

@@ -622,6 +622,7 @@ def _rows_to_columns(
     trim_whitespace: bool = False,
     *,
     uniform_width: bool = False,
+    short_row_fill: str | None = None,
 ) -> list[list[str | None]]:
     """Transpose row-major CSV rows into column-major lists padded/capped to num_cols."""
     if not rows or num_cols <= 0:
@@ -644,7 +645,7 @@ def _rows_to_columns(
                 for c_idx in range(row_len):
                     cols[c_idx].append(row[c_idx].strip())
                 for c_idx in range(row_len, num_cols):
-                    cols[c_idx].append(None)
+                    cols[c_idx].append(short_row_fill)
         return cols
     for row in rows:
         row_len = len(row)
@@ -655,7 +656,7 @@ def _rows_to_columns(
             for c_idx in range(row_len):
                 cols[c_idx].append(row[c_idx])
             for c_idx in range(row_len, num_cols):
-                cols[c_idx].append(None)
+                cols[c_idx].append(short_row_fill)
     return cols
 
 
@@ -663,7 +664,95 @@ _FAST_IMPORT_MIN_FREE_RAM: int = 512 * 1024 * 1024
 _FAST_IMPORT_ECO_MIN_FREE_RAM: int = 256 * 1024 * 1024
 _FAST_IMPORT_POLARS_SMALL_FILE_BYTES: int = 128 * 1024 * 1024
 _FAST_IMPORT_PREFIX_BYTES: int = 65_536
+_FAST_IMPORT_FIRST_ROW_MAX_BYTES: int = 4 * 1024 * 1024
 _FAST_IMPORT_ENCODINGS = frozenset({"utf-8", "utf8", "utf-8-sig", "utf8-sig"})
+_TRANSCODE_FAST_ENCODINGS = frozenset(
+    {
+        "cp1252",
+        "windows-1252",
+        "latin-1",
+        "latin1",
+        "iso-8859-1",
+        "iso-8859-15",
+        "iso8859-1",
+        "iso8859-15",
+    }
+)
+_TRANSCODE_CHUNK_BYTES: int = 1024 * 1024
+
+
+class _Utf8TranscodingStream(io.RawIOBase):
+    """Streaming single-byte -> UTF-8 RawIOBase wrapper with 1-MiB chunks & memoryview cursor.
+
+    Used to route clean CP1252 / Latin-1 / ISO-8859-15 CSV files through PyArrow's C++ CSV
+    reader (`pa_csv.open_csv`). Raises `UnicodeDecodeError` on invalid bytes so Gang-1 cleanly
+    falls back to Gang-2's fault-tolerant `errors="replace"` path.
+    """
+
+    def __init__(
+        self,
+        raw_fh: io.BufferedIOBase | io.RawIOBase,
+        encoding: str,
+        cancel: CancelToken | None = None,
+    ) -> None:
+        super().__init__()
+        self._raw_fh = raw_fh
+        self._decoder = codecs.getincrementaldecoder(encoding)(errors="strict")
+        self._cancel = cancel
+        self._buf = bytearray()
+        self._pos = 0
+        self._eof = False
+
+    def readable(self) -> bool:
+        return True
+
+    def _refill(self, min_bytes: int) -> None:
+        while (len(self._buf) - self._pos) < min_bytes and not self._eof:
+            if self._cancel is not None:
+                self._cancel.raise_if_cancelled()
+            raw = self._raw_fh.read(_TRANSCODE_CHUNK_BYTES)
+            if not raw:
+                self._eof = True
+                text = self._decoder.decode(b"", final=True)
+            else:
+                text = self._decoder.decode(raw, final=False)
+            if text:
+                if self._pos > 0 and self._pos >= len(self._buf):
+                    self._buf.clear()
+                    self._pos = 0
+                self._buf.extend(text.encode("utf-8"))
+
+    def readinto(self, b: bytearray | memoryview) -> int:  # type: ignore[override]
+        mv_dst = memoryview(b).cast("B")
+        want = len(mv_dst)
+        if want == 0:
+            return 0
+        avail = len(self._buf) - self._pos
+        if avail == 0 and not self._eof:
+            self._refill(min(want, _TRANSCODE_CHUNK_BYTES))
+            avail = len(self._buf) - self._pos
+        if avail <= 0:
+            return 0
+        take = min(want, avail)
+        with memoryview(self._buf) as mv_src:
+            mv_dst[:take] = mv_src[self._pos : self._pos + take]
+        self._pos += take
+        if self._pos >= len(self._buf):
+            self._buf.clear()
+            self._pos = 0
+        elif self._pos >= _TRANSCODE_CHUNK_BYTES:
+            del self._buf[: self._pos]
+            self._pos = 0
+        return take
+
+    def close(self) -> None:
+        if not self.closed:
+            try:
+                self._raw_fh.close()
+            finally:
+                self._buf.clear()
+                self._pos = 0
+                super().close()
 
 FastImportBackend = Literal["polars", "pyarrow"]
 
@@ -862,12 +951,13 @@ def _file_has_strict_eol_mismatch(
     cfg: CsvImportConfig,
     *,
     prefix_already_clean: bool = False,
+    cancel: CancelToken | None = None,
 ) -> bool:
     """Check the full file when `line_terminator` is explicit (`\\n` or `\\r\\n`).
 
     Uses a C-speed binary fast path first (zero `\\r` bytes for LF, or every `\\r` paired with
-    `\\n` for CRLF) and only falls back to quote-aware streaming inspection when candidate
-    conflicting newline bytes actually exist past the 64 KB prefix.
+    `\\n` for CRLF) and only falls back to quote-aware `str.find()` streaming inspection when
+    candidate conflicting newline bytes actually exist past the 64 KB prefix.
     """
     eol = cfg.line_terminator
     if eol == "auto":
@@ -892,6 +982,8 @@ def _file_has_strict_eol_mismatch(
         try:
             with open(file_path, "rb") as fh:
                 while True:
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
                     chunk = fh.read(1024 * 1024)
                     if not chunk:
                         break
@@ -924,7 +1016,7 @@ def _file_has_strict_eol_mismatch(
         if cfg.quote_char is None:
             return True
 
-    # Candidate conflicting newline (or UTF-16/32): scan quote-aware across full file
+    # Candidate conflicting newline (or UTF-16/32): C-speed str.find() quote-aware scan
     try:
         decoder = codecs.getincrementaldecoder(norm_enc)(errors="replace")
     except LookupError:
@@ -933,12 +1025,14 @@ def _file_has_strict_eol_mismatch(
     in_quotes = False
     at_field_start = True
     first_chunk = True
-    pending_cr = False
+    pending_tail = ""
     delim = cfg.delimiter
     qchar = cfg.quote_char
     try:
         with open(file_path, "rb") as fh:
             while True:
+                if cancel is not None:
+                    cancel.raise_if_cancelled()
                 raw = fh.read(256 * 1024)
                 eof = not raw
                 text = decoder.decode(raw, final=eof)
@@ -946,51 +1040,81 @@ def _file_has_strict_eol_mismatch(
                     first_chunk = False
                     if norm_enc in _BOM_ENCODINGS and text.startswith("\ufeff"):
                         text = text[1:]
-                if pending_cr:
-                    text = "\r" + text
-                    pending_cr = False
+                if pending_tail:
+                    text = pending_tail + text
+                    pending_tail = ""
                 if not eof and text.endswith("\r"):
-                    pending_cr = True
+                    pending_tail = "\r"
                     text = text[:-1]
 
                 n = len(text)
                 i = 0
+                next_cr = -2
+                next_lf = -2
+                next_q = -2
                 while i < n:
-                    ch = text[i]
                     if in_quotes:
-                        if qchar is not None and ch == qchar:
-                            if i + 1 < n and text[i + 1] == qchar:
-                                i += 2
-                                continue
-                            in_quotes = False
-                            at_field_start = False
-                        i += 1
-                        continue
-
-                    if qchar is not None and ch == qchar and at_field_start:
-                        in_quotes = True
+                        assert qchar is not None
+                        pos = text.find(qchar, i)
+                        if pos == -1:
+                            i = n
+                            break
+                        if pos == n - 1 and not eof:
+                            # Hold trailing quote across chunk boundary in case next char is quote
+                            pending_tail = qchar + pending_tail
+                            i = n
+                            break
+                        if pos + 1 < n and text[pos + 1] == qchar:
+                            i = pos + 2
+                            continue
+                        in_quotes = False
                         at_field_start = False
-                        i += 1
+                        i = pos + 1
                         continue
 
-                    if ch == delim:
-                        at_field_start = True
-                    elif ch == "\r":
-                        if i + 1 < n and text[i + 1] == "\n":
+                    if next_cr < i and next_cr != -1:
+                        next_cr = text.find("\r", i)
+                    if next_lf < i and next_lf != -1:
+                        next_lf = text.find("\n", i)
+                    if qchar is not None:
+                        if next_q < i and next_q != -1:
+                            next_q = text.find(qchar, i)
+                    else:
+                        next_q = -1
+
+                    pos = n
+                    if next_cr != -1 and next_cr < pos:
+                        pos = next_cr
+                    if next_lf != -1 and next_lf < pos:
+                        pos = next_lf
+                    if next_q != -1 and next_q < pos:
+                        pos = next_q
+
+                    if pos == n:
+                        at_field_start = text[-1] == delim
+                        i = n
+                        break
+
+                    if pos == next_q:
+                        is_start = at_field_start if pos == i else (text[pos - 1] == delim)
+                        if is_start:
+                            in_quotes = True
+                        at_field_start = False
+                        i = pos + 1
+                    elif pos == next_cr:
+                        if pos + 1 < n and text[pos + 1] == "\n":
                             if eol == "\n":
                                 return True
                             at_field_start = True
-                            i += 2
+                            i = pos + 2
                             continue
                         # Bare CR outside quotes mismatches both "\n" and "\r\n"
                         return True
-                    elif ch == "\n":
+                    else:  # pos == next_lf
                         if eol == "\r\n":
                             return True
                         at_field_start = True
-                    else:
-                        at_field_start = False
-                    i += 1
+                        i = pos + 1
 
                 if eof:
                     break
@@ -999,13 +1123,21 @@ def _file_has_strict_eol_mismatch(
     return False
 
 
-def _gang2_needs_explicit_eol(cfg: CsvImportConfig, file_path: Path) -> bool:
+def _gang2_needs_explicit_eol(
+    cfg: CsvImportConfig,
+    file_path: Path,
+    *,
+    cancel: CancelToken | None = None,
+    strict_eol_mismatch: bool | None = None,
+) -> bool:
     """Return True if Gang-2 needs the explicit-EOL state machine instead of C csv.reader."""
     if cfg.line_terminator == "auto":
         return False
     if cfg.line_terminator == "\r":
         return True
-    return _file_has_strict_eol_mismatch(file_path, cfg)
+    if strict_eol_mismatch is not None:
+        return strict_eol_mismatch
+    return _file_has_strict_eol_mismatch(file_path, cfg, cancel=cancel)
 
 
 def _pa_field_to_polars_for_fast_import(arrow_type: pa.DataType) -> pl.DataType:
@@ -1022,20 +1154,28 @@ def _choose_fast_import_backend(
     total_bytes: int,
     memory_mode: MemoryMode,
     min_free_ram_bytes: int | None = None,
+    *,
+    cancel: CancelToken | None = None,
+    strict_eol_mismatch_out: list[bool] | None = None,
 ) -> tuple[FastImportBackend | None, bool]:
     """Select Gang-1 fast-import backend (``'polars'`` or ``'pyarrow'``) and quoted-newline hint.
 
-    - Standard UTF-8 files with ``auto``, ``\\n``, or ``\\r\\n`` are eligible (unless the 64 KB
-      prefix shows NUL bytes, bare CR, invalid UTF-8, or strict explicit-EOL mismatches such as
-      unquoted ``\\n`` inside an explicit ``\\r\\n`` file).
-    - ``"auto"`` / ``"turbo"`` use Polars Multi-Core when the file fits comfortably in available
-      RAM; ``"eco"`` (and huge files exceeding the safe RAM ratio) use PyArrow C++ streaming
-      with constant O(1) memory (~200 MB peak RSS even on 10M-row / multi-GB files).
+    - Standard UTF-8 files (Polars or PyArrow) and clean single-byte CP1252/Latin-1/ISO-8859-15
+      files (PyArrow via streaming UTF-8 transcoding) with ``auto``, ``\\n``, or ``\\r\\n`` are
+      eligible unless the 64 KB prefix shows NUL bytes, bare CR, invalid bytes, or strict
+      explicit-EOL mismatches.
+    - ``"auto"`` / ``"turbo"`` use Polars Multi-Core when the UTF-8 file fits comfortably in
+      available RAM; ``"eco"``, huge files, and transcoded CP1252/Latin-1 files use PyArrow C++
+      streaming with constant O(1) memory.
     """
+    if cancel is not None:
+        cancel.raise_if_cancelled()
     if total_bytes <= 0:
         return None, False
     norm_enc = cfg.encoding.strip().lower().replace("_", "-")
-    if norm_enc not in _FAST_IMPORT_ENCODINGS:
+    is_utf8 = norm_enc in _FAST_IMPORT_ENCODINGS
+    is_transcode = (not is_utf8) and (norm_enc in _TRANSCODE_FAST_ENCODINGS)
+    if not (is_utf8 or is_transcode):
         return None, False
     if cfg.line_terminator not in ("auto", "\n", "\r\n"):
         return None, False
@@ -1054,7 +1194,7 @@ def _choose_fast_import_backend(
     if avail < pyarrow_min_ram:
         return None, False
 
-    # Quick 64 KB prefix check: reject NUL, bare CR, invalid UTF-8, or strict EOL edge cases
+    # Quick 64 KB prefix check: reject NUL, bare CR, invalid bytes, or strict EOL edge cases
     try:
         with open(file_path, "rb") as fh:
             prefix = fh.read(_FAST_IMPORT_PREFIX_BYTES)
@@ -1064,17 +1204,23 @@ def _choose_fast_import_backend(
     is_truncated = total_bytes > len(prefix)
     if b"\x00" in prefix or _has_bare_cr(prefix, is_truncated=is_truncated):
         return None, False
-    try:
-        text = prefix.decode("utf-8", errors="strict")
-    except UnicodeDecodeError:
-        # Allow split multi-byte char at the exact 64 KB boundary
+    if is_utf8:
         try:
-            text = prefix[:-4].decode("utf-8", errors="strict")
+            text = prefix.decode("utf-8", errors="strict")
         except UnicodeDecodeError:
+            # Allow split multi-byte char at the exact 64 KB boundary
+            try:
+                text = prefix[:-4].decode("utf-8", errors="strict")
+            except UnicodeDecodeError:
+                return None, False
+        if text.startswith("\ufeff"):
+            text = text[1:]
+    else:
+        try:
+            text = prefix.decode(norm_enc, errors="strict")
+        except (UnicodeDecodeError, LookupError):
             return None, False
 
-    if text.startswith("\ufeff"):
-        text = text[1:]
     if is_truncated and text.endswith("\r"):
         text = text[:-1]
 
@@ -1082,6 +1228,8 @@ def _choose_fast_import_backend(
         text, cfg.delimiter, cfg.quote_char
     )
     if has_bare_cr:
+        if strict_eol_mismatch_out is not None and cfg.line_terminator in ("\n", "\r\n"):
+            strict_eol_mismatch_out.append(True)
         return None, False
     if _requires_strict_eol_parser(
         cfg.line_terminator,
@@ -1089,11 +1237,17 @@ def _choose_fast_import_backend(
         has_bare_lf=has_bare_lf,
         has_crlf=has_crlf,
     ):
+        if strict_eol_mismatch_out is not None and cfg.line_terminator in ("\n", "\r\n"):
+            strict_eol_mismatch_out.append(True)
         return None, False
-    if cfg.line_terminator in ("\n", "\r\n") and _file_has_strict_eol_mismatch(
-        file_path, cfg, prefix_already_clean=True
-    ):
-        return None, False
+    if cfg.line_terminator in ("\n", "\r\n"):
+        eol_mismatch = _file_has_strict_eol_mismatch(
+            file_path, cfg, prefix_already_clean=True, cancel=cancel
+        )
+        if strict_eol_mismatch_out is not None:
+            strict_eol_mismatch_out.append(eol_mismatch)
+        if eol_mismatch:
+            return None, False
     if _prefix_has_jagged_rows(
         text,
         cfg.delimiter,
@@ -1108,7 +1262,8 @@ def _choose_fast_import_backend(
             return None, False
 
     can_use_polars = (
-        memory_mode != "eco"
+        is_utf8
+        and memory_mode != "eco"
         and avail >= effective_min_ram
         and total_bytes <= max(_FAST_IMPORT_POLARS_SMALL_FILE_BYTES, int(avail * 0.45))
     )
@@ -1145,20 +1300,42 @@ def _can_use_polars_fast_import(
 def _read_fast_import_first_row(
     cfg: CsvImportConfig,
     file_path: Path,
+    *,
+    cancel: CancelToken | None = None,
+    max_bytes: int = _FAST_IMPORT_FIRST_ROW_MAX_BYTES,
 ) -> tuple[list[str] | None, bool, int]:
     """Read header/first row via csv.reader and report embedded newlines & skip/header NULs.
 
+    Bounded to `max_bytes` (default 4 MiB) and cooperative `cancel` so degenerate headerless
+    or huge-skip files cleanly fall back to Gang-2 instead of reading gigabytes.
     Returns ``(cleaned_first_row, had_multiline, skip_and_header_nul_count)``.
     When ``cfg.has_header`` is False, NULs in the returned first data row are excluded from
     ``skip_and_header_nul_count`` so Gang-1 data batches do not double-count them.
     """
+    class _FirstRowLimitExceeded(Exception):
+        pass
+
     try:
         with open(file_path, encoding=cfg.encoding, errors="replace", newline="") as h_fh:
             cur_row_nuls = 0
+            chars_read = 0
+            line_num = 0
 
             def _sanitized_lines() -> Iterator[str]:
-                nonlocal cur_row_nuls
-                for line in h_fh:
+                nonlocal cur_row_nuls, chars_read, line_num
+                while True:
+                    if (line_num & 255) == 0 and cancel is not None:
+                        cancel.raise_if_cancelled()
+                    rem = max_bytes - chars_read
+                    if rem <= 0:
+                        raise _FirstRowLimitExceeded
+                    line = h_fh.readline(rem + 1)
+                    if not line:
+                        break
+                    chars_read += len(line)
+                    line_num += 1
+                    if chars_read > max_bytes and not line.endswith(("\n", "\r")):
+                        raise _FirstRowLimitExceeded
                     if "\x00" in line:
                         cur_row_nuls += line.count("\x00")
                         line = line.replace("\x00", "\ufffd")
@@ -1199,9 +1376,33 @@ def _read_fast_import_first_row(
                     (c.lstrip("\ufeff") if i == 0 else c).strip() for i, c in enumerate(h_row)
                 ]
                 return cleaned, had_multiline, skip_and_header_nuls
-    except (OSError, csv.Error):
+    except (_FirstRowLimitExceeded, OSError, csv.Error):
         return None, False, 0
     return None, False, 0
+
+
+def _count_suspicious_multiline_polars(s: pl.Series, *, can_have_multiline: bool) -> int:
+    """Count cells exceeding `SUSPICIOUS_MULTILINE_NEWLINE_THRESHOLD` line breaks via SIMD."""
+    if not can_have_multiline or s.dtype != pl.String or s.len() == 0:
+        return 0
+    lengths = s.str.len_bytes()
+    max_len = lengths.max()
+    if not isinstance(max_len, int) or max_len <= SUSPICIOUS_MULTILINE_NEWLINE_THRESHOLD:
+        return 0
+    long_cells = s.filter(lengths > SUSPICIOUS_MULTILINE_NEWLINE_THRESHOLD)
+    if long_cells.len() == 0:
+        return 0
+    if not (
+        bool(long_cells.str.contains("\n", literal=True).any())
+        or bool(long_cells.str.contains("\r", literal=True).any())
+    ):
+        return 0
+    return int(
+        (
+            long_cells.str.count_matches(r"\r\n|\n|\r")
+            > SUSPICIOUS_MULTILINE_NEWLINE_THRESHOLD
+        ).sum()
+    )
 
 
 def _try_polars_fast_import(
@@ -1229,12 +1430,29 @@ def _try_polars_fast_import(
 
     lf: pl.LazyFrame | None = None
     pa_reader: pa_csv.CSVStreamingReader | None = None
+    pa_source_stream: io.BufferedReader | None = None
     raw_headers: list[str] | None = None
     header_nul_count = 0
     pl_schema: dict[str, pl.DataType] = {}
+    norm_enc = cfg.encoding.strip().lower().replace("_", "-")
+    needs_transcode = norm_enc in _TRANSCODE_FAST_ENCODINGS
+
+    def _close_pa_resources() -> None:
+        nonlocal pa_reader, pa_source_stream
+        if pa_reader is not None:
+            pa_reader = None
+            pa.default_memory_pool().release_unused()
+        if pa_source_stream is not None:
+            try:
+                pa_source_stream.close()
+            except OSError:
+                pass
+            pa_source_stream = None
 
     if backend == "pyarrow":
-        first_row, had_multiline, header_nul_count = _read_fast_import_first_row(cfg, file_path)
+        first_row, had_multiline, header_nul_count = _read_fast_import_first_row(
+            cfg, file_path, cancel=cancel
+        )
         if first_row is None or len(first_row) == 0 or had_multiline:
             return None
         if cfg.has_header:
@@ -1277,8 +1495,22 @@ def _try_polars_fast_import(
                 timestamp_parsers=[],
                 auto_dict_encode=False,
             )
+            pa_input: Path | io.BufferedReader
+            if needs_transcode:
+                raw_fh = open(file_path, "rb", buffering=0)
+                try:
+                    transcoder = _Utf8TranscodingStream(raw_fh, norm_enc, cancel=cancel)
+                    pa_source_stream = io.BufferedReader(
+                        transcoder, buffer_size=_TRANSCODE_CHUNK_BYTES
+                    )
+                except BaseException:
+                    raw_fh.close()
+                    raise
+                pa_input = pa_source_stream
+            else:
+                pa_input = file_path
             pa_reader = pa_csv.open_csv(
-                file_path,
+                pa_input,
                 read_options=read_opts,
                 parse_options=parse_opts,
                 convert_options=convert_opts,
@@ -1291,17 +1523,20 @@ def _try_polars_fast_import(
                 or pa.types.is_temporal(field.type)
                 for field in pa_reader.schema
             ):
-                pa_reader = None
-                pa.default_memory_pool().release_unused()
+                _close_pa_resources()
                 return None
             pl_schema = {
                 field.name: _pa_field_to_polars_for_fast_import(field.type)
                 for field in pa_reader.schema
             }
         except (pa.ArrowException, OSError, ValueError):
-            pa_reader = None
-            pa.default_memory_pool().release_unused()
+            _close_pa_resources()
+            if cancel is not None:
+                cancel.raise_if_cancelled()
             return None
+        except BaseException:
+            _close_pa_resources()
+            raise
     else:
         try:
             if not cfg.all_as_text and has_non_auto_overrides:
@@ -1349,11 +1584,14 @@ def _try_polars_fast_import(
         # (instead of exposing Polars' internal `_duplicated_0` suffixes) and count/sanitize
         # NUL bytes in skipped or header rows past the 64 KB fast-import prefix.
         if cfg.has_header or cfg.skip_rows > 0:
-            first_row_polars, _, header_nul_count = _read_fast_import_first_row(cfg, file_path)
+            first_row_polars, _, header_nul_count = _read_fast_import_first_row(
+                cfg, file_path, cancel=cancel
+            )
             if cfg.has_header:
                 raw_headers = first_row_polars
 
     if len(pl_schema) == 0:
+        _close_pa_resources()
         return None
 
     # Normalize column headers & dtypes to match Gang-2 schema contract (Int64 / Float64 / String)
@@ -1431,8 +1669,16 @@ def _try_polars_fast_import(
     total_rows = 0
     suspicious_multiline_count = 0
     nul_byte_count = header_nul_count
-    pending_df: pl.DataFrame | None = None
     est_rows = max(batch_size, total_bytes // 48)
+    can_have_multiline = (cfg.quote_char is not None) and (
+        backend != "pyarrow" or has_quoted_newline
+    )
+    direct_pa_text = (
+        pa_reader is not None
+        and cfg.all_as_text
+        and not cfg.trim_whitespace
+        and not has_non_auto_overrides
+    )
 
     def _write_df_chunk(chunk_df: pl.DataFrame) -> None:
         nonlocal total_rows, suspicious_multiline_count, nul_byte_count
@@ -1644,33 +1890,45 @@ def _try_polars_fast_import(
                         nul_byte_count += int(s_w.str.count_matches("\x00", literal=True).sum())
                         s_w = s_w.str.replace_all("\x00", "\ufffd", literal=True)
                         arr = s_w.to_arrow().cast(pa.string())
-                    max_w_len = s_w.str.len_bytes().max()
-                    if (
-                        isinstance(max_w_len, int)
-                        and max_w_len > SUSPICIOUS_MULTILINE_NEWLINE_THRESHOLD
-                    ):
-                        susp_w = int(
-                            (
-                                s_w.str.count_matches(r"\r\n|\n|\r")
-                                > SUSPICIOUS_MULTILINE_NEWLINE_THRESHOLD
-                            ).sum()
-                        )
-                        if susp_w > 0:
-                            suspicious_multiline_count += susp_w
-            elif pa.types.is_string(pa_type) and s_c.dtype == pl.String and s_c.len() > 0:
-                max_len = s_c.str.len_bytes().max()
-                if isinstance(max_len, int) and max_len > SUSPICIOUS_MULTILINE_NEWLINE_THRESHOLD:
-                    susp_cnt = int(
-                        (
-                            s_c.str.count_matches(r"\r\n|\n|\r")
-                            > SUSPICIOUS_MULTILINE_NEWLINE_THRESHOLD
-                        ).sum()
+                    susp_w = _count_suspicious_multiline_polars(
+                        s_w, can_have_multiline=can_have_multiline
                     )
-                    if susp_cnt > 0:
-                        suspicious_multiline_count += susp_cnt
+                    if susp_w > 0:
+                        suspicious_multiline_count += susp_w
+            elif pa.types.is_string(pa_type) and s_c.dtype == pl.String and s_c.len() > 0:
+                susp_cnt = _count_suspicious_multiline_polars(
+                    s_c, can_have_multiline=can_have_multiline
+                )
+                if susp_cnt > 0:
+                    suspicious_multiline_count += susp_cnt
             arrays.append(arr)
         group_writers.write_batch(arrays)
         total_rows += chunk_df.height
+
+    def _write_pa_text_chunk(raw_arrays: list[pa.Array], n_rows: int) -> None:
+        nonlocal total_rows, suspicious_multiline_count, nul_byte_count
+        out_arrays: list[pa.Array] = []
+        for arr in raw_arrays:
+            if not pa.types.is_string(arr.type):
+                arr = pc.cast(arr, pa.string())
+            if n_rows > 0:
+                if bool(pc.any(pc.match_substring(arr, "\x00")).as_py()):
+                    nul_byte_count += int(pc.sum(pc.count_substring(arr, "\x00")).as_py() or 0)
+                    arr = pc.replace_substring(arr, "\x00", "\ufffd")
+                if can_have_multiline:
+                    max_b = pc.max(pc.binary_length(arr)).as_py()
+                    if (
+                        isinstance(max_b, int)
+                        and max_b > SUSPICIOUS_MULTILINE_NEWLINE_THRESHOLD
+                    ):
+                        susp_cnt = _count_suspicious_multiline_polars(
+                            pl.Series("_s", arr), can_have_multiline=True
+                        )
+                        if susp_cnt > 0:
+                            suspicious_multiline_count += susp_cnt
+            out_arrays.append(arr)
+        group_writers.write_batch(out_arrays)
+        total_rows += n_rows
 
     def _iter_morsels() -> Iterator[pl.DataFrame]:
         if pa_reader is not None:
@@ -1690,51 +1948,131 @@ def _try_polars_fast_import(
             )
 
     try:
-        for morsel in _iter_morsels():
-            if cancel is not None:
-                cancel.raise_if_cancelled()
-            if morsel.height == 0:
-                continue
+        if direct_pa_text:
+            assert pa_reader is not None
+            n_pa_cols = len(physical_names)
+            pending_pa: list[pa.RecordBatch] = []
+            pending_pa_rows = 0
+            for pa_batch in pa_reader:
+                if cancel is not None:
+                    cancel.raise_if_cancelled()
+                b_rows = int(pa_batch.num_rows)
+                if b_rows == 0:
+                    continue
+                if pending_pa_rows == 0 and b_rows == batch_size:
+                    _write_pa_text_chunk(
+                        [pa_batch.column(ci) for ci in range(n_pa_cols)], b_rows
+                    )
+                else:
+                    pending_pa.append(pa_batch)
+                    pending_pa_rows += b_rows
+                    if pending_pa_rows >= batch_size:
+                        merged_cols = (
+                            [pending_pa[0].column(ci) for ci in range(n_pa_cols)]
+                            if len(pending_pa) == 1
+                            else [
+                                pa.concat_arrays([b.column(ci) for b in pending_pa])
+                                for ci in range(n_pa_cols)
+                            ]
+                        )
+                        merged_len = pending_pa_rows
+                        pending_pa.clear()
+                        pending_pa_rows = 0
+                        offset = 0
+                        while merged_len - offset >= batch_size:
+                            if cancel is not None:
+                                cancel.raise_if_cancelled()
+                            slice_arrs = [
+                                col.slice(offset, batch_size) for col in merged_cols
+                            ]
+                            _write_pa_text_chunk(slice_arrs, batch_size)
+                            offset += batch_size
+                        rem = merged_len - offset
+                        if rem > 0:
+                            rem_arrs = [col.slice(offset, rem) for col in merged_cols]
+                            pending_pa.append(
+                                pa.RecordBatch.from_arrays(rem_arrs, schema=pa_batch.schema)
+                            )
+                            pending_pa_rows = rem
 
-            if pending_df is None and morsel.height == batch_size:
-                _write_df_chunk(morsel)
-            else:
-                combined = (
-                    morsel
-                    if pending_df is None
-                    else pl.concat([pending_df, morsel], rechunk=False)
+                pct = min(99, max(5, int((total_rows * 95) // max(est_rows, total_rows, 1))))
+                progress(pct, t("engine.importer.turbo_progress", rows=total_rows))
+                if cancel is not None:
+                    cancel.raise_if_cancelled()
+
+            if pending_pa_rows > 0:
+                if cancel is not None:
+                    cancel.raise_if_cancelled()
+                tail_cols = (
+                    [pending_pa[0].column(ci) for ci in range(n_pa_cols)]
+                    if len(pending_pa) == 1
+                    else [
+                        pa.concat_arrays([b.column(ci) for b in pending_pa])
+                        for ci in range(n_pa_cols)
+                    ]
                 )
-                offset = 0
-                while combined.height - offset >= batch_size:
-                    if cancel is not None:
-                        cancel.raise_if_cancelled()
-                    _write_df_chunk(combined.slice(offset, batch_size))
-                    offset += batch_size
-                rem = combined.height - offset
-                pending_df = combined.slice(offset, rem) if rem > 0 else None
+                _write_pa_text_chunk(tail_cols, pending_pa_rows)
+                pending_pa.clear()
+        else:
+            pending_dfs: list[pl.DataFrame] = []
+            pending_rows = 0
+            for morsel in _iter_morsels():
+                if cancel is not None:
+                    cancel.raise_if_cancelled()
+                if morsel.height == 0:
+                    continue
 
-            pct = min(99, max(5, int((total_rows * 95) // max(est_rows, total_rows, 1))))
-            progress(pct, t("engine.importer.turbo_progress", rows=total_rows))
-            if cancel is not None:
-                cancel.raise_if_cancelled()
+                if pending_rows == 0 and morsel.height == batch_size:
+                    _write_df_chunk(morsel)
+                else:
+                    pending_dfs.append(morsel)
+                    pending_rows += morsel.height
+                    if pending_rows >= batch_size:
+                        combined = (
+                            pending_dfs[0]
+                            if len(pending_dfs) == 1
+                            else pl.concat(pending_dfs, rechunk=False)
+                        )
+                        pending_dfs.clear()
+                        pending_rows = 0
+                        offset = 0
+                        while combined.height - offset >= batch_size:
+                            if cancel is not None:
+                                cancel.raise_if_cancelled()
+                            _write_df_chunk(combined.slice(offset, batch_size))
+                            offset += batch_size
+                        rem = combined.height - offset
+                        if rem > 0:
+                            pending_dfs.append(combined.slice(offset, rem))
+                            pending_rows = rem
 
-        if pending_df is not None and pending_df.height > 0:
-            if cancel is not None:
-                cancel.raise_if_cancelled()
-            _write_df_chunk(pending_df)
-            pending_df = None
+                pct = min(99, max(5, int((total_rows * 95) // max(est_rows, total_rows, 1))))
+                progress(pct, t("engine.importer.turbo_progress", rows=total_rows))
+                if cancel is not None:
+                    cancel.raise_if_cancelled()
+
+            if pending_rows > 0:
+                if cancel is not None:
+                    cancel.raise_if_cancelled()
+                tail_df = (
+                    pending_dfs[0]
+                    if len(pending_dfs) == 1
+                    else pl.concat(pending_dfs, rechunk=False)
+                )
+                pending_dfs.clear()
+                _write_df_chunk(tail_df)
 
         group_writers.close_all()
     except (pl.exceptions.PolarsError, pa.ArrowException, OSError, ValueError):
         group_writers.abort_all()
+        if cancel is not None:
+            cancel.raise_if_cancelled()
         return None
     except BaseException:
         group_writers.abort_all()
         raise
     finally:
-        if pa_reader is not None:
-            pa_reader = None
-            pa.default_memory_pool().release_unused()
+        _close_pa_resources()
 
     if unparsable_overrides_out is not None:
         for c_idx, row_map in col_unparsable.items():
@@ -1866,6 +2204,7 @@ def open_raw_csv_rows(
     progress: ProgressCallback = noop_progress,
     report_progress: bool = True,
     stream_stats: RawCsvStreamStats | None = None,
+    strict_eol_mismatch: bool | None = None,
 ) -> Iterator[Iterator[list[str]]]:
     """Open a fault-tolerant streaming row iterator over a raw CSV file.
 
@@ -1891,7 +2230,9 @@ def open_raw_csv_rows(
     _decode_counter_tls.active_counter = stream_stats
     try:
         reader: Iterator[list[str]]
-        if _gang2_needs_explicit_eol(cfg, file_path):
+        if _gang2_needs_explicit_eol(
+            cfg, file_path, cancel=cancel, strict_eol_mismatch=strict_eol_mismatch
+        ):
             chunk_iter = _iter_sanitized_chunks(
                 text_stream, strip_leading_bom, cancel, stream_stats=stream_stats
             )
@@ -1961,6 +2302,7 @@ def import_row_iterator_to_ipc(
     diagnostics_out: list[ImportDiagnostics] | None = None,
     snapshot_description: str | None = None,
     stream_stats: RawCsvStreamStats | None = None,
+    short_row_fill: str | None = None,
 ) -> TableSnapshot:
     """Stream arbitrary CSV rows into 65k-row Arrow IPC batches with dynamic Batch-1+ overhangs.
 
@@ -2012,6 +2354,34 @@ def import_row_iterator_to_ipc(
         col_override: str,
         col_vals: list[str | None],
     ) -> pa.Array:
+        if len(col_vals) >= _VECTORIZED_COL_THRESHOLD:
+            df_t = pl.DataFrame({"_raw": pl.Series("_raw", col_vals, dtype=pl.String)})
+            raw_c = pl.col("_raw")
+            if col_override == "integer":
+                parsed_expr = build_parse_int_expr(raw_c).cast(pl.String, strict=False)
+                merged = df_t.lazy().select(
+                    pl.coalesce([parsed_expr, raw_c]).alias("_m")
+                ).collect()["_m"]
+            elif col_override == "float":
+                parsed_expr = build_parse_float_expr(raw_c).cast(pl.String, strict=False)
+                merged = df_t.lazy().select(
+                    pl.coalesce([parsed_expr, raw_c]).alias("_m")
+                ).collect()["_m"]
+            else:
+                int_c = build_parse_int_expr(raw_c)
+                flt_c = build_parse_float_expr(raw_c)
+                is_ovf = int_c.is_null() & raw_c.str.strip_chars().str.contains(_INT_PATTERN)
+                flt_str = (
+                    pl.when(is_ovf).then(None).otherwise(flt_c.cast(pl.String, strict=False))
+                )
+                merged = df_t.lazy().select(
+                    pl.coalesce([int_c.cast(pl.String, strict=False), flt_str, raw_c]).alias("_m")
+                ).collect()["_m"]
+            arr_t = merged.to_arrow()
+            if isinstance(arr_t, pa.ChunkedArray):
+                arr_t = arr_t.combine_chunks()
+            return arr_t.cast(pa.string())
+
         out_str: list[str | None] = []
         for v in col_vals:
             if v is None:
@@ -2036,6 +2406,23 @@ def import_row_iterator_to_ipc(
         if c_ov == "float":
             return pa.float64()
         if c_ov == "number":
+            if len(col_vals) >= _VECTORIZED_COL_THRESHOLD:
+                df_p = pl.DataFrame({"_raw": pl.Series("_raw", col_vals, dtype=pl.String)})
+                res_p = df_p.lazy().select(
+                    [
+                        build_parse_int_expr(pl.col("_raw")).alias("_i"),
+                        build_parse_float_expr(pl.col("_raw")).alias("_f"),
+                        pl.col("_raw").str.strip_chars().str.contains(_INT_PATTERN).alias("_is_i"),
+                    ]
+                ).collect()
+                s_i = res_p["_i"]
+                s_f = res_p["_f"]
+                is_ovf = s_i.is_null() & res_p["_is_i"]
+                has_frac = bool((s_f.is_not_null() & s_i.is_null() & (~is_ovf)).any())
+                has_over53 = bool((s_i.drop_nulls().abs() > _MAX_EXACT_FLOAT_INT).any())
+                if has_frac and has_over53:
+                    return pa.string()
+                return pa.float64() if has_frac else pa.int64()
             parsed_probe = [parse_number_scalar(v) for v in col_vals]
             has_frac = any(isinstance(x, float) for x in parsed_probe)
             has_over53 = any(
@@ -2059,6 +2446,120 @@ def import_row_iterator_to_ipc(
         if col_override in ("integer", "float", "number"):
             if c_idx in widened_to_text_cols or pa.types.is_string(dtype):
                 return _numeric_col_as_text_array(col_override, col_vals), pa.string()
+
+            if len(col_vals) >= _VECTORIZED_COL_THRESHOLD:
+                raw_s = pl.Series("_raw", col_vals, dtype=pl.String)
+                df_c = pl.DataFrame({"_raw": raw_s})
+                non_blank_expr = pl.col("_raw").is_not_null() & (
+                    pl.col("_raw").str.strip_chars().str.len_bytes() > 0
+                )
+                if col_override == "integer":
+                    res_i = df_c.lazy().select(
+                        [
+                            build_parse_int_expr(pl.col("_raw")).alias("_v"),
+                            non_blank_expr.alias("_nb"),
+                        ]
+                    ).collect()
+                    s_v = res_i["_v"]
+                    bad_mask = res_i["_nb"] & s_v.is_null()
+                    if int(bad_mask.sum()) > 0:
+                        col_map = col_unparsable.setdefault(c_idx, {})
+                        for off, raw_v in zip(
+                            bad_mask.arg_true().to_list(),
+                            raw_s.filter(bad_mask).to_list(),
+                            strict=True,
+                        ):
+                            col_map[batch_start_row + int(off)] = str(raw_v)
+                    if len(col_unparsable.get(c_idx, ())) > unparsable_overlay_limit:
+                        widened_to_text_cols.add(c_idx)
+                        pending_text_overrides[c_idx] = col_unparsable.pop(c_idx)
+                        return None, pa.string()
+                    arr_i = s_v.to_arrow()
+                    if isinstance(arr_i, pa.ChunkedArray):
+                        arr_i = arr_i.combine_chunks()
+                    return arr_i.cast(pa.int64()), pa.int64()
+
+                if col_override == "float":
+                    res_f = df_c.lazy().select(
+                        [
+                            build_parse_float_expr(pl.col("_raw")).alias("_v"),
+                            non_blank_expr.alias("_nb"),
+                        ]
+                    ).collect()
+                    s_vf = res_f["_v"]
+                    bad_mask_f = res_f["_nb"] & s_vf.is_null()
+                    if int(bad_mask_f.sum()) > 0:
+                        col_map = col_unparsable.setdefault(c_idx, {})
+                        for off, raw_v in zip(
+                            bad_mask_f.arg_true().to_list(),
+                            raw_s.filter(bad_mask_f).to_list(),
+                            strict=True,
+                        ):
+                            col_map[batch_start_row + int(off)] = str(raw_v)
+                    if len(col_unparsable.get(c_idx, ())) > unparsable_overlay_limit:
+                        widened_to_text_cols.add(c_idx)
+                        pending_text_overrides[c_idx] = col_unparsable.pop(c_idx)
+                        return None, pa.string()
+                    arr_f = s_vf.to_arrow()
+                    if isinstance(arr_f, pa.ChunkedArray):
+                        arr_f = arr_f.combine_chunks()
+                    return arr_f.cast(pa.float64()), pa.float64()
+
+                # col_override == "number"
+                res_n = df_c.lazy().select(
+                    [
+                        build_parse_int_expr(pl.col("_raw")).alias("_i"),
+                        build_parse_float_expr(pl.col("_raw")).alias("_f"),
+                        non_blank_expr.alias("_nb"),
+                        pl.col("_raw").str.strip_chars().str.contains(_INT_PATTERN).alias("_is_i"),
+                    ]
+                ).collect()
+                s_ni = res_n["_i"]
+                s_nf = res_n["_f"]
+                is_ovf_n = s_ni.is_null() & res_n["_is_i"]
+                has_frac_n = bool((s_nf.is_not_null() & s_ni.is_null() & (~is_ovf_n)).any())
+                has_over53_n = bool((s_ni.drop_nulls().abs() > _MAX_EXACT_FLOAT_INT).any())
+                if pa.types.is_int64(dtype) and has_frac_n:
+                    if has_over53_n:
+                        widened_to_text_cols.add(c_idx)
+                        if c_idx in col_unparsable:
+                            pending_text_overrides[c_idx] = col_unparsable.pop(c_idx)
+                        return None, pa.string()
+                    return None, pa.float64()
+                if pa.types.is_float64(dtype) and has_over53_n:
+                    widened_to_text_cols.add(c_idx)
+                    if c_idx in col_unparsable:
+                        pending_text_overrides[c_idx] = col_unparsable.pop(c_idx)
+                    return None, pa.string()
+
+                bad_mask_n = res_n["_nb"] & (s_nf.is_null() | is_ovf_n)
+                if int(bad_mask_n.sum()) > 0:
+                    col_map = col_unparsable.setdefault(c_idx, {})
+                    for off, raw_v in zip(
+                        bad_mask_n.arg_true().to_list(),
+                        raw_s.filter(bad_mask_n).to_list(),
+                        strict=True,
+                    ):
+                        col_map[batch_start_row + int(off)] = str(raw_v)
+                if len(col_unparsable.get(c_idx, ())) > unparsable_overlay_limit:
+                    widened_to_text_cols.add(c_idx)
+                    pending_text_overrides[c_idx] = col_unparsable.pop(c_idx)
+                    return None, pa.string()
+
+                if pa.types.is_int64(dtype):
+                    arr_ni = s_ni.to_arrow()
+                    if isinstance(arr_ni, pa.ChunkedArray):
+                        arr_ni = arr_ni.combine_chunks()
+                    return arr_ni.cast(pa.int64()), pa.int64()
+                cleaned_nf = (
+                    pl.DataFrame({"_f": s_nf, "_ovf": is_ovf_n})
+                    .select(pl.when(pl.col("_ovf")).then(None).otherwise(pl.col("_f")).alias("_f"))
+                    ["_f"]
+                )
+                arr_nf = cleaned_nf.to_arrow()
+                if isinstance(arr_nf, pa.ChunkedArray):
+                    arr_nf = arr_nf.combine_chunks()
+                return arr_nf.cast(pa.float64()), pa.float64()
 
             if col_override == "integer":
                 parsed_i: list[int | None] = [parse_int_scalar(v) for v in col_vals]
@@ -2161,6 +2662,7 @@ def import_row_iterator_to_ipc(
             cancel.raise_if_cancelled()
 
         batch_start_row = total_rows
+        batch_len = len(batch_rows)
         pending_text_overrides: dict[int, dict[int, str]] = {}
 
         if group_writers is None:
@@ -2173,7 +2675,13 @@ def import_row_iterator_to_ipc(
             base_num_cols = num_cols
             physical_names = [f"c{idx}" for idx in range(num_cols)]
 
-            col_lists = _rows_to_columns(batch_rows, num_cols, trim_whitespace=cfg.trim_whitespace)
+            col_lists = _rows_to_columns(
+                batch_rows,
+                num_cols,
+                trim_whitespace=cfg.trim_whitespace,
+                short_row_fill=short_row_fill,
+            )
+            batch_rows.clear()
             if cfg.column_types:
                 for c_idx in range(num_cols):
                     d_mode = import_column_type_to_date_mode(cfg.column_types.get(c_idx, "auto"))
@@ -2186,25 +2694,24 @@ def import_row_iterator_to_ipc(
                         )
                         col_lists[c_idx] = conv.to_list()
 
-            col_types = [
-                _infer_initial_col_type(c_idx, col_vals)
-                for c_idx, col_vals in enumerate(col_lists)
-            ]
-
+            col_types = []
             arrays: list[pa.Array] = []
-            for c_idx, (col_vals, dtype) in enumerate(zip(col_lists, col_types, strict=True)):
+            for c_idx in range(num_cols):
+                col_vals = col_lists[c_idx]
+                init_dtype = _infer_initial_col_type(c_idx, col_vals)
                 arr, eff_type, _widened = _convert_with_retry(
-                    c_idx, col_vals, dtype, batch_start_row, pending_text_overrides
+                    c_idx, col_vals, init_dtype, batch_start_row, pending_text_overrides
                 )
-                col_types[c_idx] = eff_type
+                col_types.append(eff_type)
                 arrays.append(arr)
+                col_lists[c_idx] = []
 
             group_writers = _ColumnGroupWriterSet(physical_names, col_types, temp_store)
 
-            if batch_rows:
+            if batch_len > 0:
                 group_writers.write_batch(arrays)
-                written_batch_row_counts.append(len(batch_rows))
-                total_rows += len(batch_rows)
+                written_batch_row_counts.append(batch_len)
+                total_rows += batch_len
             return
 
         # Batch b >= 1: detect any overlong rows exceeding current column count (0 data loss!)
@@ -2217,7 +2724,13 @@ def import_row_iterator_to_ipc(
                 physical_names.append(f"c{new_idx}")
 
         num_cols = len(headers)
-        col_lists = _rows_to_columns(batch_rows, num_cols, trim_whitespace=cfg.trim_whitespace)
+        col_lists = _rows_to_columns(
+            batch_rows,
+            num_cols,
+            trim_whitespace=cfg.trim_whitespace,
+            short_row_fill=short_row_fill,
+        )
+        batch_rows.clear()
         if cfg.column_types:
             for c_idx in range(num_cols):
                 d_mode = import_column_type_to_date_mode(cfg.column_types.get(c_idx, "auto"))
@@ -2243,6 +2756,13 @@ def import_row_iterator_to_ipc(
                 base_needs_widening = True
                 new_base_types[idx] = effective_type
             base_arrays.append(arr)
+            # Release column list immediately unless an Int64->Float64 >53-bit re-check may need it
+            if not (
+                widened
+                and pa.types.is_int64(col_types[idx])
+                and pa.types.is_float64(effective_type)
+            ):
+                col_lists[idx] = []
 
         if base_needs_widening:
             # Guard any Int64 -> Float64 widening against previously written |v| > 2^53 IDs
@@ -2260,6 +2780,7 @@ def import_row_iterator_to_ipc(
                     base_arrays[idx], _, _ = _convert_with_retry(
                         idx, col_lists[idx], pa.string(), batch_start_row, pending_text_overrides
                     )
+                col_lists[idx] = []
             col_types[:base_num_cols] = new_base_types
             base_text_ov = {
                 k: v for k, v in pending_text_overrides.items() if k < base_num_cols
@@ -2307,6 +2828,7 @@ def import_row_iterator_to_ipc(
                 overhang_paths[c_idx] = new_oh_path
                 overhang_writers[c_idx] = new_oh_writer
                 overhang_schemas[c_idx] = new_oh_schema
+            col_lists[c_idx] = []
             overhang_writers[c_idx].write_batch(
                 pa.RecordBatch.from_arrays([arr], schema=overhang_schemas[c_idx])
             )
@@ -2318,6 +2840,7 @@ def import_row_iterator_to_ipc(
             arr, final_type, _widened = _convert_with_retry(
                 c_idx, col_lists[c_idx], init_type, batch_start_row, oh_ov_new
             )
+            col_lists[c_idx] = []
             col_types.append(final_type)
             oh_schema = pa.schema([pa.field(physical_names[c_idx], final_type)])
             oh_path = temp_store.next_path("overhang")
@@ -2334,8 +2857,8 @@ def import_row_iterator_to_ipc(
                 oh_writer.write_batch(pa.RecordBatch.from_arrays([null_arr], schema=oh_schema))
             oh_writer.write_batch(pa.RecordBatch.from_arrays([arr], schema=oh_schema))
 
-        written_batch_row_counts.append(len(batch_rows))
-        total_rows += len(batch_rows)
+        written_batch_row_counts.append(batch_len)
+        total_rows += batch_len
 
     try:
         skipped = 0
@@ -2467,9 +2990,15 @@ def import_csv_to_ipc(
     file_path = Path(cfg.path)
     total_bytes = file_path.stat().st_size
 
-    # Phase 10/14/29: Optional Gang-1 fast batched import (Polars or PyArrow streaming)
+    # Phase 10/14/29/40b: Optional Gang-1 fast batched import (Polars or PyArrow streaming)
+    eol_mismatch_cache: list[bool] = []
     fast_backend, has_quoted_newline = _choose_fast_import_backend(
-        cfg, file_path, total_bytes, memory_mode
+        cfg,
+        file_path,
+        total_bytes,
+        memory_mode,
+        cancel=cancel,
+        strict_eol_mismatch_out=eol_mismatch_cache,
     )
     if fast_backend is not None:
         suspicious_multiline_out: list[int] = []
@@ -2508,8 +3037,13 @@ def import_csv_to_ipc(
 
     progress(0, t("engine.importer.opening", name=file_path.name))
     stream_stats = RawCsvStreamStats()
+    cached_eol_mismatch = eol_mismatch_cache[0] if eol_mismatch_cache else None
     with open_raw_csv_rows(
-        cfg, cancel=cancel, progress=progress, stream_stats=stream_stats
+        cfg,
+        cancel=cancel,
+        progress=progress,
+        stream_stats=stream_stats,
+        strict_eol_mismatch=cached_eol_mismatch,
     ) as reader:
         return import_row_iterator_to_ipc(
             reader,

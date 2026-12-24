@@ -188,8 +188,11 @@ def test_read_columns_as_polars_frame_zero_copy_uses_from_arrow(
         df = read_columns_as_polars_frame(
             snap.columns, range(0, 500), eng._temp_store, overlay=None
         )
-        assert len(arrow_inputs) == 2
-        assert all(issubclass(tp, (pa.Array, pa.ChunkedArray)) for tp in arrow_inputs)
+        assert len(arrow_inputs) == 1
+        assert all(
+            issubclass(tp, (pa.Array, pa.ChunkedArray, pa.RecordBatch, pa.Table))
+            for tp in arrow_inputs
+        )
         assert df.height == 500
         assert df.get_column(snap.columns[0].col_id).sum() == sum(range(500))
 

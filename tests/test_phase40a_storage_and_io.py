@@ -417,7 +417,8 @@ def test_wide_table_group_scoped_widening_and_cancel_cleanup(tmp_path: Path) -> 
     csv_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
 
     with TempStore(temp_root=tmp_path / "tw", memory_mode="eco") as store:
-        cfg = CsvImportConfig(path=csv_path, encoding="cp1252", delimiter=";", all_as_text=False)
+        # Use cp1250 to exercise Gang-2 directly (cp1252 uses Gang-1 PyArrow streaming since 40b)
+        cfg = CsvImportConfig(path=csv_path, encoding="cp1250", delimiter=";", all_as_text=False)
         snap = importer.import_csv_to_ipc(cfg, store, batch_size=8, memory_mode="eco")
         # Groups 0 & 1 should keep base_g0_0000 and base_g1_0001; only group 2 got rewritten!
         g0 = snap.columns[0].ipc_path
