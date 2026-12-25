@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import atexit
 import gc
+import logging
 import os
 import posixpath
 import re
@@ -25,7 +26,7 @@ import time
 import uuid
 import weakref
 from collections import OrderedDict
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -34,6 +35,8 @@ import pyarrow as pa
 import pyarrow.ipc as pa_ipc
 
 from csv_editor.engine.types import MemoryMode, MemoryStatus
+
+_logger = logging.getLogger(__name__)
 
 _SESSION_DIR_RE = re.compile(r"^csv_editor_(\d+)_[0-9a-fA-F]+$")
 _MOUNT_OCTAL_RE = re.compile(r"\\([0-7]{3})")
@@ -187,6 +190,11 @@ def resolve_default_temp_root(
         except OSError:
             continue
 
+    _logger.warning(
+        "Linux temporary directory %s resides on RAM-backed tmpfs and no writable "
+        "disk fallback was available; disk spilling may consume RAM.",
+        base_tmp,
+    )
     return base_tmp
 
 
@@ -312,6 +320,10 @@ class _DiskReaderEntry:
         "closed",
         "closing",
         "evicted",
+        "deferred_close",
+        "deferred_unlink",
+        "on_deferred_closed",
+        "os_file_closed",
     )
 
     def __init__(
@@ -333,6 +345,10 @@ class _DiskReaderEntry:
         self.closed: bool = False
         self.closing: bool = False
         self.evicted: bool = False
+        self.deferred_close: bool = False
+        self.deferred_unlink: bool = False
+        self.on_deferred_closed: Callable[[_DiskReaderEntry], None] | None = None
+        self.os_file_closed: bool = False
 
     def try_acquire(self) -> bool:
         with self.ref_lock:
@@ -342,10 +358,21 @@ class _DiskReaderEntry:
             return True
 
     def release(self) -> None:
+        should_close = False
+        cb: Callable[[_DiskReaderEntry], None] | None = None
         with self.ref_lock:
             self.refcount = max(0, self.refcount - 1)
             if self.refcount == 0 and self.closing:
                 self.ref_cond.notify_all()
+                if self.deferred_close:
+                    should_close = True
+                    self.deferred_close = False
+                    cb = self.on_deferred_closed
+                    self.on_deferred_closed = None
+        if should_close:
+            self.close_os_file()
+            if cb is not None:
+                cb(self)
 
     def try_mark_evicted_if_idle(self) -> bool:
         with self.ref_lock:
@@ -356,25 +383,85 @@ class _DiskReaderEntry:
             self.evicted = True
             return True
 
-    def mark_closing_and_wait(self, timeout: float = 5.0) -> bool:
+    def mark_closing_and_wait(
+        self,
+        timeout: float = 5.0,
+        *,
+        defer_on_timeout: bool = True,
+        unlink_on_defer: bool = False,
+        on_deferred_closed: Callable[[_DiskReaderEntry], None] | None = None,
+    ) -> bool:
         with self.ref_lock:
             self.closing = True
             self.closed = True
             if self.refcount == 0:
                 return True
-            deadline = time.monotonic() + timeout
+            deadline = time.monotonic() + max(0.0, float(timeout))
             while self.refcount > 0:
                 rem = deadline - time.monotonic()
                 if rem <= 0:
+                    if defer_on_timeout:
+                        self.deferred_close = True
+                        if unlink_on_defer:
+                            self.deferred_unlink = True
+                        if on_deferred_closed is not None:
+                            self.on_deferred_closed = on_deferred_closed
                     return False
                 self.ref_cond.wait(timeout=min(0.05, rem))
             return True
 
     def close_os_file(self) -> None:
+        with self.ref_lock:
+            if self.os_file_closed:
+                return
+            self.os_file_closed = True
         if not self.os_file.closed:
             try:
                 self.os_file.close()
             except OSError:
+                pass
+
+
+class StagingScope:
+    """Transactional staging handle for `TempStore.staging_scope()`."""
+
+    def __init__(self, store: TempStore) -> None:
+        self._store = store
+        self._pinned_paths: list[Path] = []
+        self._created_paths: list[Path] = []
+        self._created_set: set[Path] = set()
+        self._committed: bool = False
+        self._rolled_back: bool = False
+
+    @property
+    def created_paths(self) -> tuple[Path, ...]:
+        return tuple(self._created_paths)
+
+    @property
+    def committed(self) -> bool:
+        return self._committed
+
+    def _record_created(self, resolved: Path) -> None:
+        if resolved not in self._created_set:
+            self._created_set.add(resolved)
+            self._created_paths.append(resolved)
+
+    def _record_pin(self, resolved: Path) -> None:
+        self._pinned_paths.append(resolved)
+
+    def mark_committed(self) -> None:
+        """Mark the operation as committed so scope exit only unpins without rolling back."""
+        self._committed = True
+
+    def rollback(self) -> None:
+        """Remove all paths created in this scope (idempotent)."""
+        if self._rolled_back or self._committed:
+            return
+        self._rolled_back = True
+        for path in list(self._created_paths):
+            try:
+                self._store.remove_file(path)
+            except Exception:  # noqa: BLE001
                 pass
 
 
@@ -496,11 +583,13 @@ class ManagedIpcWriter:
         schema: pa.Schema,
         *,
         force_disk: bool = False,
+        staging_scope: StagingScope | None = None,
     ) -> None:
         self._store = store
         self._path = resolved_path
         self._schema = schema
         self._force_disk = bool(force_disk)
+        self._staging_scope = staging_scope
         self._ram_batches: list[pa.RecordBatch] = []
         self._reserved_bytes: int = 0
         self._first_batch_rows: int | None = None
@@ -513,12 +602,9 @@ class ManagedIpcWriter:
         """Open physical LZ4 IPC file on disk, flush any buffered RAM batches, and free RAM."""
         if self._ipc_writer is not None:
             return
-        freed_bytes = self._reserved_bytes
-        if self._reserved_bytes > 0:
-            self._store._release_writer_reservation(self._reserved_bytes)  # noqa: SLF001
-            self._reserved_bytes = 0
 
         out_file = pa.OSFile(str(self._path), "wb")
+        ipc_writer: pa_ipc.RecordBatchFileWriter | None = None
         try:
             ipc_writer = pa_ipc.new_file(
                 out_file,
@@ -529,11 +615,27 @@ class ManagedIpcWriter:
                 ipc_writer.write_batch(b)
                 self._store._record_disk_write()  # noqa: SLF001
         except BaseException:
-            out_file.close()
-            self._path.unlink(missing_ok=True)
+            if ipc_writer is not None:
+                try:
+                    ipc_writer.close()
+                except (pa.ArrowException, OSError):
+                    pass
+            if not out_file.closed:
+                try:
+                    out_file.close()
+                except OSError:
+                    pass
+            try:
+                self._path.unlink(missing_ok=True)
+            except OSError:
+                pass
             raise
 
         self._ram_batches.clear()
+        freed_bytes = self._reserved_bytes
+        if freed_bytes > 0:
+            self._store._release_writer_reservation(freed_bytes)  # noqa: SLF001
+            self._reserved_bytes = 0
         if freed_bytes >= _RELEASE_UNUSED_THRESHOLD_BYTES:
             pa.default_memory_pool().release_unused()
         self._out_file = out_file
@@ -576,6 +678,7 @@ class ManagedIpcWriter:
         if self._closed or self._aborted:
             return
         self._closed = True
+        finished_writer = False
 
         try:
             if self._ipc_writer is None and (
@@ -594,7 +697,10 @@ class ManagedIpcWriter:
                 self._store._register_spilled_file(  # noqa: SLF001
                     self._path,
                     batch0_rows=self._first_batch_rows,
+                    staging_scope=self._staging_scope,
+                    finish_writer=True,
                 )
+                finished_writer = True
                 return
 
             batches_tuple = tuple(self._ram_batches)
@@ -607,9 +713,16 @@ class ManagedIpcWriter:
                 batches_tuple,
                 total_bytes,
                 batch0_rows=self._first_batch_rows,
+                staging_scope=self._staging_scope,
+                finish_writer=True,
             )
+            finished_writer = True
         finally:
-            self._store._unregister_active_writer(self._path)  # noqa: SLF001
+            if not finished_writer:
+                if self._reserved_bytes > 0:
+                    self._store._release_writer_reservation(self._reserved_bytes)  # noqa: SLF001
+                    self._reserved_bytes = 0
+                self._store._unregister_active_writer(self._path)  # noqa: SLF001
 
     def abort(self) -> None:
         """Discard uncommitted RAM batches or partial disk file on error/cancellation."""
@@ -635,9 +748,9 @@ class ManagedIpcWriter:
                     except OSError:
                         pass
                 self._out_file = None
+            self._store.remove_file(self._path)
         finally:
             self._store._unregister_active_writer(self._path)  # noqa: SLF001
-        self._store.remove_file(self._path)
 
     def __enter__(self) -> ManagedIpcWriter:
         return self
@@ -658,6 +771,8 @@ class TempStore:
         cleanup_stale: bool = True,
         memory_mode: MemoryMode = "eco",
         custom_budget_mb: int | None = None,
+        *,
+        reader_close_timeout: float = 5.0,
     ) -> None:
         base_root = resolve_default_temp_root(temp_root)
         base_root.mkdir(parents=True, exist_ok=True)
@@ -673,6 +788,8 @@ class TempStore:
 
         self._lock = threading.RLock()
         self._spill_cond = threading.Condition(self._lock)
+        self._local = threading.local()
+        self._reader_close_timeout: float = max(0.0, float(reader_close_timeout))
         self._counter = 0
         self._tracked_files: set[Path] = set()
         self._spilled_files: set[Path] = set()
@@ -680,6 +797,7 @@ class TempStore:
         self._active_writers: set[Path] = set()
         self._protected_paths: dict[Path, int] = {}
         self._pending_deletes: set[Path] = set()
+        self._deferred_close_readers: set[_DiskReaderEntry] = set()
         self._resolved_cache: dict[Path, Path] = {}
         self._resolved_aliases: dict[Path, list[Path]] = {}
         self._file_batch0_rows: dict[Path, int] = {}
@@ -959,23 +1077,208 @@ class TempStore:
         with self._lock:
             self._disk_writes += 1
 
+    def _can_remove_closed_session_dir_locked(self) -> bool:
+        return (
+            self._closed
+            and not self._active_writers
+            and not self._spilling_paths
+            and not self._deferred_close_readers
+        )
+
+    def _cleanup_closed_session_dir(self) -> None:
+        with self._lock:
+            if not self._can_remove_closed_session_dir_locked():
+                return
+            self._retry_pending_deletes_locked()
+            if self._deferred_close_readers or self._active_writers or self._spilling_paths:
+                return
+            self._pending_deletes.clear()
+        shutil.rmtree(self._session_dir, ignore_errors=True)
+
+    def _has_active_reader_for_path_locked(self, resolved: Path) -> bool:
+        if resolved in self._open_readers:
+            return True
+        return any(entry.path == resolved for entry in self._deferred_close_readers)
+
+    def _on_deferred_reader_closed(self, entry: _DiskReaderEntry) -> None:
+        """Called by `_DiskReaderEntry.release()` once the last reader exits after timeout."""
+        cleanup_dir = False
+        with self._lock:
+            self._deferred_close_readers.discard(entry)
+            resolved = entry.path
+            should_unlink = entry.deferred_unlink or (resolved in self._pending_deletes)
+            protected = (
+                resolved in self._active_writers
+                or resolved in self._protected_paths
+                or resolved in self._spilling_paths
+                or resolved in self._in_memory_files
+            )
+            if (
+                should_unlink
+                and not protected
+                and not self._has_active_reader_for_path_locked(resolved)
+                and resolved.parent == self._session_dir
+            ):
+                self._try_unlink_path_locked(resolved)
+            self._spill_cond.notify_all()
+            cleanup_dir = self._can_remove_closed_session_dir_locked()
+        if cleanup_dir:
+            self._cleanup_closed_session_dir()
+
+    def _close_reader_entry(
+        self,
+        entry: _DiskReaderEntry,
+        *,
+        unlink_on_defer: bool,
+    ) -> bool:
+        """Wait up to `_reader_close_timeout` for `entry` to go idle; defer close if still busy."""
+        with self._lock:
+            self._deferred_close_readers.add(entry)
+        closed_now = entry.mark_closing_and_wait(
+            timeout=self._reader_close_timeout,
+            defer_on_timeout=True,
+            unlink_on_defer=unlink_on_defer,
+            on_deferred_closed=self._on_deferred_reader_closed,
+        )
+        if closed_now:
+            entry.close_os_file()
+            with self._lock:
+                self._deferred_close_readers.discard(entry)
+                self._spill_cond.notify_all()
+            return True
+        return False
+
+    def _transfer_writer_to_scope_locked(
+        self,
+        resolved: Path,
+        staging_scope: StagingScope | None,
+    ) -> None:
+        """Atomically move `resolved` from `_active_writers` into `_protected_paths`."""
+        if staging_scope is not None:
+            self._protected_paths[resolved] = self._protected_paths.get(resolved, 0) + 1
+            staging_scope._record_pin(resolved)  # noqa: SLF001
+        self._active_writers.discard(resolved)
+        self._spill_cond.notify_all()
+
     def _register_spilled_file(
         self,
         resolved: Path,
         *,
         batch0_rows: int | None = None,
+        staging_scope: StagingScope | None = None,
+        finish_writer: bool = False,
     ) -> None:
+        cleanup_dir = False
         with self._lock:
-            self._spilled_files.add(resolved)
-            self._tracked_files.add(resolved)
-            self._resolved_cache[resolved] = resolved
-            if batch0_rows is not None:
-                self._file_batch0_rows[resolved] = batch0_rows
-            self._refresh_status_snapshot_locked()
+            if self._closed:
+                self._try_unlink_path_locked(resolved)
+                if finish_writer:
+                    self._active_writers.discard(resolved)
+                    self._spill_cond.notify_all()
+                cleanup_dir = self._can_remove_closed_session_dir_locked()
+            else:
+                self._spilled_files.add(resolved)
+                self._tracked_files.add(resolved)
+                self._resolved_cache[resolved] = resolved
+                if batch0_rows is not None:
+                    self._file_batch0_rows[resolved] = batch0_rows
+                if finish_writer:
+                    self._transfer_writer_to_scope_locked(resolved, staging_scope)
+                self._refresh_status_snapshot_locked()
+        if cleanup_dir:
+            self._cleanup_closed_session_dir()
 
     def _unregister_active_writer(self, resolved: Path) -> None:
+        cleanup_dir = False
         with self._lock:
             self._active_writers.discard(resolved)
+            self._spill_cond.notify_all()
+            cleanup_dir = self._can_remove_closed_session_dir_locked()
+        if cleanup_dir:
+            self._cleanup_closed_session_dir()
+
+    @property
+    def has_pending_deletes(self) -> bool:
+        """Return True if any spilled disk files are awaiting deferred deletion."""
+        with self._lock:
+            return bool(self._pending_deletes)
+
+    def has_unreferenced_tracked_paths(self, referenced_paths: set[Path]) -> bool:
+        """Fast in-memory check (0 filesystem I/O) for unreferenced tracked/RAM/spilled paths."""
+        keep = {self._resolve_path(p) for p in referenced_paths}
+        with self._lock:
+            keep.update(self._active_writers)
+            keep.update(self._protected_paths.keys())
+            keep.update(self._spilling_paths)
+            for p in self._tracked_files:
+                if p not in keep:
+                    return True
+            for p in self._in_memory_files:
+                if p not in keep:
+                    return True
+            for p in self._spilled_files:
+                if p not in keep:
+                    return True
+            for p in self._open_readers:
+                if p not in keep:
+                    return True
+            for p, _idx in self._block_cache:
+                if p not in keep:
+                    return True
+            return False
+
+    def active_staging_scope(self) -> StagingScope | None:
+        """Return the current thread's innermost active `StagingScope`, or None."""
+        scopes: list[StagingScope] | None = getattr(self._local, "staging_scopes", None)
+        return scopes[-1] if scopes else None
+
+    @contextmanager
+    def staging_scope(self) -> Iterator[StagingScope]:
+        """Transactional scope: atomically pins completed writers and rolls back on failure."""
+        scope = StagingScope(self)
+        scopes: list[StagingScope] | None = getattr(self._local, "staging_scopes", None)
+        if scopes is None:
+            scopes = []
+            self._local.staging_scopes = scopes
+        scopes.append(scope)
+        exc_occurred = False
+        try:
+            yield scope
+        except BaseException:
+            exc_occurred = True
+            raise
+        finally:
+            if scopes and scopes[-1] is scope:
+                scopes.pop()
+            elif scope in scopes:
+                scopes.remove(scope)
+
+            parent_scope = scopes[-1] if scopes else None
+            if (
+                not exc_occurred
+                and not scope._committed  # noqa: SLF001
+                and not scope._rolled_back  # noqa: SLF001
+                and parent_scope is not None
+            ):
+                # Hand pins and created files over to enclosing staging scope with 0 gap
+                for p in scope._created_paths:  # noqa: SLF001
+                    parent_scope._record_created(p)  # noqa: SLF001
+                for p in scope._pinned_paths:  # noqa: SLF001
+                    parent_scope._record_pin(p)  # noqa: SLF001
+                scope._pinned_paths.clear()  # noqa: SLF001
+            else:
+                if scope._pinned_paths:  # noqa: SLF001
+                    with self._lock:
+                        for p in scope._pinned_paths:  # noqa: SLF001
+                            cur = self._protected_paths.get(p, 0) - 1
+                            if cur <= 0:
+                                self._protected_paths.pop(p, None)
+                            else:
+                                self._protected_paths[p] = cur
+                    scope._pinned_paths.clear()  # noqa: SLF001
+
+                if exc_occurred and not scope._committed:  # noqa: SLF001
+                    scope.rollback()
 
     @contextmanager
     def pin_paths(self, *paths: Path) -> Iterator[None]:
@@ -1005,10 +1308,24 @@ class TempStore:
             self._pending_deletes.add(path)
             return False
 
-    def _retry_pending_deletes_locked(self) -> None:
+    def _retry_pending_deletes_locked(self, keep: set[Path] | None = None) -> None:
         if not self._pending_deletes:
             return
         for path in list(self._pending_deletes):
+            if keep is not None and path in keep:
+                self._pending_deletes.discard(path)
+                continue
+            if (
+                path in self._active_writers
+                or path in self._protected_paths
+                or path in self._spilling_paths
+                or path in self._in_memory_files
+            ):
+                self._pending_deletes.discard(path)
+                continue
+            if self._has_active_reader_for_path_locked(path):
+                # Keep queued in `_pending_deletes` until the last reader releases
+                continue
             try:
                 path.unlink(missing_ok=True)
                 self._pending_deletes.discard(path)
@@ -1047,32 +1364,47 @@ class TempStore:
         total_bytes: int,
         *,
         batch0_rows: int | None = None,
+        staging_scope: StagingScope | None = None,
+        finish_writer: bool = False,
     ) -> None:
+        cleanup_dir = False
+        need_eco_spill = False
+        need_evict = False
+        budget = 0
         with self._lock:
             self._writer_reserved_bytes = max(0, self._writer_reserved_bytes - total_bytes)
             if self._closed:
-                return
-            eff_b0 = (
-                batch0_rows
-                if batch0_rows is not None
-                else (batches[0].num_rows if batches else 0)
-            )
-            managed = ManagedIpcReader(
-                schema=schema,
-                ram_batches=batches,
-                path=resolved,
-                batch0_rows=eff_b0,
-            )
-            self._in_memory_files[resolved] = (schema, batches, total_bytes, managed)
-            self._in_memory_files.move_to_end(resolved)
-            self._in_memory_bytes += total_bytes
-            self._tracked_files.add(resolved)
-            self._resolved_cache[resolved] = resolved
-            self._file_batch0_rows[resolved] = eff_b0
-            need_eco_spill = self._memory_mode == "eco"
-            budget = self._cache_budget_bytes
-            need_evict = self._total_used_bytes_locked > budget
-            self._refresh_status_snapshot_locked()
+                if finish_writer:
+                    self._active_writers.discard(resolved)
+                    self._spill_cond.notify_all()
+                cleanup_dir = self._can_remove_closed_session_dir_locked()
+            else:
+                eff_b0 = (
+                    batch0_rows
+                    if batch0_rows is not None
+                    else (batches[0].num_rows if batches else 0)
+                )
+                managed = ManagedIpcReader(
+                    schema=schema,
+                    ram_batches=batches,
+                    path=resolved,
+                    batch0_rows=eff_b0,
+                )
+                self._in_memory_files[resolved] = (schema, batches, total_bytes, managed)
+                self._in_memory_files.move_to_end(resolved)
+                self._in_memory_bytes += total_bytes
+                self._tracked_files.add(resolved)
+                self._resolved_cache[resolved] = resolved
+                self._file_batch0_rows[resolved] = eff_b0
+                if finish_writer:
+                    self._transfer_writer_to_scope_locked(resolved, staging_scope)
+                need_eco_spill = self._memory_mode == "eco"
+                budget = self._cache_budget_bytes
+                need_evict = self._total_used_bytes_locked > budget
+                self._refresh_status_snapshot_locked()
+        if cleanup_dir:
+            self._cleanup_closed_session_dir()
+            return
         if need_eco_spill:
             self._spill_in_memory_file(resolved)
         if need_evict:
@@ -1274,12 +1606,21 @@ class TempStore:
         written on disk (e.g. for Polars `pl.scan_ipc(...)`).
         """
         resolved = self._resolve_path(path)
+        active_scope = self.active_staging_scope()
         with self._lock:
             if self._closed:
                 raise RuntimeError("TempStore has already been closed.")
             self._tracked_files.add(resolved)
             self._active_writers.add(resolved)
-        return ManagedIpcWriter(self, resolved, schema, force_disk=force_disk)
+        if active_scope is not None:
+            active_scope._record_created(resolved)  # noqa: SLF001
+        return ManagedIpcWriter(
+            self,
+            resolved,
+            schema,
+            force_disk=force_disk,
+            staging_scope=active_scope,
+        )
 
     def ensure_on_disk(self, path: Path) -> Path:
         """Guarantee `path` is physically flushed to disk as an LZ4 Arrow IPC file."""
@@ -1567,8 +1908,7 @@ class TempStore:
         with self._lock:
             entry = self._open_readers.pop(resolved, None)
         if entry is not None:
-            entry.mark_closing_and_wait()
-            entry.close_os_file()
+            self._close_reader_entry(entry, unlink_on_defer=False)
 
     def remove_file(self, path: Path) -> None:
         """Drop any RAM batches, close any open reader, and unlink spilled disk file."""
@@ -1578,12 +1918,21 @@ class TempStore:
                 self._spill_cond.wait(timeout=0.05)
             self._evict_path_locked(resolved)
             entry = self._open_readers.pop(resolved, None)
+        closed_now = True
         if entry is not None:
-            entry.mark_closing_and_wait()
-            entry.close_os_file()
+            closed_now = self._close_reader_entry(
+                entry,
+                unlink_on_defer=(resolved.parent == self._session_dir),
+            )
         with self._lock:
-            if resolved in self._spilled_files or resolved.exists():
-                self._try_unlink_path_locked(resolved)
+            has_spilled = resolved in self._spilled_files or resolved.exists()
+            still_reading = (not closed_now) or self._has_active_reader_for_path_locked(resolved)
+            if has_spilled:
+                if still_reading:
+                    if resolved.exists():
+                        self._pending_deletes.add(resolved)
+                else:
+                    self._try_unlink_path_locked(resolved)
             self._spilled_files.discard(resolved)
             self._tracked_files.discard(resolved)
             self._evict_resolved_cache_locked(resolved)
@@ -1593,12 +1942,13 @@ class TempStore:
         """Free unreferenced RAM streams, close readers, and delete unreferenced disk files."""
         keep = {self._resolve_path(p) for p in referenced_paths}
         removed: list[Path] = []
+        to_close: list[tuple[Path, _DiskReaderEntry | None, bool, bool]] = []
 
         with self._lock:
-            self._retry_pending_deletes_locked()
             keep.update(self._active_writers)
             keep.update(self._protected_paths.keys())
             keep.update(self._spilling_paths)
+            self._retry_pending_deletes_locked(keep=keep)
 
             candidates: set[Path] = set(self._tracked_files)
             candidates.update(self._in_memory_files.keys())
@@ -1616,20 +1966,37 @@ class TempStore:
             for path in sorted(candidates):
                 if path in keep:
                     continue
+                was_spilled = path in self._spilled_files
                 was_tracked_or_on_disk = (
                     path in self._in_memory_files
-                    or path in self._spilled_files
+                    or was_spilled
                     or path.exists()
                 )
                 self._evict_path_locked(path)
                 entry = self._open_readers.pop(path, None)
-                if entry is not None:
-                    # Wait only on THIS unreferenced file's refcount (normally 0 -> instant)
-                    entry.mark_closing_and_wait()
-                    entry.close_os_file()
+                to_close.append((path, entry, was_spilled, was_tracked_or_on_disk))
+
+        closed_map: dict[Path, bool] = {}
+        for path, entry, _was_spilled, _was_tracked in to_close:
+            if entry is not None:
+                closed_map[path] = self._close_reader_entry(
+                    entry,
+                    unlink_on_defer=(path.parent == self._session_dir),
+                )
+            else:
+                closed_map[path] = True
+
+        with self._lock:
+            for path, _entry, was_spilled, was_tracked_or_on_disk in to_close:
+                closed_now = closed_map.get(path, True)
+                still_reading = (not closed_now) or self._has_active_reader_for_path_locked(path)
                 if path.parent == self._session_dir:
-                    if path in self._spilled_files or path.exists():
-                        self._try_unlink_path_locked(path)
+                    if was_spilled or path.exists():
+                        if still_reading:
+                            if path.exists():
+                                self._pending_deletes.add(path)
+                        else:
+                            self._try_unlink_path_locked(path)
                     if was_tracked_or_on_disk:
                         removed.append(path)
                 self._spilled_files.discard(path)
@@ -1652,8 +2019,12 @@ class TempStore:
             if self._closed:
                 return
             self._closed = True
-            while self._spilling_paths:
-                self._spill_cond.wait(timeout=0.05)
+            deadline = time.monotonic() + self._reader_close_timeout
+            while self._spilling_paths or self._active_writers:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                self._spill_cond.wait(timeout=min(0.05, rem))
             self._in_memory_files.clear()
             self._in_memory_bytes = 0
             self._block_cache.clear()
@@ -1663,7 +2034,6 @@ class TempStore:
             self._open_readers.clear()
             self._spilled_files.clear()
             self._tracked_files.clear()
-            self._active_writers.clear()
             self._protected_paths.clear()
             self._resolved_cache.clear()
             self._resolved_aliases.clear()
@@ -1671,17 +2041,22 @@ class TempStore:
             self._refresh_status_snapshot_locked()
 
         for entry in entries:
-            entry.mark_closing_and_wait()
-            entry.close_os_file()
+            self._close_reader_entry(
+                entry,
+                unlink_on_defer=(entry.path.parent == self._session_dir),
+            )
 
         with self._lock:
             self._retry_pending_deletes_locked()
-            self._pending_deletes.clear()
             self._restore_polars_ooc_env_locked()
+            can_remove_dir = self._can_remove_closed_session_dir_locked()
+            if can_remove_dir:
+                self._pending_deletes.clear()
 
         gc.collect()
         pa.default_memory_pool().release_unused()
-        shutil.rmtree(self._session_dir, ignore_errors=True)
+        if can_remove_dir:
+            shutil.rmtree(self._session_dir, ignore_errors=True)
 
     def __enter__(self) -> TempStore:
         return self

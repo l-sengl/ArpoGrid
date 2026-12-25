@@ -303,6 +303,19 @@ class DebouncedPageFetcher(QObject):
         self._last_target_page = None
         self._timer.stop()
 
+    def wait_for_done(self, timeout_ms: int = 5000) -> bool:
+        """Wait for all active runnables in the dedicated page-fetch thread pool."""
+        return bool(self._pool.waitForDone(timeout_ms))
+
+    def shutdown(self, timeout_ms: int = 5000) -> bool:
+        """Stop pending timers, invalidate queued fetches, and drain the fetcher thread pool."""
+        self._generation += 1
+        self._pending_pages.clear()
+        self._cached_hint = None
+        self._last_target_page = None
+        self._timer.stop()
+        return self.wait_for_done(timeout_ms=timeout_ms)
+
     def request_page(
         self,
         page_idx: int,

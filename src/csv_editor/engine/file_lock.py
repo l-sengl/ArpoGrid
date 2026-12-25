@@ -23,6 +23,7 @@ from pathlib import Path
 import psutil
 
 DEFAULT_STALE_HEARTBEAT_SECONDS: float = 300.0
+TAKEOVER_GUARD_STALE_SECONDS: float = 10.0
 MAX_LOCK_FILE_BYTES: int = 64 * 1024
 
 
@@ -49,6 +50,7 @@ class FileFingerprint:
 
     mtime_ns: int
     size_bytes: int
+    ino: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,12 +70,13 @@ def lock_path_for(csv_path: Path) -> Path:
 
 
 def capture_file_fingerprint(path: Path | None) -> FileFingerprint | None:
-    """Capture `(st_mtime_ns, st_size)` for `path`, or `None` if it does not exist."""
+    """Capture `(st_mtime_ns, st_size, st_ino)` for `path`, or `None` if it does not exist."""
     if path is None:
         return None
     try:
         st = Path(path).stat()
-        return FileFingerprint(mtime_ns=st.st_mtime_ns, size_bytes=st.st_size)
+        ino_val = int(st.st_ino) if st.st_ino and st.st_ino > 0 else None
+        return FileFingerprint(mtime_ns=st.st_mtime_ns, size_bytes=st.st_size, ino=ino_val)
     except OSError:
         return None
 
@@ -89,10 +92,20 @@ def has_external_modification(
     if current is None:
         # File was deleted or moved externally since opening
         return True
-    return (
+    if (
         current.mtime_ns != expected_fp.mtime_ns
         or current.size_bytes != expected_fp.size_bytes
-    )
+    ):
+        return True
+    if (
+        expected_fp.ino is not None
+        and expected_fp.ino > 0
+        and current.ino is not None
+        and current.ino > 0
+        and current.ino != expected_fp.ino
+    ):
+        return True
+    return False
 
 
 def _current_user() -> str:
@@ -161,6 +174,62 @@ def _read_lock_info(lock_path: Path) -> FileLockInfo | None:
             pass
 
 
+def _takeover_guard_path(lock_path: Path) -> Path:
+    """Return the short-lived exclusive guard file path used to serialize stale takeover."""
+    return lock_path.parent / f".{lock_path.name}.takeover"
+
+
+def _try_acquire_takeover_guard(
+    guard_path: Path,
+    *,
+    stale_seconds: float = TAKEOVER_GUARD_STALE_SECONDS,
+) -> bool:
+    """Atomically create an exclusive stale-takeover guard file (`O_CREAT | O_EXCL | O_NOFOLLOW`).
+
+    Recovers stale guard files older than `stale_seconds` (left behind by crashed processes).
+    """
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | _open_nofollow_flags()
+    for attempt in range(2):
+        try:
+            fd = os.open(str(guard_path), flags, 0o600)
+        except FileExistsError:
+            if attempt > 0:
+                return False
+            try:
+                st = os.lstat(guard_path)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return False
+            if not stat.S_ISREG(st.st_mode):
+                return False
+            if (time.time() - st.st_mtime) <= stale_seconds:
+                return False
+            try:
+                guard_path.unlink(missing_ok=True)
+            except OSError:
+                return False
+            continue
+        except OSError:
+            return False
+
+        try:
+            payload = f"{os.getpid()}:{time.time():.6f}\n".encode("ascii")
+            view = memoryview(payload)
+            written = 0
+            while written < len(view):
+                written += os.write(fd, view[written:])
+        except OSError:
+            pass
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return True
+    return False
+
+
 def _write_lock_file_atomic(lock_path: Path, raw: bytes) -> None:
     """Atomically write `raw` to `lock_path` via a sibling `.part` file with `O_NOFOLLOW`."""
     tmp_path = lock_path.parent / f".{lock_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.part"
@@ -178,7 +247,14 @@ def _write_lock_file_atomic(lock_path: Path, raw: bytes) -> None:
                 pass
         finally:
             os.close(fd)
-        os.replace(tmp_path, lock_path)
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, lock_path)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 4:
+                    raise
+                time.sleep(0.005 * (attempt + 1))
     except BaseException:
         try:
             tmp_path.unlink(missing_ok=True)
@@ -403,51 +479,83 @@ class DocumentLockManager:
                     local_hostname=self._hostname,
                     stale_heartbeat_seconds=stale_heartbeat_seconds,
                 ):
+                    stale_token = existing.token if existing is not None else ""
                     try:
-                        # Record stale lock identity & atomically replace instead of racy unlink
-                        stale_token = existing.token if existing is not None else ""
+                        st_before = os.lstat(lpath)
+                        stale_sig: tuple[int, int, int] | None = (
+                            st_before.st_ino,
+                            st_before.st_mtime_ns,
+                            st_before.st_size,
+                        )
+                    except OSError:
+                        stale_sig = None
+
+                    guard_path = _takeover_guard_path(lpath)
+                    if _try_acquire_takeover_guard(guard_path):
                         try:
-                            st_before = os.lstat(lpath)
-                            stale_sig: tuple[int, int, int] | None = (
-                                st_before.st_ino,
-                                st_before.st_mtime_ns,
-                                st_before.st_size,
-                            )
-                        except OSError:
-                            stale_sig = None
-
-                        now_ts = time.time()
-                        self._acquired_at = datetime.datetime.now().isoformat(timespec="seconds")
-                        self._token = uuid.uuid4().hex
-                        raw = self._serialize_payload(now_ts)
-
-                        # Re-verify the lock on disk is still the same stale lock before replacing
-                        cur_existing = _read_lock_info(lpath)
-                        cur_token = cur_existing.token if cur_existing is not None else ""
-                        if stale_token and cur_token != stale_token:
-                            self._token = ""
-                            continue
-                        if stale_sig is not None:
+                            # Re-verify under exclusive guard that lock still matches stale state
                             try:
                                 st_now = os.lstat(lpath)
-                                if (st_now.st_ino, st_now.st_mtime_ns, st_now.st_size) != stale_sig:
+                            except FileNotFoundError:
+                                # Stale lock disappeared while acquiring guard -> create fresh lock
+                                try:
+                                    self._try_create_exclusive(lpath)
+                                    self._lock_path = lpath
+                                    self._target_path = target
+                                    return LockAcquireResult(acquired=True, lock_path=lpath)
+                                except FileExistsError:
                                     self._token = ""
-                                    continue
+                                    existing = _read_lock_info(lpath)
+                                    st_now = None
                             except OSError:
                                 self._token = ""
-                                continue
+                                existing = _read_lock_info(lpath)
+                                st_now = None
 
-                        _write_lock_file_atomic(lpath, raw)
-                        # Verify our token won the atomic replace
-                        if self._owns_disk_lock(lpath):
-                            self._lock_path = lpath
-                            self._target_path = target
-                            return LockAcquireResult(acquired=True, lock_path=lpath)
-                        self._token = ""
+                            if st_now is not None:
+                                cur_existing = _read_lock_info(lpath)
+                                cur_token = cur_existing.token if cur_existing is not None else ""
+                                cur_sig = (st_now.st_ino, st_now.st_mtime_ns, st_now.st_size)
+                                still_same_stale = (
+                                    (not stale_token or cur_token == stale_token)
+                                    and (stale_sig is None or cur_sig == stale_sig)
+                                    and _is_lock_stale(
+                                        cur_existing,
+                                        lpath,
+                                        local_hostname=self._hostname,
+                                        stale_heartbeat_seconds=stale_heartbeat_seconds,
+                                    )
+                                )
+                                if still_same_stale:
+                                    now_ts = time.time()
+                                    self._acquired_at = datetime.datetime.now().isoformat(
+                                        timespec="seconds"
+                                    )
+                                    self._token = uuid.uuid4().hex
+                                    raw = self._serialize_payload(now_ts)
+                                    _write_lock_file_atomic(lpath, raw)
+                                    if self._owns_disk_lock(lpath):
+                                        self._lock_path = lpath
+                                        self._target_path = target
+                                        return LockAcquireResult(acquired=True, lock_path=lpath)
+                                    self._token = ""
+                                existing = _read_lock_info(lpath)
+                        except OSError:
+                            self._token = ""
+                            existing = _read_lock_info(lpath)
+                        finally:
+                            try:
+                                guard_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                    else:
+                        # Another contender owns the takeover guard; briefly let it finish writing
+                        for _ in range(10):
+                            if not guard_path.exists():
+                                break
+                            time.sleep(0.005)
                         existing = _read_lock_info(lpath)
-                    except OSError:
-                        self._token = ""
-                        existing = _read_lock_info(lpath)
+
                 return LockAcquireResult(
                     acquired=False,
                     conflict=existing
@@ -504,11 +612,16 @@ class DocumentLockManager:
             self._lock_path = None
             self._target_path = None
             self._token = ""
-            if lpath is None:
+            if lpath is None or not token:
                 return
             try:
                 info = _read_lock_info(lpath)
-                if info is None or (info.token == token and info.pid == self._pid):
+                if (
+                    info is not None
+                    and bool(info.token)
+                    and info.token == token
+                    and info.pid == self._pid
+                ):
                     lpath.unlink(missing_ok=True)
             except OSError:
                 pass

@@ -3072,95 +3072,111 @@ Aufgabe – Implementiere Teilpaket 39c (UI-, Clipboard-, OOC- & CI/Packaging-H�
 
 ---
 
-### Phase 43 (Concurrency-Härtung & gezielte TempStore-GC: Atomare Stale-Lock-Übernahme, sicheres `release()` & Edit-Commit-Effizienz, ~0,5–1 Tag)
+### Phase 43 (Storage-, Lock-, GC- & Concurrency-Lifecycle-Härtung: Atomarer Stale-Lock-Takeover, Polars-OOC-Bootstrap, Atomares Staging, Import-Generation & Sicheres Schließen, ~1,5–2 Tage)
 
-> **Status:** `offen`
-> **Relevante Dateien:** `src/csv_editor/engine/file_lock.py`, `src/csv_editor/engine/csv_engine.py` *(gezielt `_iter_live_snapshots`, `_gc_temp_store`, `_try_pin_snapshot_with_formulas`, `_check_commit_locked`, `_push_snapshot`, `clear_history`)*, `src/csv_editor/engine/temp_store.py` *(gezielt `release_unreferenced` & `_pending_deletes`)*, `src/csv_editor/engine/exporter.py` *(nur `has_external_modification`-Aufrufstelle gezielt prüfen)*. *(Andere Dateien nur bei konkretem Bedarf z. B. Pflicht-Caller-Grep lesen; bestehende öffentliche Signaturen in `types.py`/`csv_engine.py` nicht brechen; `engine/` bleibt 100 % `PySide6`-frei!)*
+> **Status:** `abgeschlossen`
+> **Relevante Dateien:** `src/csv_editor/engine/file_lock.py`, `src/csv_editor/engine/_polars_bootstrap.py` *(neu: reines Stdlib-Modul ohne `polars`/`pyarrow`/`PySide6`-Import für Pre-Import-Env-Konfiguration)*, `src/csv_editor/main.py` *(früher Polars-OOC-Bootstrap vor erstem `import polars`)*, `src/csv_editor/engine/temp_store.py` *(gezielt `ManagedIpcWriter._switch_to_disk_spill`/`close`, `resolve_default_temp_root`, `_configure_polars_ooc_env_locked`, `_DiskReaderEntry.mark_closing_and_wait`/`release`, `close_reader`, `remove_file`, `pin_paths`/Staging-Scope, `_retry_pending_deletes_locked`, `release_unreferenced`, `_pending_deletes`, `close_all`)*, `src/csv_editor/engine/csv_engine.py` *(gezielt `_iter_live_snapshots`, `_gc_temp_store`, `_try_pin_snapshot_with_formulas`, `_check_commit_locked`, `_push_snapshot`, `clear_history`, `load_csv`, `load_csv_repaired`, `_reset_document_state_locked`, `close`, Operations-Aufrufer für Staging-Scope)*, `src/csv_editor/engine/operations.py` *(Aufrufer mehrstufiger Writer-Operationen gezielt prüfen)*, `src/csv_editor/engine/exporter.py` *(nur `has_external_modification`-Aufrufstelle gezielt prüfen)*, `src/csv_editor/ui/main_window.py` *(gezielt `_run_background_task`, `closeEvent`, `_complete_language_restart`)*, `src/csv_editor/ui/workers.py` *(gezielt `DebouncedPageFetcher` Shutdown/Drain & `TaskWorker`)*, `src/csv_editor/ui/table_model.py` *(gezielt Shutdown-/Drain-Hook für `DebouncedPageFetcher`)*. *(Andere Dateien nur bei konkretem Bedarf z. B. Pflicht-Caller-Grep lesen; bestehende öffentliche Signaturen in `types.py`/`csv_engine.py` nicht brechen; `engine/` bleibt 100 % `PySide6`-frei, `ui/` bleibt 100 % `pyarrow`-frei!)*
 
-* **Architektur-Hinweis (bewusste Abgrenzung):**
-  * **Kein Dateiinhalt-Hash beim Speichern:** `FileFingerprint` darf für 5-GB-Dateien (und langsame SMB-/WorkSpaces-Laufwerke) **keinen** vollständigen Content-Hash berechnen. Eine optionale Härtung nutzt ausschließlich kostenlose `stat()`-Metadaten (0 Extra-Disk-Reads).
-  * **`read_columns_for_physical_ids()` nicht blind umschreiben:** Der allgemeine Python-Scatter-Pfad in `exporter.py` bedient primär 1.024-Zeilen-Viewport-Seiten und den Fallback-Export (nicht den schnellen Polars-UTF-8-Export) und wird ohne vorherigen reproduzierbaren Benchmark nicht auf NumPy-Object-Arrays umgebaut.
+* **Architektur-Leitplanken (bewusste Abgrenzungen):**
+  * **Kein Dateiinhalt-Hash beim Speichern:** `FileFingerprint` darf für 5-GB-Dateien (und langsame SMB-/WorkSpaces-Laufwerke) **keinen** vollständigen Content-Hash berechnen; optionale Härtung nutzt ausschließlich kostenlose `stat()`-Metadaten (0 Extra-Disk-Reads).
+  * **Polars-2.2-Realität (`OnceLock`):** Polars 2.2.0 besitzt kein `pl.Config.set_memory_budget()` und friert `POLARS_TEMP_DIR`, `POLARS_OOC_SPILL_DIR` sowie `POLARS_OOC_MEMORY_BUDGET_MB` einmalig beim ersten `import polars` ein. Das Setzen erfolgt daher zwingend vor dem ersten `import polars` (Live-Profilwechsel im laufenden Prozess greifen weiterhin sofort über `TempStore` und die eigenen Eco-`run_merge`/Hash-Partition-Pfade).
+  * **Commit als atomare Abbruchgrenze:** Vor dem Commit (inkl. `_reset_document_state_locked()` bei Imports) ist eine Operation sauber abbrechbar; nach erfolgtem Commit gilt sie deterministisch als erfolgreich abgeschlossen (`TaskWorker` darf einen bereits committeten Zustand nicht nachträglich als `cancelled` verwerfen).
+  * **Deadlock-freies Deferred-Close statt hartem Fremd-Close:** Bei `TempStore` darf ein abgelaufenes `mark_closing_and_wait()`-Timeout an **keiner** Stelle (`close_reader`, `remove_file`, `release_unreferenced`, `close_all`) ein noch aktives `pa.OSFile`-Handle unter einem laufenden Leser schließen oder löschen; stattdessen schließt das letzte `entry.release()` das Handle deterministisch bei `refcount == 0` und überlässt ausstehende Löschungen `_pending_deletes`.
 
 * **Aufgaben:**
-  1. **Atomare Stale-Lock-Übernahme ohne TOCTOU-Race (`src/csv_editor/engine/file_lock.py`):**
-     * In `DocumentLockManager._acquire_locked()` die Stale-Lock-Übernahme so absichern, dass zwei gleichzeitig konkurrierende Prozesse niemals beide `acquired=True` erhalten können.
-     * Übernahme über eine kurzlebige, exklusive Guard-Datei (`O_CREAT | O_EXCL | O_NOFOLLOW`, z. B. `.<lockname>.takeover`) serialisieren:
-       * Nur der eine Prozess, der die Guard-Datei exklusiv anlegen kann, darf das veraltete Haupt-Lock übernehmen.
-       * **Nach** Erwerb der Guard-Datei nochmals verifizieren, dass das Haupt-Lock auf Disk noch exakt der zuvor erkannte veraltete Zustand ist (`token`/`lstat`), bevor per `_write_lock_file_atomic()` ersetzt wird (verhindert Überschreiben eines zwischenzeitlich regulär per `O_CREAT | O_EXCL` angelegten frischen Locks).
-       * Guard-Datei im `finally`-Block deterministisch per `unlink(missing_ok=True)` aufräumen; für nach einem Prozessabsturz verwaiste Guard-Dateien ein kurzes Stale-Timeout (z. B. `> 10 s`) vorsehen.
-       * Verlierer im Takeover-Rennen liefern sauber `acquired=False` mit dem aktuellen `FileLockInfo`-Konflikt zurück.
-  2. **Sichere Lock-Freigabe ohne Löschen fremder/unlesbarer Lockfiles (`src/csv_editor/engine/file_lock.py`):**
-     * In `DocumentLockManager.release()` die gefährliche Bedingung `if info is None or (info.token == token and info.pid == self._pid):` strikt auf **eindeutigen eigenen Besitz** verengen (`if info is not None and bool(info.token) and info.token == token and info.pid == self._pid:` – Parität mit `refresh_heartbeat()`).
-     * Verhindert das versehentliche Löschen eines gerade im Aufbau befindlichen (`_try_create_exclusive()`) oder unter Windows kurzzeitig gesperrten fremden Lockfiles. Dauerhaft beschädigte Lockfiles werden weiterhin nach 5 s automatisch durch `_is_lock_stale()` bereinigt.
-  3. **Kostenlose Metadaten-Härtung für `FileFingerprint` (`src/csv_editor/engine/file_lock.py`):**
-     * Optional `st_ino` (auf POSIX zuverlässig bei atomarem `os.replace()` fremder Programme) als abwärtskompatibles Feld mit Default (`ino: int | None = None`) in `FileFingerprint` ergänzen und in `has_external_modification()` nur vergleichen, wenn beide Seiten eine gültige, stabile Inode-ID liefern (plattform-/SMB-sicher, 0 Extra-I/O, bestehende Konstruktoraufrufe `FileFingerprint(mtime_ns=..., size_bytes=...)` bleiben 100 % kompatibel).
-  4. **Gezielte TempStore-GC statt pauschaler Disk-Iteration bei jedem Einzel-Edit (`src/csv_editor/engine/csv_engine.py`, `src/csv_editor/engine/temp_store.py`):**
-     * `CsvEngine._push_snapshot()` führt `self._gc_temp_store()` (und damit `TempStore.release_unreferenced()` inkl. `_session_dir.iterdir()` unter Lock) nur dann aus, wenn tatsächlich etwas bereinigt werden könnte:
-       * Redo-Stack war nicht leer und wurde verworfen, **oder**
-       * Undo-Stack ist über `MAX_UNDO_STEPS` übergelaufen, **oder**
-       * Undo ist deaktiviert (`not self._enable_undo`) und der vorherige Snapshot wird verworfen, **oder**
-       * ein verzögerter GC-Bedarf steht aus (`_gc_needed`-Flag, z. B. weil ein Snapshot aus `_pinned_snapshots` erst im `finally` von `_try_pin_snapshot_with_formulas()` freigegeben wurde, nachdem er nicht mehr in Current/Undo/Redo war), **oder**
-       * in `TempStore` stehen `_pending_deletes` an oder es gibt neue/unreferenzierte getrackte Pfade (schneller O(1)/In-Memory-Check ohne `iterdir()`).
-     * Bei reinen Overlay-Edits (`set_cells` mit aktiviertem Undo, leerem Redo-Stack und freiem Undo-Budget) entfallen `iterdir()` und unnötiger `TempStore`-Lock-Durchlauf vollständig.
-     * `clear_history()`, `_reset_document_state_locked()` sowie Cancel-/Conflict-Pfade in `_check_commit_locked()` rufen weiterhin deterministisch `_gc_temp_store()` auf.
+  1. **Atomare Stale-Lock-Übernahme, sicheres `release()` & `st_ino`-Fingerprint (`file_lock.py`):**
+     * In `DocumentLockManager._acquire_locked()` die Stale-Lock-Übernahme über eine kurzlebige, exklusive Guard-Datei (`O_CREAT | O_EXCL | O_NOFOLLOW`, z. B. `.<lockname>.takeover`) serialisieren; **nach** Erwerb der Guard-Datei nochmals verifizieren, dass das Haupt-Lock auf Disk noch exakt dem zuvor erkannten veralteten Zustand (`token`/`lstat`) entspricht, bevor ersetzt wird; Guard-Datei im `finally` per `unlink(missing_ok=True)` aufräumen (Stale-Timeout `> 10 s` für abgestürzte Guard-Dateien); Verlierer liefern sauber `acquired=False` mit aktuellem `FileLockInfo`.
+     * In `DocumentLockManager.release()` strikt auf eindeutigen eigenen Besitz prüfen (`info is not None and bool(info.token) and info.token == token and info.pid == self._pid`, Parität zu `refresh_heartbeat()`) — niemals fremde/unlesbare Lockfiles löschen.
+     * Optionales `ino: int | None = None` in `FileFingerprint` ergänzen und in `has_external_modification()` nur bei gültigen, stabilen Inodes auf beiden Seiten vergleichen (0 Extra-I/O, 100 % abwärtskompatibel).
+  2. **Korrekte Writer-RAM-Reservierung während Spill, Polars-2.2-Pre-Import-Bootstrap & Linux-`tmpfs`-Warnung (`temp_store.py`, `_polars_bootstrap.py`, `main.py`):**
+     * In `ManagedIpcWriter._switch_to_disk_spill()` die gespeicherten RAM-Batches erst vollständig auf Disk schreiben und `self._ram_batches.clear()` ausführen, **bevor** `_release_writer_reservation(freed_bytes)` aufgerufen und `self._reserved_bytes = 0` gesetzt wird (bei Fehler bleibt `_reserved_bytes` bis `abort()` erhalten).
+     * Reines Stdlib-Bootstrap-Modul `_polars_bootstrap.py` (ohne `polars`/`pyarrow`/`PySide6`-Import!) anlegen und frühzeitig in `main.py` (sowie `csv_editor/__init__.py` via `os.environ.setdefault(...)`) **vor** dem ersten `import polars` aufrufen: ermittelt das reale Disk-Temp-Verzeichnis, liest das gespeicherte Memory-Profil aus `user_config.json` (Fallback `"auto"`) und setzt `POLARS_TEMP_DIR`, `POLARS_OOC_SPILL_DIR` (Prozess-Spill-Verzeichnis mit `atexit`-Cleanup) sowie `POLARS_OOC_MEMORY_BUDGET_MB` (Eco z. B. `64–128 MB`).
+     * In `resolve_default_temp_root()`: Wenn unter Linux nur ein `tmpfs`-Fallback übrig bleibt, nicht abbrechen, sondern eine eindeutige `logging.warning(...)`-Meldung ausgeben.
+  3. **Gezielte TempStore-GC, atomares Writer-to-Commit-Staging & Multi-File-Rollback (`temp_store.py`, `csv_engine.py`, `operations.py`):**
+     * Transaktionalen Context-Manager `TempStore.staging_scope()` einführen: Jeder im Scope abgeschlossene `ManagedIpcWriter.close()` überführt seinen Pfad **unter demselben `TempStore._lock`** atomar aus `_active_writers` in `_protected_paths` (0-Mikrosekunden-Lücke vor Commit). Erst **nach** erfolgreichem `_push_snapshot()` / `_reset_document_state_locked()` wird der Pin gelöst; bei Exception / `OperationCancelledError` / `ConcurrentModificationError` entfernt der Scope deterministisch alle für diese Operation erzeugten Dateien (inkl. fertiger Zwischendateien mehrstufiger Operationen). Zentrale Commit-Pfade in `CsvEngine` über `staging_scope()` absichern.
+     * `CsvEngine._push_snapshot()` führt `self._gc_temp_store()` (und `release_unreferenced()` inkl. `_session_dir.iterdir()`) nur noch aus, wenn tatsächlich etwas bereinigt werden könnte (Redo verworfen, `MAX_UNDO_STEPS` überschritten, Undo aus, ausstehendes `_gc_needed`-Flag nach verspätetem Unpin, `_pending_deletes` vorhanden oder unreferenzierte getrackte Pfade im RAM). Bei gewöhnlichen Overlay-Edits entfallen `iterdir()` und unnötige GC-Durchläufe. `clear_history()`, `_reset_document_state_locked()` und Cancel-/Conflict-Pfade rufen weiter deterministisch `_gc_temp_store()` auf.
+  4. **Sichere `_retry_pending_deletes_locked()`-Prüfung & Reader-Lifecycle an allen 4 `mark_closing_and_wait()`-Stellen (`temp_store.py`):**
+     * In `TempStore.release_unreferenced()` zuerst das vollständige `keep`-Set (`referenced_paths` ∪ `_active_writers` ∪ `_protected_paths` ∪ `_spilling_paths`) aufbauen und erst danach `_retry_pending_deletes_locked(keep=keep)` ausführen (Pfade in `keep` werden nicht gelöscht, sondern sauber aus `_pending_deletes` entfernt; Pfade mit aktivem Reader bleiben bis zum letzten `release()` aufgeschoben).
+     * Alle 4 Aufrufer von `mark_closing_and_wait()` (`close_reader()`, `remove_file()`, `release_unreferenced()`, `close_all()`) werten den Rückgabewert stets aus: Bei `False` (Reader noch aktiv) kein Fremd-`close_os_file()` und kein sofortiges `unlink()`, sondern Deferred-Close im `_DiskReaderEntry` (letztes `entry.release()` schließt deterministisch). Konfigurierbares `reader_close_timeout` für schnelle CI-Tests vorsehen.
+  5. **Import-Generation & atomarer Pre-Reset-Cancel-Check (`csv_engine.py`):**
+     * Monoton steigende Import-Sequenz `self._import_seq` einführen (wird bei Start jedes `load_csv()` / `load_csv_repaired()` sowie bei `close()` / `new_empty_csv()` unter `self._lock` inkrementiert).
+     * Beide Import-Methoden laufen über `staging_scope()` und prüfen unmittelbar vor `_reset_document_state_locked()` **atomar unter `self._lock`** auf `not self._closing`, `cancel.raise_if_cancelled()` und `my_import_seq == self._import_seq`. Veraltete oder vor dem Reset abgebrochene Imports lassen das aktive Dokument unberührt und bereinigen sämtliche eigenen Temp-Dateien.
+  6. **Sicheres `CsvEngine.close()`, aktiver Writer-Drain & sauberer UI-Worker-Shutdown (`csv_engine.py`, `temp_store.py`, `main_window.py`, `workers.py`, `table_model.py`):**
+     * In `CsvEngine`: `self._closing`-Flag + `threading.Condition` auf `_pinned_snapshots`; `close()` setzt `self._closing = True` unter `self._lock`, wartet **außerhalb** von `self._lock` kontrolliert auf auslaufende `_pinned_snapshots` und ruft danach `self._temp_store.close_all()` auf.
+     * In `TempStore.close_all()`: Neben `_spilling_paths` und Lesern auch auf `_active_writers` per Condition warten; `_active_writers` niemals blind leeren und `self._session_dir` niemals per `shutil.rmtree()` entfernen, solange noch ein Writer aktiv schreibt oder ein Reader noch offen ist.
+     * In `MainWindow.closeEvent()` & `_complete_language_restart()`: Laufende Worker abbrechen **und** sowohl `QThreadPool.globalInstance()` als auch `DebouncedPageFetcher._pool` (über expliziten `shutdown()`/`wait_for_done()`-Hook an `VirtualCsvTableModel`/`DebouncedPageFetcher`) vollständig auslaufen lassen, bevor `self._engine.close()` läuft.
+     * In `MainWindow._run_background_task()`: Aktuelle Dokument-Generation erfassen und in `_handle_finished()` / `_handle_failed()` gegen Dokumentwechsel bzw. `_is_closing` absichern.
 
 * **Akzeptanzkriterien:**
-  1. Parallele Stale-Lock-Übernahme durch mehrere Threads/Prozesse (Stress-Test) liefert garantiert **höchstens einmal** `acquired=True`; alle übrigen Aufrufer erkennen sauber den Gewinner als Konflikt (`acquired=False`) und lassen dessen Lockfile intakt.
-  2. `DocumentLockManager.release()` löscht **niemals** ein unlesbares, leeres, halb geschriebenes oder fremdes Lockfile (`info is None` oder fremdes Token/PID).
-  3. `FileFingerprint` führt weiterhin **0 Bytes** Content-Read aus (nur `stat()`), und bestehende Aufrufer mit `(mtime_ns, size_bytes)` bleiben voll kompatibel.
-  4. Gewöhnliche aufeinanderfolgende Zell-Edits (`set_cells` ohne Redo-Verwurf / Undo-Überlauf) lösen **kein** `TempStore.release_unreferenced()` / `_session_dir.iterdir()` aus; sobald Redo verworfen wird, `MAX_UNDO_STEPS` überschritten wird, Undo deaktiviert ist, ein abgelaufener gepinnter Snapshot entpinnt wird oder `clear_history()` läuft, werden verwaiste TempStore-Dateien und Overlays/Formeln vollständig bereinigt (0 Leaks).
-  5. Keine bestehenden öffentlichen Signaturen in `types.py`/`csv_engine.py` umbenannt; `engine/` `PySide6`-frei; `uv run ruff check .`, `uv run mypy` und `uv run pytest` komplett grün.
+  1. **Locks & Fingerprint:** Paralleler Stale-Takeover liefert garantiert höchstens einmal `acquired=True`; `release()` löscht niemals fremde/unlesbare Lockfiles (`info is None`); `FileFingerprint` liest 0 Bytes Content und bleibt abwärtskompatibel.
+  2. **Spill-Reservierung, `ENOSPC` & Polars-2.2-Bootstrap:** Während `_switch_to_disk_spill()` bleibt `_reserved_bytes` bis nach `self._ram_batches.clear()` gebucht (zwei parallele Writer überschreiten Budget nicht); `ENOSPC` beim RAM-to-Disk-Spill belässt RAM-Kopie intakt; Subprozess-Test mit `POLARS_OOC_LOG_METRICS=1` beweist wirksames Polars-OOC-Budget & Spill-Verzeichnis; Linux-`tmpfs`-Fallback loggt Warnung.
+  3. **Gezielte GC & Atomares Staging:** Gewöhnliche `set_cells`-Edits lösen kein `release_unreferenced()`/`iterdir()` aus (0 Leaks bei Redo-Verwurf / `MAX_UNDO_STEPS` / Undo-Aus / verspätetem Unpin / `clear_history()`); Writer-Close → paralleler GC → Commit hinterlässt stets einen intakten Snapshot; abgebrochene mehrstufige Operationen hinterlassen 0 verwaiste Dateien.
+  4. **Pending Deletes & Reader-Timeout:** Pfade in `keep` oder mit aktivem Reader werden niemals gelöscht; ein aktiver Reader über das Timeout hinaus liest fehlerfrei zu Ende und schließt/bereinigt Handle + Datei beim letzten `release()`.
+  5. **Import-Generation & Sicherer Shutdown:** Zwei parallele Imports in umgekehrter Fertigstellungsreihenfolge lassen Dokument B aktiv und räumen A auf; Cancel vor Reset verhindert Dokumentwechsel, Cancel nach Commit belässt Zustand intakt; `close()`/`close_all()` während laufender Reader/Writer crasht nicht; `MainWindow`-Shutdown wartet auf `DebouncedPageFetcher` + Worker; veraltete `_run_background_task`-Callbacks nach Dokumentwechsel/Closing ändern keine UI.
+  6. Keine bestehenden öffentlichen Signaturen in `types.py`/`csv_engine.py` umbenannt; `engine/` `PySide6`-frei, `ui/` `pyarrow`-frei; `uv run ruff check .`, `uv run mypy` und `uv run pytest` komplett grün.
 
 * **Ziel-Tests (während Entwicklung):**
-  * `tests/test_phase43_lock_and_gc_hardening.py` *(neu anlegen: paralleler Stale-Takeover-Stresstest mit Barriere, verwaiste `.takeover`-Guard-Recovery, `release()` bei korruptem/leerem/fremdem Lockfile, `FileFingerprint`-Abwärtskompatibilität & Inode-Erkennung auf POSIX, `set_cells`-Fast-Path ohne unnötiges `release_unreferenced()`, vollständige Bereinigung bei Redo-Verwurf / `MAX_UNDO_STEPS` / Undo-Aus / verspätetem Unpin eines gepinnten Snapshots)*
+  * `tests/test_phase43_storage_and_lifecycle_hardening.py` *(neu anlegen: paralleler Stale-Takeover + `.takeover`-Recovery, `release()` bei korruptem/fremdem Lockfile, `FileFingerprint`-Inode, `_switch_to_disk_spill()`-Reservierungs-Invariante + 2 parallele Writer, `ENOSPC`-Spill-Fehler belässt RAM-Kopie intakt, Subprozess-Nachweis Polars-2.2-OOC-Pre-Import-Bootstrap, Linux-`tmpfs`-Warnlog, `set_cells`-Fast-Path ohne `release_unreferenced()` + 0-Leak-GC-Fälle, Writer-Close → paralleler GC → Commit via Barriere, `_pending_deletes` + erneute Referenzierung, aktiver Reader über Timeout hinaus bei `remove_file()`/`release_unreferenced()`/`close_all()`, zwei parallele Imports in umgekehrter Reihenfolge, Cancel unmittelbar vor vs. nach Commit/Import-Reset, `close()`/`close_all()` bei aktivem Reader und Writer, Abbruch mehrstufiger Operation → 0 verwaiste Dateien, GUI-Generation-Guard in `_run_background_task` & `DebouncedPageFetcher`-Drain beim Schließen)*
   * `tests/test_concurrent_access.py`
   * `tests/test_phase39_security_and_integrity.py`
   * `tests/test_engine_editoops_undo.py`
   * `tests/test_engine_invariants.py`
   * `tests/test_adaptive_cache.py`
+  * `tests/test_memory_and_scale.py`
+  * `tests/test_phase40e_ui_and_responsiveness.py`
 * **Abschluss-Check (am Ende von Phase 43):** `uv run ruff check .`, `uv run mypy`, volle Suite `uv run pytest`, danach Status von Phase 43 auf `abgeschlossen` setzen.
 
 ---
 
-### Phase 44 (UI-Responsiveness & Windows-Qt-Timer-Hygiene: 20-ms-`PreciseTimer`-Eliminierung, Dialog-Lifecycle & Worker-Byte-Schätzung, ~0,5–1 Tag)
+### Phase 44 (Daten-, Export-, Datums-, Rezept- & CLI-Korrektheit: `base_row_idx`-Monotonie, Export-Robustheit, Zeitzonen-Parität & strikte Rezept-/CLI-Härtung, ~1–1,5 Tage)
 
 > **Status:** `offen`
-> **Relevante Dateien:** `src/csv_editor/ui/dialogs/import_wizard.py` *(gezielt `_rebuild_column_dropdowns` & Popup-Breite)*, `src/csv_editor/ui/dialogs/jagged_repair_dialog.py` *(gezielt `QComboBox`-Erzeugung in `rules_table`)*, `src/csv_editor/ui/workers.py`, `src/csv_editor/ui/table_model.py` *(gezielt `_estimate_col_values_bytes`, `_store_page`, `_on_page_loaded`, `debounce_ms`)*, `src/csv_editor/ui/main_window.py` *(nur modale `Dialog(...)`-Aufrufstellen per Symbolsuche gezielt prüfen)*. *(Andere Dateien nur bei konkretem Bedarf z. B. Pflicht-Caller-Grep lesen; `ui/` bleibt `pyarrow`-frei; keine neuen hartcodierten sichtbaren Strings!)*
+> **Relevante Dateien:** `src/csv_editor/engine/_editing.py` *(gezielt `insert_rows_op`, `delete_visual_rows_op`)*, `src/csv_editor/engine/_arrow_utils.py` *(gezielt `insert_into_view_row_ids_with_base_idx`, `find_visual_row_for_unfiltered_row_from_snapshot`, `materialize_phantom_grid`)*, `src/csv_editor/engine/exporter.py` *(gezielt `csv.Error` bei `quote_char=None` & Post-`os.replace()`-Commit/`_fsync_directory_posix`)*, `src/csv_editor/engine/dates.py` *(gezielt `apply_tz_utc_normalization` als nicht-private Hilfsfunktion exportieren)*, `src/csv_editor/engine/_formula_dates.py` *(gezielt `build_parse_calc_date_expr`)*, `src/csv_editor/engine/recipe.py` *(gezielt `RecipeStep.from_dict`, `Recipe`, `Recipe.validate`, `RecipeRunner`)*, `src/csv_editor/ui/dialogs/recipe_panel.py` *(gezielt `_build_cli_command`, `_on_save_template`)*, `src/csv_editor/main.py` *(gezielt `_run_headless_cli`)*, `src/csv_editor/locales/de.json`, `src/csv_editor/locales/en.json` *(1:1 neue Keys für `quote_char=None`-Exportfehler, Save-Fehlerdialog, CLI-Abbruch & Validierungsfehler)*. *(Andere Dateien nur bei konkretem Bedarf z. B. Pflicht-Caller-Grep lesen; bestehende öffentliche Signaturen in `types.py`/`csv_engine.py` nicht brechen; `engine/` bleibt 100 % `PySide6`-frei, `ui/` bleibt 100 % `pyarrow`-frei!)*
 
-* **Hintergrund (reproduzierte Windows-Qt-6.12-Ursache):**
-  * Qt 6 stuft in `QEventDispatcherWin32Private::registerTimer` unter Windows **jeden** Timer mit `interval <= 20 ms` (selbst `Qt.TimerType.CoarseTimer`) automatisch als WinMM-`PreciseTimer` (`timeSetEvent`, hartes Limit von **16 gleichzeitigen Timern pro Prozess**) ein.
-  * In `ImportWizardDialog._rebuild_column_dropdowns()` lösen `combo.setSizeAdjustPolicy(...)` und `combo.setMinimumContentsLength(6)` pro Spalte jeweils `QComboBoxPrivate::adjustComboBoxSize()` mit exakt **20 ms** aus — bei 40 Spalten führt das reproduzierbar sofort zu 48× `Failed to create a precise timer with interval 20 ms, downgrading to a coarse one...`. Gleiches Risiko besteht in `JaggedRepairDialog` (2 `QComboBox`es pro Spalte).
-  * Zusätzlich belegt `DebouncedPageFetcher` mit `debounce_ms = 15` (`<= 20`) beim Scrollen unnötig einen WinMM-`PreciseTimer`-Slot, und modale Dialoge mit `parent=self` werden nach `.exec()` in `MainWindow` bislang nicht per `deleteLater()` freigegeben.
+* **Architektur-Leitplanken (bewusste Korrekturen gegenüber statischen Audit-Vorschlägen):**
+  * **Starke `base_row_idx`-Monotonie statt Verzicht auf Binärsuche:** Im gefilterten, unsortierten Modus bleibt `base_row_idx` stets **streng monoton steigend** und **exakt gleich** dem 0-basierten Index in `base_row_ids_path` (erhält `O(log N)`-`Ctrl+G` auf 10M Zeilen und Calc-Einfügeposition nach Aufheben des Filters).
+  * **Kein blindes Umschreiben von `read_columns_for_physical_ids()` und kein `ISBLANK`/`COUNTA`-Bruch für CSVs:** `ISBLANK`/`COUNTA` behandeln für CSV-Kompatibilität bewusst `None` und `""` einheitlich als leer; `exporter.py` führt kein Backslash-Escaping bei `quote_char=None` ein (würde Windows-Pfade beschädigen).
 
 * **Aufgaben:**
-  1. **Eliminierung der `20 ms`-`PreciseTimer`-Kaskade in `ImportWizardDialog` & `JaggedRepairDialog` (`import_wizard.py`, `jagged_repair_dialog.py`):**
-     * In `ImportWizardDialog._rebuild_column_dropdowns()` die pro-Spalte-`QComboBox`-Erzeugung (z. B. kleine Hilfs-Subklasse mit lazy `showPopup()`-Breite und ohne unnötige `adjustComboBoxSize()`-20-ms-Timer-Flut bei Massenerzeugung bzw. nur sichtbare/lazy initialisierte Dropdowns) so umbauen, dass beim Öffnen und Aktualisieren von CSVs mit **40–200 Spalten** **0** `registerTimer`-/`precise timer`-Warnungen von Qt ausgegeben werden, während `column_type_combo_for(col_idx)` und die bestehende UX/Popup-Breite (`>= 220 px`) 100 % erhalten bleiben.
-     * `JaggedRepairDialog` (2 `QComboBox`es je Spalte) analog absichern, sodass auch bei 30+ Spalten keine `20 ms`-`PreciseTimer`-Warnungen entstehen.
-  2. **Scroll-Debouncer aus dem Windows-16-Timer-Limit lösen (`workers.py`, `table_model.py`):**
-     * Standard-`debounce_ms` in `DebouncedPageFetcher` und `VirtualCsvTableModel` von `15` ms auf **`21` ms** anheben und explizit `self._timer.setTimerType(Qt.TimerType.CoarseTimer)` setzen (oberhalb der Qt-20-ms-Schwelle → nutzt regulären Windows-`SetTimer`, 0 WinMM-`PreciseTimer`-Slots, visuell identisches 60-FPS-Scrollgefühl).
-     * Explizites `debounce_ms=0` (u. a. in synchronen Unit-Tests) bleibt unverändert sofort-dispatchend.
-  3. **Deterministisches Dialog-Cleanup (`deleteLater()`) in `MainWindow` (`main_window.py`):**
-     * Alle kurzlebigen modalen Dialoge in `MainWindow` (`ImportWizardDialog`, `SettingsDialog`, `JaggedRepairDialog`, `CollapseOverlongDialog`, `ExportDialog`, `AutoFilterDialog`, `SortDialog`, `DeduplicateDialog`, `TextTransformDialog`, `TextToColumnsDialog`, `DeleteEveryNthDialog`, `MojibakeRepairDialog`, `ColumnTypeDialog`, `DateFormatDialog`, `PythonCalcDialog`, `RecipePanelDialog`, `ProgressDialog`), die mit `parent=self` erzeugt werden, nach Abschluss sauber per `try ... finally: dlg.deleteLater()` freigeben (persistente/wiederverwendete Dialoge wie `self._find_dialog` bleiben bewusst unangetastet).
-  4. **PageCache-Speicherberechnung aus dem UI-Thread in `_PageFetchRunnable` verschieben (`workers.py`, `table_model.py`):**
-     * `_estimate_col_values_bytes()` (exakt dieselbe Formel!) in `_PageFetchRunnable.run()` im Hintergrundthread direkt auf den geladenen Spaltenlisten (und ggf. `row_numbers`) vorab berechnen und mit der Page-Payload an den Main-Thread übergeben (keine zusätzlichen Kopien der Zelllisten!).
-     * `VirtualCsvTableModel._store_page()` akzeptiert optionale vorberechnete `col_byte_estimates` / `row_numbers_bytes` und nutzt diese direkt für die Cache-Buchhaltung; fehlt der Parameter (z. B. bei synchronen Aufrufen wie `_apply_materialized_edit()` oder älteren Test-Payloads in `_on_page_loaded()`), greift automatisch der unveränderte Fallback `_estimate_col_values_bytes()`.
-     * Byte-Cap (`PAGE_CACHE_BYTE_CAP_ECO` / `PAGE_CACHE_BYTE_CAP_DEFAULT`) und LRU-Eviction-Verhalten bleiben bitgenau identisch.
+  1. **Fix `insert_rows_op()` & `base_row_idx`-Monotonie-Invariante (`_editing.py`, `_arrow_utils.py`):**
+     * In `insert_rows_op()` bei `is_filtered_unsorted(snapshot)`:
+       * Falls `pos == snapshot.visible_rows`: `base_pos = snapshot.total_rows`.
+       * Falls `0 <= pos < snapshot.visible_rows`: aktuellen `base_row_idx` an visueller Position `pos` in O(1) auslesen (`base_pos`).
+       * Neue Zeilen in `base_row_ids_path` exakt an **`base_pos`** einfügen (statt ans Ende `snapshot.total_rows`).
+       * `insert_into_view_row_ids_with_base_idx()` (optionaler Parameter `shift_following_base_by: int = 0`, abwärtskompatibel!) fügt `(new_ids, arange(base_pos, base_pos + count))` an `pos` ein und erhöht alle nachfolgenden `base_row_idx` im selben Stream um `+count`.
+     * Dadurch bleiben `find_visual_row_for_unfiltered_row_from_snapshot()` (`O(log N)`-`Ctrl+G`) und der `del_prefix`-Shift in `delete_visual_rows_op()` mathematisch exakt; alle weiteren Stellen, die `view_row_ids_path` mit `base_row_idx` schreiben (`jagged_repair.py`, `operations.py`, `_arrow_utils.py`), gegenprüfen.
+  2. **Export-Robustheit (`quote_char=None` & Post-`os.replace()`-Commit) (`exporter.py`, `de.json`, `en.json`):**
+     * Im CSV-Export-Fallback `csv.Error` bei `cfg.quote_char is None` sauber abfangen und als lokalisierte Meldung (`t("engine.exporter.quote_none_unrepresentable", ...)`) mit Hinweis auf Trennzeichen/Zeilenumbrüche und Quote-Zeichen ausgeben (bestehende Zieldatei bleibt dank `.part` unberührt).
+     * Nach erfolgreichem `_atomic_replace_with_retry(tmp_path, out_path)` ein `replaced = True`-Flag setzen: `tmp_path.unlink(missing_ok=True)` im `except`-Block nur bei `not replaced`, und Fehler in `_fsync_directory_posix()` nach bereits erfolgtem `os.replace()` nur als Best-Effort-Warnung loggen statt den bereits erfolgreichen Export als fehlgeschlagen zu melden.
+  3. **Zeitzonen-Parität in `_formula_dates.py` (`dates.py`, `_formula_dates.py`):**
+     * Bestehende UTC-Offset-Normalisierung in `dates.py` als nicht-private Hilfsfunktion `apply_tz_utc_normalization(dt_expr, raw_col)` bereitstellen (kein Cross-Module-Import privater `_...`-Funktionen!) und in `_formula_dates.py: build_parse_calc_date_expr()` vor dem Cast auf `pl.Date` anwenden — skalarer und vektorisierter Pfad liefern bei Tages-/Jahreswechseln (`YEAR("2024-01-01T00:30:00+02:00") == 2023`, `YEAR("2023-12-31T23:30:00-02:00") == 2024`) identische Ergebnisse.
+  4. **Strikte Rezept-Validierung, Vorabprüfung & Versions-Metadaten (`recipe.py`):**
+     * Zentrale Helper `_strict_bool(value, field_name)` (`isinstance(value, bool)`) und `_strict_int(value, field_name)` (`isinstance(value, int) and not isinstance(value, bool)`) durchgängig in `RecipeStep.from_dict()`, `Recipe.from_dict()` und `RecipeRunner` verwenden (verhindert `"false"` → `True`, `1.5` → `1`, `True` → `1`).
+     * `Recipe.validate()` ergänzen und in `RecipeRunner.run()` **vor** `load_csv()` ausführen: prüft alle Import-/Export-Parameter, Schrittarten, Filteroperatoren (`VALID_FILTER_OPERATORS`), Pflichtparameter und Typen in `< 1 ms`.
+     * Optionale, abwärtskompatible Metadaten `engine_version` (`csv_editor.__version__`) und `polars_version` (`pl.__version__`) in `Recipe` ergänzen (Default `None` beim Laden älterer Rezepte).
+  5. **Windows-CLI-Quoting, GUI-Save-Fehlerdialog & CLI-`Ctrl+C` (`recipe_panel.py`, `main.py`, `de.json`, `en.json`):**
+     * In `recipe_panel.py: _build_cli_command()` unter Windows statt PowerShell-spezifischer `'...'`-Quotes `subprocess.list2cmdline([filename])` verwenden (funktioniert in `cmd.exe` **und** PowerShell).
+     * In `recipe_panel.py: _on_save_template()` `self.build_recipe().save(path)` mit `try ... except Exception as exc:` absichern und bei I/O-/Rechtefehler einen lokalisierten `QMessageBox.warning(...)`-Dialog anzeigen (Parität zu `_on_load_template()`).
+     * In `main.py: _run_headless_cli()` einen `CancelToken` an `RecipeRunner.run()` übergeben, temporären `signal.SIGINT`-Handler setzen (`cancel.cancel()`), `OperationCancelledError` / `KeyboardInterrupt` abfangen, sauber lokalisiert auf `stderr` melden und Exit-Code `130` zurückgeben.
 
 * **Akzeptanzkriterien:**
-  1. Öffnen von `ImportWizardDialog` mit einer 40+-Spalten-CSV (und `JaggedRepairDialog` mit 30+ Spalten) unter Windows erzeugt über `qInstallMessageHandler` **0** Warnungen zu `registerTimer` / `precise timer`.
-  2. `DebouncedPageFetcher` verwendet standardmäßig `debounce_ms >= 21` und `Qt.TimerType.CoarseTimer` (0 WinMM-`PreciseTimer`-Slots beim Scrollen); Tests mit `debounce_ms=0` funktionieren unverändert.
-  3. Kurzlebige modale Dialoge in `MainWindow` werden nach Abschluss deterministisch per `deleteLater()` abgebaut (kein dauerhaftes Anwachsen versteckter Dialog-Kinder unter `MainWindow.children()`).
-  4. Bei asynchron geladenen Seiten wird `_estimate_col_values_bytes()` im Hintergrund-Worker ausgeführt und **nicht** erneut auf dem GUI-Thread in `_on_page_loaded()` / `_store_page()`; die berechneten Cache-Bytes, Byte-Cap-Eviction und LRU-Reihenfolge sind identisch zum bisherigen Verhalten.
-  5. `ui/` bleibt `pyarrow`-frei, `engine/` bleibt `PySide6`-frei; `uv run ruff check .`, `uv run mypy` und `uv run pytest` komplett grün.
+  1. **Row-ID, `base_row_idx` & Undo-Ketten:** Nach *Filtern → Einfügen (Anfang/Mitte/Ende) → `Ctrl+G`* und *Filtern → Einfügen → Löschen* ist `base_row_idx` streng monoton steigend und stimmt 1:1 mit `base_row_ids_path` überein; nach Aufheben des Filters steht die Zeile an ihrer Calc-Position. 25× Edit → 25× Undo → 25× Redo, Undo → neuer Edit → Redo leer sowie kombinierte Sequenzen (*Filtern → Sortieren → Einfügen → Filter entfernen*, *Sortieren → Löschen → Undo*, *Mehrfach Einfügen → Löschen → Filtern*, *Spalten verschieben + Formeln*) sind grün.
+  2. **Export- & Datums-Konsistenz:** `quote_char=None`-Export mit Delimiter/Newline wirft eine lokalisierte Fehlermeldung ohne Beschädigung der Zieldatei; ein Fehler in `_fsync_directory_posix()` nach erfolgreichem `os.replace()` meldet keinen fehlgeschlagenen Export; Zeitzonen-Tages-/Jahreswechsel liefern skalar und vektorisiert identische Ergebnisse (`YEAR("2024-01-01T00:30:00+02:00") == 2023`, `YEAR(TRIM(A1))`).
+  3. **Rezept- & CLI-Härtung:** `"false"` statt `false`, `1.5`/`True` statt `int` und ungültige Filteroperatoren werden deterministisch mit `ValueError` **vor** dem CSV-Import abgelehnt; GUI- und CLI-Ausführung liefern byte-identische Exporte; ältere Rezepte ohne Versions-Metadaten laden fehlerfrei; Windows-CLI-Befehl nutzt keine `'...'`-Quotes (`cmd.exe`- & PowerShell-tauglich); Save-Schreibfehler im GUI-Panel zeigt Warn-Dialog statt Absturz; CLI bricht bei `SIGINT`/`KeyboardInterrupt` sauber über `CancelToken` mit Exit-Code `130` ab.
+  4. Keine bestehenden öffentlichen Signaturen in `types.py`/`csv_engine.py` umbenannt; `engine/` `PySide6`-frei, `ui/` `pyarrow`-frei; `de.json`/`en.json` 1:1 synchron; `uv run ruff check .`, `uv run mypy` und `uv run pytest` komplett grün.
 
 * **Ziel-Tests (während Entwicklung):**
-  * `tests/test_phase44_ui_timers_and_cache_offload.py` *(neu anlegen: `qInstallMessageHandler`-Check für 0 `registerTimer`-Warnungen bei 40-Spalten-`ImportWizardDialog` & 30-Spalten-`JaggedRepairDialog`, `DebouncedPageFetcher`-TimerType `CoarseTimer` & `debounce_ms >= 21`, Dialog-`deleteLater()`-Cleanup-Check in `MainWindow`, Nachweis dass `_PageFetchRunnable` Byte-Schätzungen vorberechnet und `_store_page()` identische `_cached_bytes` ohne Main-Thread-Neuberechnung bucht inkl. Abwärtskompatibilität für Legacy-Payloads)*
-  * `tests/test_import_wizard_column_dropdowns.py`
-  * `tests/test_jagged_repair.py`
-  * `tests/test_phase34c_viewport_optimizations.py`
-  * `tests/test_phase40e_ui_and_responsiveness.py`
-  * `tests/test_ui_table_and_clipboard.py`
+  * `tests/test_phase44_data_export_and_recipe_integrity.py` *(neu anlegen: Filtern → Einfügen → `Ctrl+G`, Filtern → Einfügen → Löschen → `base_row_idx`-Verifikation gegen `base_row_ids_path`, kombinierte Operations-Sequenzen & 25× Undo/Redo-Kette, lokalisierte `quote_char=None`-Export-Fehlermeldung & Post-`os.replace()`-`_fsync_directory_posix`-Fehler, Zeitzonen-Tages-/Jahreswechsel-Parität in `_formula_dates.py`, `"false"`/`1.5`/`True` & unbekannter Filteroperator vor Import abgelehnt, deaktivierter Löschschritt, GUI-vs-CLI-Byte-Parität, Abwärtskompatibilität alter Rezepte, Windows-`_build_cli_command()`, `_on_save_template()` bei `PermissionError`, CLI `SIGINT`/`CancelToken` Exit-Code `130`)*
   * `tests/test_phase42_filtered_row_numbers.py`
+  * `tests/test_engine_editoops_undo.py`
+  * `tests/test_engine_invariants.py`
+  * `tests/test_phase40b_export_and_import.py`
+  * `tests/test_phase34e_calc_functions.py`
+  * `tests/test_dates.py`
+  * `tests/test_formulas_and_python.py`
+  * `tests/test_recipe_and_codegen.py`
+  * `tests/test_phase31_security_and_benchmark.py`
+  * `tests/test_i18n.py`
 * **Abschluss-Check (am Ende von Phase 44):** `uv run ruff check .`, `uv run mypy`, volle Suite `uv run pytest`, danach Status von Phase 44 auf `abgeschlossen` setzen.
 
 ---
@@ -3211,56 +3227,48 @@ Aufgabe – Implementiere Teilpaket 39c (UI-, Clipboard-, OOC- & CI/Packaging-H�
 
 ---
 
-### Phase 46 (Mehrstufiger Standardfilter mit `UND` / `ODER`, Filter-Stufen-Reihenfolge, „Daten“-Menüpunkt & Calc-Toolbar-Symbol, ~1–1,5 Tage)
+### Phase 46 (UI-Responsiveness, Windows-Qt-Timer-Hygiene & Mehrstufiger Standardfilter mit `UND` / `ODER`, „Daten“-Menüpunkt & Calc-Toolbar-Symbol, ~1,5 Tage)
 
 > **Status:** `offen`
-> **Relevante Dateien:** `src/csv_editor/engine/types.py` *(additiv optionale Felder auf `FilterCondition`)*, `src/csv_editor/engine/operations.py` *(gezielt `_compile_filter_plan`, `_apply_filter_plan`, `apply_filters_and_sort_op`)*, `src/csv_editor/engine/recipes.py` *(Serialisierung/Deserialisierung optionaler `stage`/`combinator`-Felder)*, `src/csv_editor/ui/dialogs/standard_filter_dialog.py` *(neu)*, `src/csv_editor/ui/main_window.py` *(gezielt Icon-Helper, Toolbar-Buttons, `data_menu`, `open_standard_filter_dialog`, `open_autofilter_dialog`, `_update_ui_state`)*, `src/csv_editor/ui/table_view.py` *(Spaltenkopf-Filter-Indikator für aktive Filter aus dem Standardfilter prüfen)*, `src/csv_editor/locales/de.json`, `src/csv_editor/locales/en.json`. *(Andere Dateien nur bei konkretem Bedarf z. B. Pflicht-Caller-Grep auf `FilterCondition` lesen; bestehende öffentliche Signaturen nicht brechen; `engine/` `PySide6`-frei, `ui/` `pyarrow`-frei!)*
+> **Relevante Dateien:** `src/csv_editor/engine/types.py` *(additiv optionale Felder auf `FilterCondition`)*, `src/csv_editor/engine/operations.py` *(gezielt `_compile_filter_plan`, `_apply_filter_plan`, `apply_filters_and_sort_op`)*, `src/csv_editor/engine/recipe.py` *(Serialisierung/Deserialisierung & `Recipe.validate()` für optionale `stage`/`combinator`-Felder)*, `src/csv_editor/ui/dialogs/import_wizard.py` *(gezielt `_rebuild_column_dropdowns` & Popup-Breite)*, `src/csv_editor/ui/dialogs/jagged_repair_dialog.py` *(gezielt `QComboBox`-Erzeugung in `rules_table`)*, `src/csv_editor/ui/dialogs/standard_filter_dialog.py` *(neu)*, `src/csv_editor/ui/workers.py`, `src/csv_editor/ui/table_model.py` *(gezielt `_estimate_col_values_bytes`, `_store_page`, `_on_page_loaded`, `debounce_ms`)*, `src/csv_editor/ui/main_window.py` *(gezielt Icon-Helper, Toolbar-Buttons, `data_menu`, `open_standard_filter_dialog`, `open_autofilter_dialog`, `_update_ui_state`, modale `Dialog(...)`-`deleteLater()`-Aufrufstellen)*, `src/csv_editor/ui/table_view.py` *(Spaltenkopf-Filter-Indikator für aktive Filter aus dem Standardfilter prüfen)*, `src/csv_editor/locales/de.json`, `src/csv_editor/locales/en.json`. *(Andere Dateien nur bei konkretem Bedarf z. B. Pflicht-Caller-Grep auf `FilterCondition` lesen; bestehende öffentliche Signaturen nicht brechen; `engine/` `PySide6`-frei, `ui/` `pyarrow`-frei!)*
 
-* **UX- & Architektur-Konzept (Stufen-Modell löst Reihenfolge UND `UND`/`ODER`-Klammerung eindeutig):**
-  * **Problem klassischer flacher Filterlisten:** Bei `"A nicht einzigartig" ODER "A leer" UND "B = DE"` ist für Nutzer oft unklar, ob `AND` stärker bindet als `OR` (`A_non_unique OR (A_empty AND B=DE)`) oder ob links-nach-rechts geklammert wird (`(A_non_unique OR A_empty) AND B=DE`) — und bei `non_unique`/`is_unique` hängt das Ergebnis zusätzlich davon ab, **welcher Filter zuerst** auf die Daten angewendet wird.
-  * **Die Lösung – Explizite „Filter-Stufen“ (Pipeline-Modell):**
-    * Ein Filter besteht aus einer geordneten Liste von **Stufen (`Stufe 1`, `Stufe 2`, …)**, die **streng nacheinander** (logisches `UND` in definierter Ausführungsreihenfolge) laufen: `Stufe 1` filtert die Gesamttabelle → `Stufe 2` filtert das Ergebnis von `Stufe 1` → usw.
-    * **Innerhalb einer Stufe** können beliebig viele Bedingungen über **`UND`** oder **`ODER`** verknüpft werden (z. B. `Stufe 1: [Land = "DE"]` ➜ `Stufe 2: [Kunden_ID nicht einzigartig ODER Kunden_ID leer]`). Jede Stufe entspricht einer sichtbaren Klammergruppe – keine versteckten Präzedenz-Fallen!
-    * **Steuerung für den Nutzer im Dialog:**
-      * Visuelle Stufen-Karten (`Stufe 1`, `Stufe 2`, …) mit **`+ Bedingung hinzufügen`** innerhalb der Stufe (mit `UND` / `ODER`-Umschalter), **`+ Neue nachfolgende Stufe`** sowie **`↑` / `↓`-Knöpfen** zum Verschieben von Stufen und Bedingungen.
-      * Oben im Dialog eine **Live-Klartext-Vorschau** der exakten Auswertungs-Pipeline (z. B. `1. (Land = "DE")  ➜  2. (Kunden_ID nicht einzigartig ODER Kunden_ID ist leer)`), damit jederzeit eindeutig sichtbar ist, wann welcher Filter nach welchem greift.
-      * **Nahtlose Brücke zum Spalten-Autofilter:** Spalten-Autofilter aus dem Tabellenkopf erscheinen im Standardfilter-Dialog automatisch als entsprechende Stufen in ihrer Setz-Reihenfolge und können dort nachträglich per `ODER` erweitert oder per `↑` / `↓` umsortiert werden.
+* **Hintergrund & Architektur-Konzept:**
+  * **Windows-Qt-6.12-Timer-Ursache (reproduziert):** Qt 6 stuft unter Windows **jeden** Timer mit `interval <= 20 ms` (selbst `CoarseTimer`) als WinMM-`PreciseTimer` (`timeSetEvent`, hartes Limit von **16 gleichzeitigen Timern pro Prozess**) ein. `QComboBox.setSizeAdjustPolicy()` + `setMinimumContentsLength()` pro Spalte in `ImportWizardDialog` / `JaggedRepairDialog` lösen 20-ms-Timer-Kaskaden aus (`48×` Warnungen bei 40 Spalten); zusätzlich belegt `DebouncedPageFetcher` mit `debounce_ms=15` einen WinMM-Slot, und modale Dialoge mit `parent=self` werden in `MainWindow` bislang nicht per `deleteLater()` freigegeben.
+  * **Stufen-Modell für den Standardfilter (löst Reihenfolge UND `UND`/`ODER`-Klammerung eindeutig):** Ein Filter besteht aus einer geordneten Liste von **Stufen (`Stufe 1`, `Stufe 2`, …)**, die **streng nacheinander** (logisches `UND` in definierter Ausführungsreihenfolge) laufen (`Stufe 1` ➜ `Stufe 2` ➜ …). **Innerhalb einer Stufe** werden beliebig viele Bedingungen über **`UND`** oder **`ODER`** verknüpft (jede Stufe = sichtbare Klammergruppe, keine versteckten Präzedenz-Fallen!). Oben im Dialog zeigt eine **Live-Klartext-Vorschau** die exakte Auswertungs-Pipeline (z. B. `1. (Land = "DE")  ➜  2. (Kunden_ID nicht einzigartig ODER Kunden_ID ist leer)`). Spalten-Autofilter erscheinen automatisch als Stufen in ihrer Setz-Reihenfolge und lassen sich per `↑`/`↓` umsortieren oder per `ODER` erweitern.
 
 * **Aufgaben:**
-  1. **Abwärtskompatibles Datenmodell & Rezepte (`types.py`, `recipes.py`):**
-     * `FilterCondition` in `src/csv_editor/engine/types.py` rein additiv um zwei optionale Felder mit rückwärtskompatiblen Defaults erweitern:
-       * `stage: int = 0` *(0-basierte Ausführungsstufe; aufsteigend ausgewertet)*
-       * `combinator: Literal["and", "or"] = "and"` *(Verknüpfung mit vorheriger Bedingung innerhalb derselben Stufe; für die erste Bedingung einer Stufe ohne Wirkung)*
-     * Bestehende `FilterCondition(col_id=..., op=..., ...)`-Aufrufe sowie alte `.csvrecipe.json`-Dateien ohne `stage`/`combinator` bleiben 100 % kompatibel (`stage=0`, `combinator="and"`).
-     * `recipes.py` speichert und lädt `stage` und `combinator` sauber (Default-Werte bei alten Rezepten).
-  2. **Vektorisierte & Out-of-Core-sichere Stufen-Engine (`operations.py`):**
+  1. **Windows-20-ms-`PreciseTimer`-Eliminierung, Scroll-Debouncer, Dialog-Cleanup & PageCache-Offload (`import_wizard.py`, `jagged_repair_dialog.py`, `workers.py`, `table_model.py`, `main_window.py`):**
+     * In `ImportWizardDialog._rebuild_column_dropdowns()` und `JaggedRepairDialog` die Massen-`QComboBox`-Erzeugung (z. B. gemeinsame kleine Hilfs-Subklasse mit lazy `showPopup()`-Breite ohne `adjustComboBoxSize()`-20-ms-Timer-Flut — auch direkt im neuen `StandardFilterDialog` wiederverwendbar!) so umbauen, dass bei **40–200 Spalten** **0** `registerTimer`-/`precise timer`-Warnungen entstehen, während `column_type_combo_for(col_idx)` und Popup-Breite (`>= 220 px`) 100 % erhalten bleiben.
+     * Standard-`debounce_ms` in `DebouncedPageFetcher` und `VirtualCsvTableModel` von `15` ms auf **`21` ms** mit explizitem `Qt.TimerType.CoarseTimer` anheben (explizites `debounce_ms=0` für synchrone Unit-Tests unverändert sofort-dispatchend).
+     * Alle kurzlebigen modalen Dialoge in `MainWindow` (inkl. dem neuen `StandardFilterDialog`), die mit `parent=self` erzeugt werden, nach Abschluss sauber per `try ... finally: dlg.deleteLater()` freigeben (persistente Dialoge wie `self._find_dialog` bleiben unangetastet).
+     * `_estimate_col_values_bytes()` (exakt dieselbe Formel, keine Datenkopien!) in `_PageFetchRunnable.run()` im Hintergrundthread vorab berechnen und an `VirtualCsvTableModel._store_page()` als optionale Parameter (`col_byte_estimates` / `row_numbers_bytes`) übergeben (Fallback auf unveränderte Berechnung für synchrone Aufrufe / Legacy-Payloads; Byte-Cap & LRU-Verhalten bitgenau identisch).
+  2. **Abwärtskompatibles Mehrstufen-Filter-Modell & Rezepte (`types.py`, `recipe.py`):**
+     * `FilterCondition` in `types.py` rein additiv um zwei optionale Felder erweitern: `stage: int = 0` und `combinator: Literal["and", "or"] = "and"`.
+     * `recipe.py` speichert, lädt und validiert (via `Recipe.validate()` aus Phase 44!) `stage` (`_strict_int`, `>= 0`) und `combinator` (`"and"` / `"or"`) sauber; ältere Rezepte ohne diese Felder bleiben 100 % kompatibel (`stage=0`, `combinator="and"`).
+  3. **Vektorisierte & Out-of-Core-sichere Stufen-Engine (`operations.py`):**
      * `apply_filters_and_sort_op()` gruppiert `filters` nach aufsteigender `stage`:
-       * **Fast-Path (nur zeilenlokale Bedingungen über alle Stufen):** Alle Stufen werden als eine einzige kombinierte boolesche Polars-Expression (`stage0_mask & stage1_mask & ...`, innerhalb jeder Stufe links-nach-rechts bzw. konsistent nach `combinator` mit `&`/`|`) in **einem einzigen** 65k-Batch-Pass ausgewertet – 0 Extra-I/O!
-       * **Python-Regex-Fallback mit `ODER`:** Falls eine Stufe Python-`re`-Fallbacks enthält, jede Bedingung der Stufe als boolesche `pl.Series`-Maske auswerten und erst am Ende der Stufe per `&`/`|` verknüpfen (kein vorzeitiges `df.filter()`, damit `ODER`-Zweige korrekt erhalten bleiben).
-       * **Stufen mit `non_unique` / `is_unique`:** Die Pipeline teilt an jeder Stufe, die einen Aggregationsoperator enthält: alle vorgelagerten Stufen reduzieren zuerst den `UInt32`-Zeilenbestand; auf genau diesem Bestand berechnet die Stufe per Polars-Streaming (Out-of-Core-sicher über `TempStore`) die Duplikat-Maske und verknüpft sie innerhalb der Stufe sauber mit eventuellen `ODER`-/`UND`-Geschwisterbedingungen (z. B. `(A non_unique) | (A is_empty)`).
-       * `base_row_idx` (Phase 42 Original-Zeilennummern) und optionales Sortieren nach der letzten Stufe bleiben 100 % intakt.
-  3. **Standardfilter-Dialog (`src/csv_editor/ui/dialogs/standard_filter_dialog.py`, neu):**
-     * Neuer Dialog `StandardFilterDialog(QDialog)` mit:
-       * Live-Pipeline-Vorschauzeile (Klartext-Zusammenfassung aller Stufen & Verknüpfungen).
-       * Stufen-Container (`Stufe 1`, `Stufe 2`, …) mit Spalten-Auswahl, allen `FilterOperator`s (inkl. `non_unique`, `is_unique`, `regex`, `between`, `is_empty`, `not_empty`, …), Wert-/Wert2-Eingaben (dynamisch ein-/ausgeblendet je Operator), `case_sensitive`-Checkbox (Default `False`!), Regex-Live-Validierung wie im `AutoFilterDialog`, `UND`/`ODER`-Auswahl pro Folgezeile innerhalb einer Stufe, sowie `↑`/`↓`/Entfernen-Buttons für Bedingungen und ganze Stufen.
-       * Buttons: `+ Bedingung` (in Stufe), `+ Neue Stufe (danach)`, `Alle Filter zurücksetzen`, `Abbrechen`, `Anwenden`.
-       * Windows-Qt-Timer-Hygiene aus Phase 44 beachten (keine 20-ms-`PreciseTimer`-Kaskade beim Hinzufügen von Zeilen).
-  4. **LibreOffice-ähnliches Symbol, Toolbar-Knopf & „Daten“-Menüpunkt (`main_window.py`, `locales/*.json`):**
-     * Schlankes, theme-kompatibles Vektor-Icon via `QPainterPath` (analog den bestehenden Toolbar-Icon-Helfern in `main_window.py`): stilisiertes LibreOffice-Calc-Filtertrichter-Symbol mit kleinen Regelbalken (Normal- und Disabled-Zustand, HiDPI-scharf im hellen & dunklen Theme).
-     * Neue `QAction` `action_standard_filter` (*„Standardfilter…“* / *„Standard Filter…“*) mit eigenem Eintrag im Menü **„Daten“** (`data_menu`, direkt oberhalb von *„Alle Filter zurücksetzen“*) sowie als eigener Symbol-Button in der **Toolbar** neben den bestehenden Filter-Buttons.
-     * In `MainWindow.open_autofilter_dialog()` neue Spalten-Autofilter sauber auf die nächste freie `stage` setzen (und beim Ändern eines bestehenden Spaltenfilters konsistent halten); beim Schließen von `StandardFilterDialog` sauber `deleteLater()` aufrufen.
-     * Alle neuen Texte 1:1 synchron in `src/csv_editor/locales/de.json` und `src/csv_editor/locales/en.json` pflegen.
+       * **Fast-Path (nur zeilenlokale Bedingungen):** Alle Stufen als eine kombinierte boolesche Polars-Expression in **einem einzigen** 65k-Batch-Pass auswerten (0 Extra-I/O).
+       * **Python-Regex-Fallback mit `ODER`:** Jede Bedingung der Stufe als boolesche `pl.Series`-Maske auswerten und erst am Ende der Stufe per `&`/`|` verknüpfen (kein vorzeitiges `df.filter()`).
+       * **Stufen mit `non_unique` / `is_unique`:** Pipeline an jeder Aggregations-Stufe teilen; vorgelagerte Stufen reduzieren zuerst den `UInt32`-Zeilenbestand; darauf berechnet die Stufe per Polars-Streaming (Out-of-Core-sicher über `TempStore`) die Duplikat-Maske und verknüpft sie innerhalb der Stufe sauber mit `ODER`/`UND`-Geschwisterbedingungen (z. B. `(A non_unique) | (A is_empty)`). `base_row_idx` und Sortierung bleiben 100 % intakt.
+  4. **Standardfilter-Dialog, LibreOffice-Toolbar-Symbol & „Daten“-Menüpunkt (`standard_filter_dialog.py`, `main_window.py`, `table_view.py`, `de.json`, `en.json`):**
+     * Neuer `StandardFilterDialog(QDialog)` mit Live-Pipeline-Vorschau, Stufen-Karten (`Stufe 1`, `Stufe 2`, …), Spalten-/Operator-Auswahl (alle `FilterOperator`s inkl. `non_unique`, `is_unique`, `regex`, `between`, …), dynamischen Wertfeldern, `case_sensitive`-Checkbox (Default `False`!), Regex-Live-Validierung, `UND`/`ODER`-Auswahl innerhalb einer Stufe sowie `↑`/`↓`/Entfernen-Buttons für Bedingungen und Stufen (`+ Bedingung`, `+ Neue Stufe (danach)`, `Alle Filter zurücksetzen`, `Abbrechen`, `Anwenden`).
+     * Schlankes, theme-kompatibles Vektor-Icon via `QPainterPath`: stilisiertes LibreOffice-Calc-Filtertrichter-Symbol mit Regelbalken (Normal/Disabled, Hell/Dunkel-Theme).
+     * Neue `QAction` `action_standard_filter` (*„Standardfilter…“* / *„Standard Filter…“*) im Menü **„Daten“** (`data_menu`, oberhalb *„Alle Filter zurücksetzen“*) sowie als eigener Symbol-Button in der **Toolbar**.
+     * In `MainWindow.open_autofilter_dialog()` neue Spalten-Autofilter auf die nächste freie `stage` setzen; alle neuen Texte 1:1 synchron in `de.json` und `en.json`.
 
 * **Akzeptanzkriterien:**
-  1. Im Menü **„Daten“** gibt es den Eintrag *„Standardfilter…“* und in der Toolbar den zugehörigen Button mit LibreOffice-ähnlichem Filtertrichter-Symbol (aktiv sobald ein Dokument geladen ist).
-  2. Komplexe mehrstufige Filter wie `Stufe 1: (B = "DE")` ➜ `Stufe 2: (A nicht einzigartig ODER A ist leer)` sowie die umgekehrte Reihenfolge `Stufe 1: (A nicht einzigartig ODER A ist leer)` ➜ `Stufe 2: (B = "DE")` liefern deterministisch die exakt erwarteten Zeilensätze.
-  3. `UND`- und `ODER`-Verknüpfungen funktionieren auch mit Python-`re`-Regex-Fallbacks, `EditOverlay`-Änderungen, `case_sensitive` (Default `False`), `base_row_ids_path` + Phase-42-Original-Zeilennummern sowie anschließender Sortierung.
-  4. Reine zeilenlokale Mehrstufen-Filter laufen weiterhin in **einem einzigen** 65k-Batch-Pass (0 Performance-Regression); Stufen mit `non_unique`/`is_unique` laufen Out-of-Core-sicher im `"eco"`-Modus.
-  5. Alte & neue `.csvrecipe.json`-Rezepte (inkl. CLI `csv-editor run`) unterstützen `stage` und `combinator` verlustfrei und abwärtskompatibel; bestehende `FilterCondition`-Signaturen bleiben 100 % kompatibel.
-  6. `de.json`/`en.json` 1:1 synchron; `engine/` `PySide6`-frei, `ui/` `pyarrow`-frei; `uv run ruff check .`, `uv run mypy` und `uv run pytest` komplett grün.
+  1. **Timer-Hygiene & UI-Responsiveness:** `ImportWizardDialog` (40+ Spalten), `JaggedRepairDialog` (30+ Spalten) und `StandardFilterDialog` erzeugen über `qInstallMessageHandler` **0** `registerTimer`-/`precise timer`-Warnungen; `DebouncedPageFetcher` nutzt `debounce_ms >= 21` + `CoarseTimer` (0 WinMM-Slots); kurzlebige Dialoge werden per `deleteLater()` freigegeben; `_estimate_col_values_bytes()` läuft im `_PageFetchRunnable` statt auf dem GUI-Thread bei bitgenau identischen Cache-Bytes/LRU.
+  2. **Standardfilter UI & Semantik:** Menü **„Daten“** und Toolbar zeigen *„Standardfilter…“* mit LibreOffice-ähnlichem Filtertrichter-Icon; `Stufe 1: (B = "DE") ➜ Stufe 2: (A non_unique ODER A is_empty)` vs. umgekehrte Reihenfolge liefern exakt die erwarteten Zeilensätze; `UND`/`ODER` funktionieren mit Python-Regex-Fallbacks, `EditOverlay`, `case_sensitive` (Default `False`), `base_row_idx` & Sortierung.
+  3. **Performance & Rezepte:** Reine zeilenlokale Mehrstufen-Filter laufen weiter in einem 65k-Batch-Pass; `non_unique`/`is_unique`-Stufen laufen Out-of-Core-sicher im `"eco"`-Modus; alte & neue `.csvrecipe.json`-Rezepte (inkl. `Recipe.validate()` & CLI) unterstützen `stage`/`combinator` abwärtskompatibel.
+  4. `de.json`/`en.json` 1:1 synchron; `engine/` `PySide6`-frei, `ui/` `pyarrow`-frei; `uv run ruff check .`, `uv run mypy` und `uv run pytest` komplett grün.
 
 * **Ziel-Tests (während Entwicklung):**
-  * `tests/test_phase46_standard_filter.py` *(neu anlegen: `OR`/`AND` innerhalb einer Stufe inkl. Python-Regex-Fallback, mehrstufige Pipeline `[B=="DE"] -> [A non_unique OR A is_empty]` vs. umgekehrte Stufenreihenfolge, `case_sensitive` Default `False` vs `True`, Eco-/OOC-Modus, Rezept-Roundtrip inkl. Abwärtskompatibilität alter Rezepte ohne `stage`/`combinator`, `StandardFilterDialog`-UI-Tests inkl. Stufen-Umsortierung `↑`/`↓` & Live-Vorschau, `MainWindow`-Menüpunkt unter „Daten“ + Toolbar-Button mit nicht-leerem `QIcon` + `deleteLater()`)*
+  * `tests/test_phase46_ui_hygiene_and_standard_filter.py` *(neu anlegen: `qInstallMessageHandler` 0 `registerTimer`-Warnungen für 40-Spalten-`ImportWizardDialog`, 30-Spalten-`JaggedRepairDialog` & `StandardFilterDialog`, `DebouncedPageFetcher` `CoarseTimer` & `debounce_ms >= 21`, Dialog-`deleteLater()`-Cleanup in `MainWindow`, `_PageFetchRunnable`-Byte-Vorabberechnung inkl. Legacy-Fallback, `OR`/`AND` innerhalb einer Stufe inkl. Python-Regex-Fallback, mehrstufige Pipeline `[B=="DE"] -> [A non_unique OR A is_empty]` vs. umgekehrte Stufenreihenfolge, `case_sensitive` Default `False` vs. `True`, Eco-/OOC-Modus, Rezept-Roundtrip & `Recipe.validate()`-Abwärtskompatibilität, `StandardFilterDialog`-UI inkl. `↑`/`↓` & Live-Vorschau, `MainWindow`-Menüpunkt unter „Daten“ + Toolbar-Button mit nicht-leerem `QIcon`)*
+  * `tests/test_import_wizard_column_dropdowns.py`
+  * `tests/test_jagged_repair.py`
+  * `tests/test_phase34c_viewport_optimizations.py`
+  * `tests/test_phase40e_ui_and_responsiveness.py`
+  * `tests/test_ui_table_and_clipboard.py`
   * `tests/test_phase45_unique_filters.py`
   * `tests/test_filter_sort_mass_ops.py`
   * `tests/test_phase27_regex_filter.py`
@@ -3268,5 +3276,46 @@ Aufgabe – Implementiere Teilpaket 39c (UI-, Clipboard-, OOC- & CI/Packaging-H�
   * `tests/test_recipe_and_codegen.py`
   * `tests/test_i18n.py`
 * **Abschluss-Check (am Ende von Phase 46):** `uv run ruff check .`, `uv run mypy`, volle Suite `uv run pytest`, danach Status von Phase 46 auf `abgeschlossen` setzen.
+
+---
+
+### Phase 47 (Reaktive Zellformel-Neuberechnung, Zyklen-Erkennung & `F9`-Recalc mit Zero-Overhead bei formelfreien Tabellen, ~1–1,5 Tage)
+
+> **Status:** `offen`
+> **Relevante Dateien:** `src/csv_editor/engine/_formula_recalc.py` *(neu: schlankes internes Modul für Abhängigkeitsanalyse, topologische Auswertung & Zyklen-Erkennung auf `cur_formulas`)*, `src/csv_editor/engine/calc_parser.py` *(gezielt AST-Referenzextraktion & Fehlercode für Zyklen)*, `src/csv_editor/engine/_editing.py` *(gezielt `set_cells_op`, `materialize_and_set_cells_op`, `clear_cells_op`, `paste_tsv_op`)*, `src/csv_editor/engine/csv_engine.py` *(optionale Fassaden-Methode `recalculate_formulas(...)` für `F9`, Integration in Edit-Commits)*, `src/csv_editor/ui/main_window.py` *(gezielt `F9`-Shortcut & Menüeintrag „Formeln neu berechnen“ im Daten-/Bearbeiten-Menü)*, `src/csv_editor/locales/de.json`, `src/csv_editor/locales/en.json` *(1:1 neue Keys für `F9`-Recalc & Zyklen-Fehlerdetail)*. *(Andere Dateien nur bei konkretem Bedarf lesen; bestehende öffentliche Signaturen in `types.py`/`csv_engine.py` nicht brechen; `engine/` bleibt 100 % `PySide6`-frei!)*
+
+* **Architektur-Leitplanken:**
+  * **Zero-Overhead bei 10M-Zeilen-Tabellen ohne Zellformeln:** Wenn `cur_formulas` leer ist (99 % normaler CSV-Bearbeitungen), kostet der Hook exakt einen O(1)-Boolean-Check (`0 ns` Overhead, kein Scannen, kein Abhängigkeitsgraph).
+  * **Spaltenformeln (`add_computed_column`) bleiben Wert-Export:** Nur explizit in `cur_formulas` gespeicherte Zellformeln werden reaktiv neu berechnet (kein 10M-Knoten-Live-Graph!).
+  * **Schutzgrenze für Auto-Fill-Großmengen:** Übersteigt die Anzahl betroffener abhängiger Zellformeln eine konfigurierbare Synchron-Grenze (z. B. `AUTO_RECALC_CELL_LIMIT = 2_000`), blockiert ein normaler Zell-Edit nicht die UI; stattdessen kann der Nutzer (oder ein Hintergrund-Worker) die vollständige Neuberechnung gezielt über `F9` / `recalculate_formulas()` anstoßen.
+
+* **Aufgaben:**
+  1. **Abhängigkeits-Extraktion & topologischer Recalc (`_formula_recalc.py`, `calc_parser.py`):**
+     * Aus dem geparsten Calc-AST jeder Formel in `cur_formulas` alle referenzierten Zellen (`CellRef`), Bereiche (`RangeRef`) und Spalten extrahieren.
+     * Betroffene Formeln nach Zell-/Spalten-Änderungen transitiv ermitteln (`A1` geändert → `B1 = =A1*2` → `C1 = =B1+10`) und in topologischer Reihenfolge gegen das aktualisierte `EditOverlay` neu auswerten.
+     * Direkte (`A1 = =A1+1`) und indirekte Zyklen (`A1 = =B1`, `B1 = =A1`) sauber erkennen und mit Calc-Fehler (`#REF!` / `#CIRC!` bzw. lokalisierter Diagnose in `formula_errors`) statt Endlosschleife beantworten.
+  2. **Integration in Edit-Operationen & Undo/Redo (`_editing.py`, `csv_engine.py`):**
+     * Nach `set_cells_op()`, `materialize_and_set_cells_op()`, `clear_cells_op()` und `paste_tsv_op()` bei nicht-leerem `cur_formulas` automatisch betroffene abhängige Zellformeln im selben atomaren Snapshot-/Undo-Schritt aktualisieren (ein `Undo` stellt Ausgangszelle **und** vorherige Formel-Ergebnisse atomar wieder her!).
+     * Neue öffentliche Fassaden-Methode `CsvEngine.recalculate_formulas(cancel=..., progress=...)` für manuelle Voll-Neuberechnung aller Zellformeln (inkl. `TODAY()`/`NOW()` oder nach Überschreiten der Auto-Recalc-Grenze).
+  3. **UI-Anbindung `F9` & i18n (`main_window.py`, `de.json`, `en.json`):**
+     * Aktion „Formeln neu berechnen“ (`F9`) im Menü ergänzen; läuft bei Bedarf asynchron im Hintergrund-Worker mit `CancelToken` und aktualisiert Viewport + Statusbar-Meldung.
+     * Alle neuen sichtbaren Strings 1:1 in `de.json` und `en.json` pflegen.
+  4. **Umfassende Tests inkl. unabhängiger LibreOffice-Referenzwerte (`tests/test_phase47_formula_recalc.py`):**
+     * Einfache Kette (`A1 → B1 → C1`), Bereichsformel (`=SUMME(A1:A5)` nach Änderung an `A3`), direkter & indirekter Zyklus, `Undo`/`Redo` nach Recalc, Sortieren/Filtern + Änderung einer referenzierten Zelle + Recalc, `F9`-Voll-Recalc, Zero-Overhead-Prüfung ohne Zellformeln sowie unabhängige LibreOffice-Calc-Referenzfälle (`=RUNDEN(1,25;1)`, `=SUMME(1;2;3)`, gemischte DE/EN-Syntax).
+
+* **Akzeptanzkriterien:**
+  1. Ändern von `A1` von `10` auf `20` aktualisiert `B1` (`=A1*2`) auf `40` und `C1` (`=B1+5`) auf `45` im selben atomaren Undo-Schritt; ein `Undo` stellt `A1=10, B1=20, C1=25` exakt wieder her.
+  2. Direkte und indirekte Zyklen führen niemals zu Rekursionsabbruch/Freeze, sondern liefern deterministisch einen Calc-Fehler mit Diagnose.
+  3. Bei Tabellen ohne Zellformeln (`cur_formulas == {}`) entsteht messbar kein Overhead im Edit-Pfad.
+  4. `recalculate_formulas()` (`F9`) berechnet alle aktiven Zellformeln korrekt neu (inkl. gefilterter/sortierter Ansichten) und unterstützt `CancelToken` & `Undo`.
+  5. `engine/` `PySide6`-frei, `de.json`/`en.json` 1:1 synchron; `uv run ruff check .`, `uv run mypy` und `uv run pytest` komplett grün.
+
+* **Ziel-Tests (während Entwicklung):**
+  * `tests/test_phase47_formula_recalc.py` *(neu anlegen)*
+  * `tests/test_formulas_and_python.py`
+  * `tests/test_phase34e_calc_functions.py`
+  * `tests/test_engine_editoops_undo.py`
+  * `tests/test_i18n.py`
+* **Abschluss-Check (am Ende von Phase 47):** `uv run ruff check .`, `uv run mypy`, volle Suite `uv run pytest`, danach Status von Phase 47 auf `abgeschlossen` setzen.
 
 

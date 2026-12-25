@@ -446,6 +446,8 @@ class MainWindow(QMainWindow):
             else ("PYTEST_CURRENT_TEST" not in os.environ)
         )
         self._force_closing: bool = False
+        self._is_closing: bool = False
+        self._ui_doc_generation: int = 0
         self._active_tasks: list[tuple[TaskWorker, ProgressDialog]] = []
         self._pending_external_opens: list[Path] = []
         self._find_dialog: FindReplaceDialog | None = None
@@ -963,13 +965,9 @@ class MainWindow(QMainWindow):
         program, args = self._build_relaunch_command()
         return bool(QProcess.startDetached(program, args))
 
-    def _complete_language_restart(self, target_lang: str) -> None:
-        """Persist `target_lang`, cleanly release lock/engine, relaunch, and close."""
-        settings = QSettings(SETTINGS_ORG, SETTINGS_APP)
-        settings.setValue(SETTINGS_LANGUAGE_KEY, target_lang)
-        settings.sync()
-
-        self._force_closing = True
+    def _shutdown_background_work(self) -> None:
+        """Cancel and drain all background workers & page fetchers before closing the engine."""
+        self._is_closing = True
         self._ram_timer.stop()
         self._stats_timer.stop()
         if self._stats_cancel is not None:
@@ -978,10 +976,20 @@ class MainWindow(QMainWindow):
             self._find_dialog.close()
         for worker, _dialog in list(self._active_tasks):
             worker.cancel_token.cancel()
+        self._model.shutdown(timeout_ms=5000)
         self._lock_io_pool.waitForDone(2000)
-        QThreadPool.globalInstance().waitForDone(2000)
+        QThreadPool.globalInstance().waitForDone(5000)
         self._lock_manager.release()
         self._engine.close()
+
+    def _complete_language_restart(self, target_lang: str) -> None:
+        """Persist `target_lang`, cleanly release lock/engine, relaunch, and close."""
+        settings = QSettings(SETTINGS_ORG, SETTINGS_APP)
+        settings.setValue(SETTINGS_LANGUAGE_KEY, target_lang)
+        settings.sync()
+
+        self._force_closing = True
+        self._shutdown_background_work()
 
         self._relaunch_application()
         self.close()
@@ -1376,7 +1384,14 @@ class MainWindow(QMainWindow):
         on_cancelled: Callable[[], None] | None = None,
         on_failed: Callable[[str], None] | None = None,
         modal: bool = True,
+        *,
+        replaces_document: bool = False,
     ) -> None:
+        if replaces_document:
+            self._ui_doc_generation += 1
+        captured_ui_gen = self._ui_doc_generation
+        captured_engine_gen = self._engine.document_generation
+
         cancel_token = CancelToken()
         worker = TaskWorker(fn, cancel_token=cancel_token)
         dialog = ProgressDialog(
@@ -1389,27 +1404,42 @@ class MainWindow(QMainWindow):
         task_entry = (worker, dialog)
         self._active_tasks.append(task_entry)
 
+        def _is_stale_callback() -> bool:
+            if self._is_closing:
+                return True
+            if self._ui_doc_generation != captured_ui_gen:
+                return True
+            if not replaces_document and self._engine.document_generation != captured_engine_gen:
+                return True
+            return False
+
         def _cleanup() -> None:
             dialog.mark_finished()
             if task_entry in self._active_tasks:
                 self._active_tasks.remove(task_entry)
             dialog.deleteLater()
-            if not self._active_tasks and self._pending_external_opens:
+            if not self._is_closing and not self._active_tasks and self._pending_external_opens:
                 next_ext = self._pending_external_opens.pop(0)
                 QTimer.singleShot(0, lambda p=next_ext: self.handle_external_file_open(p))
 
         def _handle_finished(result: Any) -> None:
             _cleanup()
+            if _is_stale_callback():
+                return
             on_finished(result)
 
         def _handle_cancelled() -> None:
             _cleanup()
+            if _is_stale_callback():
+                return
             self.statusBar().showMessage(t("status.operation_cancelled"), 4000)
             if on_cancelled is not None:
                 on_cancelled()
 
         def _handle_failed(error_msg: str) -> None:
             _cleanup()
+            if _is_stale_callback():
+                return
             if on_failed is not None:
                 on_failed(error_msg)
             QMessageBox.critical(
@@ -1466,6 +1496,7 @@ class MainWindow(QMainWindow):
         initial_rows: int = 0,
     ) -> TableSnapshot:
         """Reset document state, release any active lockfile, and open a fresh empty CSV."""
+        self._ui_doc_generation += 1
         if self._stats_cancel is not None:
             self._stats_cancel.cancel()
         self._lock_manager.release()
@@ -1843,6 +1874,7 @@ class MainWindow(QMainWindow):
             on_failed=lambda _err: self._restore_previous_lock_state(
                 *prev_lock, staged_lock=staged_lock
             ),
+            replaces_document=True,
         )
         return True
 
@@ -2055,6 +2087,7 @@ class MainWindow(QMainWindow):
             on_failed=lambda _err: self._restore_previous_lock_state(
                 *prev_lock, staged_lock=staged_lock
             ),
+            replaces_document=True,
         )
         return True
 
@@ -3766,18 +3799,7 @@ class MainWindow(QMainWindow):
                 self.save_current_file(close_after_save=True)
                 return
 
-        self._ram_timer.stop()
-        self._stats_timer.stop()
-        if self._stats_cancel is not None:
-            self._stats_cancel.cancel()
-        if self._find_dialog is not None:
-            self._find_dialog.close()
-        for worker, _dialog in list(self._active_tasks):
-            worker.cancel_token.cancel()
-        self._lock_io_pool.waitForDone(2000)
-        QThreadPool.globalInstance().waitForDone(2000)
-        self._lock_manager.release()
-        self._engine.close()
+        self._shutdown_background_work()
         super().closeEvent(event)
 
 

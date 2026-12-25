@@ -239,6 +239,15 @@ class VirtualCsvTableModel(QAbstractTableModel):
     def engine(self) -> CsvEngine:
         return self._engine
 
+    def wait_for_done(self, timeout_ms: int = 5000) -> bool:
+        """Wait for all in-flight viewport page fetches to finish."""
+        return self._fetcher.wait_for_done(timeout_ms=timeout_ms)
+
+    def shutdown(self, timeout_ms: int = 5000) -> bool:
+        """Invalidate pending viewport fetches and drain `DebouncedPageFetcher` before close."""
+        self._generation += 1
+        return self._fetcher.shutdown(timeout_ms=timeout_ms)
+
     @property
     def snapshot(self) -> TableSnapshot | None:
         return self._snapshot

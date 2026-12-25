@@ -13,6 +13,7 @@ import os
 import sys
 from pathlib import Path
 
+from csv_editor.engine._polars_bootstrap import bootstrap_polars_ooc_env
 from csv_editor.i18n import (
     DEFAULT_LANGUAGE,
     SETTINGS_APP,
@@ -21,6 +22,9 @@ from csv_editor.i18n import (
     set_language,
     t,
 )
+
+# Guarantee Polars 2.2+ OOC env vars are initialized before any `import polars`.
+bootstrap_polars_ooc_env()
 
 
 def _run_headless_cli(cli_args: list[str]) -> int:
