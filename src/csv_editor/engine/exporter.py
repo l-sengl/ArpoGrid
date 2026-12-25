@@ -11,6 +11,7 @@ import codecs
 import csv
 import errno
 import io
+import logging
 import os
 import stat
 import sys
@@ -43,6 +44,8 @@ from csv_editor.engine.types import (
     noop_progress,
 )
 from csv_editor.i18n import t
+
+_logger = logging.getLogger(__name__)
 
 # Windows-safe CSV field size limit (C long is 32-bit on 64-bit Windows).
 csv.field_size_limit(min(sys.maxsize, 2_147_483_647))
@@ -1124,7 +1127,7 @@ def _can_use_polars_csv_fast_path(cfg: CsvExportConfig, num_cols: int) -> bool:
     """Return True when Polars Rust `write_csv()` can serialize batches with exact parity."""
     return (
         num_cols > 0
-        and bool(cfg.quote_char)
+        and cfg.quote_char is not None
         and len(cfg.quote_char) == 1
         and cfg.quote_char.isascii()
         and len(cfg.delimiter) == 1
@@ -1642,6 +1645,7 @@ def export_snapshot_to_csv(
 
     use_polars_fast = _can_use_polars_csv_fast_path(cfg, len(columns))
 
+    replaced = False
     try:
         try:
             if use_polars_fast:
@@ -1942,6 +1946,15 @@ def export_snapshot_to_csv(
                             raise
         except UnicodeEncodeError as exc:
             raise _format_encoding_error(exc, cfg.encoding) from exc
+        except csv.Error as exc:
+            if not cfg.quote_char:
+                raise ValueError(
+                    t(
+                        "engine.exporter.quote_none_unrepresentable",
+                        delimiter=cfg.delimiter,
+                    )
+                ) from exc
+            raise
 
         if written_rows != total_rows:
             raise RuntimeError(
@@ -1967,8 +1980,17 @@ def export_snapshot_to_csv(
                 t("dialogs.lock.external_mod_msg", name=out_path.name)
             )
         _atomic_replace_with_retry(tmp_path, out_path)
-        _fsync_directory_posix(out_path.parent)
+        replaced = True
+        try:
+            _fsync_directory_posix(out_path.parent)
+        except OSError as exc:
+            _logger.warning(
+                "Best-effort directory fsync failed after atomic replace of '%s': %s",
+                out_path,
+                exc,
+            )
         progress(100, t("engine.exporter.done", rows=total_rows))
     except BaseException:
-        tmp_path.unlink(missing_ok=True)
+        if not replaced:
+            tmp_path.unlink(missing_ok=True)
         raise

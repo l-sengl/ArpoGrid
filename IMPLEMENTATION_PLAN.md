@@ -3130,7 +3130,7 @@ Aufgabe – Implementiere Teilpaket 39c (UI-, Clipboard-, OOC- & CI/Packaging-H�
 
 ### Phase 44 (Daten-, Export-, Datums-, Rezept- & CLI-Korrektheit: `base_row_idx`-Monotonie, Export-Robustheit, Zeitzonen-Parität & strikte Rezept-/CLI-Härtung, ~1–1,5 Tage)
 
-> **Status:** `offen`
+> **Status:** `abgeschlossen`
 > **Relevante Dateien:** `src/csv_editor/engine/_editing.py` *(gezielt `insert_rows_op`, `delete_visual_rows_op`)*, `src/csv_editor/engine/_arrow_utils.py` *(gezielt `insert_into_view_row_ids_with_base_idx`, `find_visual_row_for_unfiltered_row_from_snapshot`, `materialize_phantom_grid`)*, `src/csv_editor/engine/exporter.py` *(gezielt `csv.Error` bei `quote_char=None` & Post-`os.replace()`-Commit/`_fsync_directory_posix`)*, `src/csv_editor/engine/dates.py` *(gezielt `apply_tz_utc_normalization` als nicht-private Hilfsfunktion exportieren)*, `src/csv_editor/engine/_formula_dates.py` *(gezielt `build_parse_calc_date_expr`)*, `src/csv_editor/engine/recipe.py` *(gezielt `RecipeStep.from_dict`, `Recipe`, `Recipe.validate`, `RecipeRunner`)*, `src/csv_editor/ui/dialogs/recipe_panel.py` *(gezielt `_build_cli_command`, `_on_save_template`)*, `src/csv_editor/main.py` *(gezielt `_run_headless_cli`)*, `src/csv_editor/locales/de.json`, `src/csv_editor/locales/en.json` *(1:1 neue Keys für `quote_char=None`-Exportfehler, Save-Fehlerdialog, CLI-Abbruch & Validierungsfehler)*. *(Andere Dateien nur bei konkretem Bedarf z. B. Pflicht-Caller-Grep lesen; bestehende öffentliche Signaturen in `types.py`/`csv_engine.py` nicht brechen; `engine/` bleibt 100 % `PySide6`-frei, `ui/` bleibt 100 % `pyarrow`-frei!)*
 
 * **Architektur-Leitplanken (bewusste Korrekturen gegenüber statischen Audit-Vorschlägen):**

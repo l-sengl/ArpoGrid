@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import argparse
 import os
+import signal
 import sys
 from pathlib import Path
+from typing import Any
 
 from csv_editor.engine._polars_bootstrap import bootstrap_polars_ooc_env
 from csv_editor.i18n import (
@@ -86,6 +88,7 @@ def _run_headless_cli(cli_args: list[str]) -> int:
         return 1
 
     from csv_editor.engine.recipe import Recipe, RecipeRunner
+    from csv_editor.engine.types import CancelToken, OperationCancelledError
 
     last_pct = [-1]
 
@@ -93,6 +96,22 @@ def _run_headless_cli(cli_args: list[str]) -> int:
         if pct != last_pct[0]:
             last_pct[0] = pct
             print(f"[{pct:3d}%] {msg}", file=sys.stderr, flush=True)
+
+    cancel_token = CancelToken()
+    prev_sigint_handler: Any = None
+    sigint_installed = False
+
+    def _handle_sigint(_signum: int, _frame: Any) -> None:
+        if cancel_token.is_cancelled:
+            raise KeyboardInterrupt
+        cancel_token.cancel()
+
+    try:
+        prev_sigint_handler = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, _handle_sigint)
+        sigint_installed = True
+    except (ValueError, OSError):
+        sigint_installed = False
 
     try:
         recipe = Recipe.load(recipe_path)
@@ -111,13 +130,23 @@ def _run_headless_cli(cli_args: list[str]) -> int:
             input_path=input_path,
             output_path=output_path,
             progress_cb=_on_progress,
+            cancel_token=cancel_token,
             allow_code=bool(parsed.allow_code),
         )
         print(t("cli.done", path=result_path))
         return 0
+    except (OperationCancelledError, KeyboardInterrupt):
+        print(t("cli.err_cancelled"), file=sys.stderr)
+        return 130
     except Exception as exc:  # noqa: BLE001
         print(t("cli.err_execution", error=exc), file=sys.stderr)
         return 1
+    finally:
+        if sigint_installed:
+            try:
+                signal.signal(signal.SIGINT, prev_sigint_handler)
+            except (ValueError, OSError):
+                pass
 
 
 def _extract_initial_file(args: list[str]) -> Path | None:

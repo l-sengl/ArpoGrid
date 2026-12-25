@@ -46,6 +46,7 @@ from csv_editor.engine._columns import materialize_extra_columns
 from csv_editor.engine.exporter import (
     read_columns_as_polars_frame,
     read_columns_for_physical_ids,
+    read_row_ids_and_base_indices_slice,
     read_row_ids_slice,
     read_row_ids_slice_numpy,
 )
@@ -821,9 +822,28 @@ def insert_rows_op(
         new_view_path: Path | None = None
     else:
         if is_filtered_unsorted(snapshot):
-            new_base_indices = np.arange(
-                snapshot.total_rows, snapshot.total_rows + count, dtype=np.uint32
-            )
+            if pos < snapshot.visible_rows:
+                vis_ids, base_indices = read_row_ids_and_base_indices_slice(
+                    snapshot.view_row_ids_path,
+                    pos,
+                    1,
+                    temp_store,
+                    use_cache=True,
+                )
+                if base_indices is not None and base_indices:
+                    base_pos = int(base_indices[0])
+                elif vis_ids:
+                    # Single-column view_row_ids (created when base_row_ids_path was None):
+                    # row_id itself is the exact 0-based unfiltered index.
+                    base_pos = int(vis_ids[0])
+                else:
+                    base_pos = snapshot.total_rows
+                shift_by = count
+            else:
+                base_pos = snapshot.total_rows
+                shift_by = 0
+
+            new_base_indices = np.arange(base_pos, base_pos + count, dtype=np.uint32)
             new_view_path = insert_into_view_row_ids_with_base_idx(
                 snapshot.view_row_ids_path,
                 snapshot.visible_rows,
@@ -831,8 +851,10 @@ def insert_rows_op(
                 new_ids,
                 new_base_indices,
                 temp_store,
+                shift_following_base_by=shift_by,
             )
         else:
+            base_pos = snapshot.total_rows
             new_view_path = insert_into_row_ids(
                 snapshot.view_row_ids_path,
                 snapshot.visible_rows,
@@ -844,7 +866,7 @@ def insert_rows_op(
             new_base_path = insert_into_row_ids(
                 snapshot.base_row_ids_path,
                 snapshot.total_rows,
-                snapshot.total_rows,
+                base_pos,
                 new_ids,
                 temp_store,
             )

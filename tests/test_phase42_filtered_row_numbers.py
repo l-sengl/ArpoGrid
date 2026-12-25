@@ -131,11 +131,12 @@ def test_filter_only_with_deletes_and_inserted_rows_never_exposes_inserted_bit(
         assert row_nums3 == [1, 3, 9, 18, cur_total + 1]
         assert all(n < INSERTED_ROW_BIT for n in row_nums3)
 
-        # Insert a row WHILE filtered -> also never exposes INSERTED_ROW_BIT
-        pre_ins_total = engine.current_snapshot.total_rows
+        # Insert a row WHILE filtered -> preserves strict base_row_idx monotonicity (Phase 44)
+        # and never exposes INSERTED_ROW_BIT: inserted at visual row 1 (unfiltered row 3), shifting
+        # subsequent unfiltered row numbers by +1.
         engine.insert_rows(1, count=1)
         _d4, _f4, row_nums4 = engine.fetch_page_bundle(0, 20, [c_id])
-        assert row_nums4 == [1, pre_ins_total + 1, 3, 9, 18, cur_total + 1]
+        assert row_nums4 == [1, 3, 4, 10, 19, cur_total + 2]
         assert all(n < INSERTED_ROW_BIT for n in row_nums4)
 
 

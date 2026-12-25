@@ -193,7 +193,7 @@ class CsvExportConfig:
     path: Path
     encoding: str = "utf-8"
     delimiter: str = ";"
-    quote_char: str = '"'
+    quote_char: str | None = '"'
     line_terminator: ConcreteLineTerminator = "\r\n"
     include_header: bool = True
     strict_encoding: bool = True

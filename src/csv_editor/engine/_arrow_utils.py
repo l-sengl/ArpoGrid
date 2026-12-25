@@ -383,9 +383,17 @@ def insert_into_view_row_ids_with_base_idx(
     temp_store: TempStore,
     cancel: CancelToken | None = None,
     progress: ProgressCallback | None = None,
+    *,
+    shift_following_base_by: int = 0,
 ) -> Path:
-    """Return a new 2-column `view_row_ids` IPC file with `(new_ids, new_base_indices)` inserted."""
+    """Return a new 2-column `view_row_ids` IPC file with `(new_ids, new_base_indices)` inserted.
+
+    When `shift_following_base_by > 0`, every existing `base_row_idx` at or after `insert_pos`
+    is incremented by `shift_following_base_by` in the same stream so `base_row_idx` remains
+    strictly monotonic and matches `base_row_ids_path` 1:1.
+    """
     expected_total = max(1, visible_rows + int(new_ids.size))
+    shift_u32 = np.uint32(shift_following_base_by) if shift_following_base_by > 0 else None
 
     def _gen() -> Iterator[tuple[np.ndarray, np.ndarray]]:
         pos = 0
@@ -401,7 +409,14 @@ def insert_into_view_row_ids_with_base_idx(
                 yield new_ids, new_base_indices
                 inserted = True
                 if local < n:
-                    yield ids_chunk[local:], base_chunk[local:]
+                    tail_base = (
+                        (base_chunk[local:] + shift_u32).astype(np.uint32, copy=False)
+                        if shift_u32 is not None
+                        else base_chunk[local:]
+                    )
+                    yield ids_chunk[local:], tail_base
+            elif inserted and shift_u32 is not None:
+                yield ids_chunk, (base_chunk + shift_u32).astype(np.uint32, copy=False)
             else:
                 yield ids_chunk, base_chunk
             pos += n

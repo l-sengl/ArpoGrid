@@ -349,7 +349,7 @@ def _extract_tz_offset_us_expr(col_expr: pl.Expr) -> pl.Expr:
     )
 
 
-def _apply_tz_utc_normalization(dt_expr: pl.Expr, raw_col: pl.Expr) -> pl.Expr:
+def apply_tz_utc_normalization(dt_expr: pl.Expr, raw_col: pl.Expr) -> pl.Expr:
     """Convert parsed naive datetime with an explicit ISO `[+-]HH:MM` suffix to UTC."""
     # Single evaluation of `dt_expr` and `offset_us` (null - offset == null, dt - 0 == dt)
     offset_us = _extract_tz_offset_us_expr(raw_col)
@@ -388,17 +388,17 @@ def build_parse_datetime_expr(
 
     if source_mode == "dmy":
         parsed = _coalesce_datetime_formats(cleaned, _DMY_DATETIME_FORMATS)
-        return _apply_tz_utc_normalization(parsed, raw_col) if normalize_tz else parsed
+        return apply_tz_utc_normalization(parsed, raw_col) if normalize_tz else parsed
 
     if source_mode == "mdy":
         parsed = _coalesce_datetime_formats(cleaned, _MDY_DATETIME_FORMATS)
-        return _apply_tz_utc_normalization(parsed, raw_col) if normalize_tz else parsed
+        return apply_tz_utc_normalization(parsed, raw_col) if normalize_tz else parsed
 
     if source_mode == "ymd":
         parsed = _coalesce_datetime_formats(
             cleaned, _YMD_DATETIME_FORMATS, include_compact_ymd=True
         )
-        return _apply_tz_utc_normalization(parsed, raw_col) if normalize_tz else parsed
+        return apply_tz_utc_normalization(parsed, raw_col) if normalize_tz else parsed
 
     if source_mode == "auto_dmy":
         parsed = _coalesce_datetime_formats(
@@ -406,7 +406,7 @@ def build_parse_datetime_expr(
             _YMD_DATETIME_FORMATS + _DMY_DATETIME_FORMATS + _MDY_DATETIME_FORMATS,
             include_compact_ymd=True,
         )
-        return _apply_tz_utc_normalization(parsed, raw_col) if normalize_tz else parsed
+        return apply_tz_utc_normalization(parsed, raw_col) if normalize_tz else parsed
 
     if source_mode == "excel_serial":
         num = cleaned.str.replace(",", ".", literal=True).cast(pl.Float64, strict=False)
@@ -458,14 +458,14 @@ def build_parse_datetime_expr(
         dt_expr = cleaned.str.to_datetime(fmt, strict=False, time_unit="us")
         d_expr = cleaned.str.to_date(fmt, strict=False).cast(pl.Datetime("us"))
         parsed = pl.coalesce([dt_expr, d_expr])
-        return _apply_tz_utc_normalization(parsed, raw_col) if normalize_tz else parsed
+        return apply_tz_utc_normalization(parsed, raw_col) if normalize_tz else parsed
 
     parsed = _coalesce_datetime_formats(
         cleaned,
         _YMD_DATETIME_FORMATS + _DMY_DATETIME_FORMATS + _MDY_DATETIME_FORMATS,
         include_compact_ymd=True,
     )
-    return _apply_tz_utc_normalization(parsed, raw_col) if normalize_tz else parsed
+    return apply_tz_utc_normalization(parsed, raw_col) if normalize_tz else parsed
 
 
 def format_datetime_expr(
@@ -753,7 +753,7 @@ def parse_datetime_series_adaptive(
         result_s = (
             pl.DataFrame({"_raw": raw_s, "_dt": result_s})
             .lazy()
-            .select(_apply_tz_utc_normalization(pl.col("_dt"), pl.col("_raw")).alias(out_name))
+            .select(apply_tz_utc_normalization(pl.col("_dt"), pl.col("_raw")).alias(out_name))
             .collect()[out_name]
         )
 

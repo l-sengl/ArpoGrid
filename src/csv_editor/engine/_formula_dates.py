@@ -25,6 +25,7 @@ from csv_editor.engine.calc_parser import (
     is_calc_error_value,
 )
 from csv_editor.engine.dates import (
+    apply_tz_utc_normalization,
     build_parse_datetime_expr,
     parse_datetime_series_adaptive,
 )
@@ -215,23 +216,25 @@ def build_parse_calc_date_expr(val_expr: pl.Expr, kind: str) -> pl.Expr:
         ).otherwise(None)
         return (valid + pl.lit(_EXCEL_TO_UNIX_DAYS, dtype=pl.Int32)).cast(pl.Date)
 
-    # String or mixed column: reuse dates.py vectorized auto_dmy parser, plus Excel serial fallback
-    # Note: build_parse_datetime_expr takes a col_name, so use a lightweight expression helper
-    # for arbitrary expressions (including literals or nested string formulas).
-    cleaned = val_expr.cast(pl.String, strict=False).str.strip_chars()
-    cleaned = cleaned.str.replace(r"(\d{2}:\d{2}:\d{2})\.\d+", "$1")
+    # String or mixed column: reuse dates.py vectorized UTC-offset normalization, plus Excel serial
+    # fallback for arbitrary expressions (including literals or nested string formulas).
+    raw_str = val_expr.cast(pl.String, strict=False).str.strip_chars()
+    cleaned = raw_str.str.replace(r"(\d{2}:\d{2}:\d{2})\.\d+", "$1")
     cleaned = cleaned.str.replace(r"(\d{2}:\d{2}(?::\d{2})?)(?:[Zz]|[+-]\d{2}:?\d{2})$", "$1")
     cleaned = pl.when(cleaned.str.len_chars() == 0).then(None).otherwise(cleaned)
 
+    dt_parsed = pl.coalesce(
+        [
+            cleaned.str.to_datetime(fmt, strict=False, time_unit="us")
+            for fmt in _SCALAR_DATE_FORMATS
+        ]
+    )
     dt_candidates: list[pl.Expr] = [
-        cleaned.str.to_datetime(fmt, strict=False, time_unit="us").cast(pl.Date)
-        for fmt in _SCALAR_DATE_FORMATS
-    ]
-    dt_candidates.append(
+        apply_tz_utc_normalization(dt_parsed, raw_str).cast(pl.Date),
         pl.when(cleaned.str.contains(r"^\d{8}$"))
         .then(cleaned.str.to_date("%Y%m%d", strict=False))
-        .otherwise(None)
-    )
+        .otherwise(None),
+    ]
     serial_num = cleaned.str.replace(",", ".", literal=True).cast(pl.Float64, strict=False)
     s_days = serial_num.floor().cast(pl.Int32)
     s_adj = (

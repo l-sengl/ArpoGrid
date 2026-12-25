@@ -96,6 +96,7 @@
     "err_input_not_found": "Error: Input CSV not found: {path}",
     "err_code_requires_opt_in": "Security notice: Recipe '{path}' contains executable Python/Polars expressions and was NOT executed.\n\nDetected expressions:\n{expressions}\n\nReview the code carefully and re-run with `--allow-code` if you trust its source.",
     "done": "Done: {path}",
+    "err_cancelled": "Cancelled by user.",
     "err_execution": "Error running template: {error}"
   },
   "menu": {
@@ -717,6 +718,8 @@
       "save_dialog_title": "Save as 1-Click Template",
       "saved_title": "Template Saved",
       "saved_msg": "1-Click template saved:\n{path}\n\nHeadless CLI:\ncsv-editor run \"{name}\" --input input.csv --output output.csv",
+      "save_error_title": "Save Error",
+      "save_error_msg": "Could not save template to '{path}':\n{error}",
       "load_dialog_title": "Load Recipe Template",
       "load_error_title": "Load Error",
       "load_error_msg": "Invalid template:\n{error}",
@@ -902,7 +905,8 @@
       "done": "Export finished ({rows:,} rows).",
       "encoding_error": "Export aborted: The character {char} ({codepoint}) cannot be encoded in the selected encoding '{encoding}'. Please save the file as UTF-8 instead to prevent data loss.",
       "row_count_mismatch": "Export aborted: Unexpected row count mismatch at offset {offset:,} (read {actual:,} rows instead of {expected:,}). The target file was left unchanged.",
-      "total_row_mismatch": "Export aborted: Incomplete export (wrote {actual:,} rows instead of {expected:,}). The target file was left unchanged."
+      "total_row_mismatch": "Export aborted: Incomplete export (wrote {actual:,} rows instead of {expected:,}). The target file was left unchanged.",
+      "quote_none_unrepresentable": "Export aborted: Without a text quote character, cells containing the delimiter {delimiter!r} or line breaks cannot be represented unambiguously. Please choose a quote character (e.g. '\"') or change the delimiter."
     },
     "overlay": {
       "materializing": "Materializing column '{name}' ({pct} %)..."
@@ -1066,7 +1070,11 @@
       "prompt_export_heading": "## Export Settings",
       "prompt_export_line": "- Encoding: `{encoding}` | Delimiter: `{delimiter}` | Quote: `{quote}` | Line ending: `{eol!r}` | Header: `{header}`",
       "prompt_json_heading": "## Machine-Readable Recipe JSON",
-      "err_code_not_allowed": "Recipe contains executable Python/Polars expressions and requires explicit approval (allow_code=True / --allow-code):\n{expressions}"
+      "err_code_not_allowed": "Recipe contains executable Python/Polars expressions and requires explicit approval (allow_code=True / --allow-code):\n{expressions}",
+      "err_invalid_bool": "Invalid boolean value for recipe field '{field}': expected bool, got {actual_type}.",
+      "err_invalid_int": "Invalid integer value for recipe field '{field}': expected int, got {actual_type}.",
+      "err_invalid_field": "Invalid value for recipe field '{field}': {reason}",
+      "err_missing_field": "Required field '{field}' is missing in recipe."
     },
     "csv_engine": {
       "new_csv": "New CSV",

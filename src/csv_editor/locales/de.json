@@ -96,6 +96,7 @@
     "err_input_not_found": "Fehler: Eingabe-CSV nicht gefunden: {path}",
     "err_code_requires_opt_in": "Sicherheitshinweis: Das Rezept '{path}' enthält ausführbare Python-/Polars-Ausdrücke und wurde NICHT ausgeführt.\n\nEnthaltene Ausdrücke:\n{expressions}\n\nPrüfen Sie den Code sorgfältig und starten Sie bei vertrauenswürdiger Quelle erneut mit `--allow-code`.",
     "done": "Fertig: {path}",
+    "err_cancelled": "Abgebrochen durch Benutzer.",
     "err_execution": "Fehler bei Ausführung der Vorlage: {error}"
   },
   "menu": {
@@ -717,6 +718,8 @@
       "save_dialog_title": "Als 1-Klick-Vorlage speichern",
       "saved_title": "Vorlage gespeichert",
       "saved_msg": "1-Klick-Vorlage gespeichert:\n{path}\n\nHeadless-CLI:\ncsv-editor run \"{name}\" --input input.csv --output output.csv",
+      "save_error_title": "Fehler beim Speichern",
+      "save_error_msg": "Vorlage konnte nicht unter '{path}' gespeichert werden:\n{error}",
       "load_dialog_title": "Rezept-Vorlage laden",
       "load_error_title": "Fehler beim Laden",
       "load_error_msg": "Vorlage ungültig:\n{error}",
@@ -902,7 +905,8 @@
       "done": "Export abgeschlossen ({rows:,} Zeilen).",
       "encoding_error": "Export abgebrochen: Das Zeichen {char} ({codepoint}) kann im gewählten Zeichensatz '{encoding}' nicht dargestellt werden. Speichern Sie die Datei stattdessen als UTF-8, um Datenverlust zu vermeiden.",
       "row_count_mismatch": "Export abgebrochen: Unerwarteter Zeilen-Versatz ab Zeile {offset:,} ({actual:,} statt {expected:,} Zeilen gelesen). Die Zieldatei wurde nicht verändert.",
-      "total_row_mismatch": "Export abgebrochen: Unvollständiger Export ({actual:,} statt {expected:,} Zeilen geschrieben). Die Zieldatei wurde nicht verändert."
+      "total_row_mismatch": "Export abgebrochen: Unvollständiger Export ({actual:,} statt {expected:,} Zeilen geschrieben). Die Zieldatei wurde nicht verändert.",
+      "quote_none_unrepresentable": "Export abgebrochen: Ohne Texttrenner (Quote) können Zellen, die das Trennzeichen {delimiter!r} oder Zeilenumbrüche enthalten, nicht eindeutig gespeichert werden. Wählen Sie ein Texttrenner-Zeichen (z. B. '\"') oder ändern Sie das Trennzeichen."
     },
     "overlay": {
       "materializing": "Materialisiere Spalte '{name}' ({pct} %)..."
@@ -1066,7 +1070,11 @@
       "prompt_export_heading": "## Export-Einstellungen",
       "prompt_export_line": "- Encoding: `{encoding}` | Trennzeichen: `{delimiter}` | Quote: `{quote}` | Zeilenende: `{eol!r}` | Header: `{header}`",
       "prompt_json_heading": "## Maschinenlesbares Rezept-JSON",
-      "err_code_not_allowed": "Das Rezept enthält ausführbare Python-/Polars-Ausdrücke und erfordert eine explizite Freigabe (allow_code=True / --allow-code):\n{expressions}"
+      "err_code_not_allowed": "Das Rezept enthält ausführbare Python-/Polars-Ausdrücke und erfordert eine explizite Freigabe (allow_code=True / --allow-code):\n{expressions}",
+      "err_invalid_bool": "Ungültiger Wahrheitswert für Rezept-Feld '{field}': erwartet bool, erhalten {actual_type}.",
+      "err_invalid_int": "Ungültige Ganzzahl für Rezept-Feld '{field}': erwartet int, erhalten {actual_type}.",
+      "err_invalid_field": "Ungültiger Wert für Rezept-Feld '{field}': {reason}",
+      "err_missing_field": "Pflichtfeld '{field}' fehlt im Rezept."
     },
     "csv_engine": {
       "new_csv": "Neue CSV",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shlex
+import subprocess
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
@@ -341,13 +342,15 @@ class RecipePanelDialog(QDialog):
             import_config=dict(self._base_recipe.import_config),
             steps=tuple(self._steps),
             export_config=dict(self._base_recipe.export_config),
+            engine_version=self._base_recipe.engine_version,
+            polars_version=self._base_recipe.polars_version,
         )
 
     def _build_cli_command(self, recipe: Recipe) -> str:
         safe_name = sanitize_recipe_filename(recipe.name)
         filename = f"{safe_name}.csvrecipe.json"
         if os.name == "nt":
-            quoted = "'" + filename.replace("'", "''") + "'"
+            quoted = subprocess.list2cmdline([filename])
         else:
             quoted = shlex.quote(filename)
         cmd = f"csv-editor run {quoted} --input input.csv --output output.csv"
@@ -392,7 +395,17 @@ class RecipePanelDialog(QDialog):
         path = Path(filename)
         if not path.name.endswith(".json"):
             path = path.with_suffix(".csvrecipe.json")
-        self.build_recipe().save(path)
+        try:
+            self.build_recipe().save(path)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(
+                self,
+                t("dialogs.recipe_panel.save_error_title"),
+                safe_plain_dialog_text(
+                    t("dialogs.recipe_panel.save_error_msg", path=path, error=exc)
+                ),
+            )
+            return
         QMessageBox.information(
             self,
             t("dialogs.recipe_panel.saved_title"),
