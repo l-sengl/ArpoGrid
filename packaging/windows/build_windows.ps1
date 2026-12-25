@@ -53,6 +53,7 @@ if ($Arch -notin @("x64", "x86", "arm64")) {
 $DistDir = Join-Path $RepoRoot "dist"
 $BundleDir = Join-Path $DistDir "ArpoGrid"
 $AppExe = Join-Path $BundleDir "ArpoGrid.exe"
+$CliExe = Join-Path $BundleDir "ArpoGrid-cli.exe"
 $ZipName = "ArpoGrid-$AppVersion-windows-$Arch.zip"
 $ZipPath = Join-Path $DistDir $ZipName
 $ShaPath = "$ZipPath.sha256"
@@ -75,7 +76,10 @@ foreach ($p in @($BundleDir, $ZipPath, $ShaPath)) {
 Invoke-PyInstaller @("--noconfirm", "--clean", (Join-Path $ScriptDir "ArpoGrid.spec"))
 
 if (-not (Test-Path -LiteralPath $AppExe)) {
-    throw "Expected executable not found at $AppExe"
+    throw "Expected GUI executable not found at $AppExe"
+}
+if (-not (Test-Path -LiteralPath $CliExe)) {
+    throw "Expected CLI executable not found at $CliExe"
 }
 
 # 3. Validate bundled locales
@@ -111,7 +115,13 @@ try {
 '@
     [System.IO.File]::WriteAllText($RecipeJson, $RecipeContent, $Utf8NoBom)
 
-    & $AppExe "run" $RecipeJson "--input" $InCsv "--output" $OutCsv
+    $VersionOut = (& $CliExe "--version" | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or -not ($VersionOut -match "^ArpoGrid\s+")) {
+        throw "CLI --version smoke test failed (exit=$LASTEXITCODE, output='$VersionOut')"
+    }
+    Write-Host "    CLI --version smoke test passed: $VersionOut"
+
+    & $CliExe "run" $RecipeJson "--input" $InCsv "--output" $OutCsv
     if ($LASTEXITCODE -ne 0) {
         throw "Headless recipe smoke test failed with exit code $LASTEXITCODE"
     }

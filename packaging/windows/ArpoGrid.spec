@@ -66,8 +66,24 @@ exe = EXE(
     icon=str(ICON_PATH) if ICON_PATH.is_file() else None,
 )
 
+exe_cli = EXE(
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    name="ArpoGrid-cli",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    console=True,
+    disable_windowed_traceback=False,
+    icon=str(ICON_PATH) if ICON_PATH.is_file() else None,
+)
+
 coll = COLLECT(
     exe,
+    exe_cli,
     a.binaries,
     a.zipfiles,
     a.datas,

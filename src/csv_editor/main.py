@@ -125,6 +125,73 @@ def _extract_initial_file(args: list[str]) -> Path | None:
     return None
 
 
+def _run_gui(args: list[str]) -> int:
+    """Start the PySide6 desktop GUI with a fast splash screen and lazy module loading."""
+    from csv_editor.crash_log import install_crash_hook, write_crash_entry
+
+    # Install crash logging before importing Qt or engine modules so early startup errors are saved.
+    install_crash_hook()
+
+    splash = None
+    try:
+        from PySide6.QtCore import QSettings
+
+        settings = QSettings(SETTINGS_ORG, SETTINGS_APP)
+        saved_lang = str(
+            settings.value(SETTINGS_LANGUAGE_KEY, DEFAULT_LANGUAGE) or DEFAULT_LANGUAGE
+        )
+        set_language(saved_lang)
+
+        from csv_editor.ui.splash import (
+            StartupSplash,
+            create_gui_application,
+            show_crash_dialog,
+        )
+
+        app, created_app = create_gui_application(sys.argv)
+        install_crash_hook(on_exception=show_crash_dialog, enable_faulthandler=False)
+
+        splash = StartupSplash(initial_status=t("startup.loading_ui"))
+        splash.show()
+        app.processEvents()
+
+        splash.set_status(t("startup.loading_engine"), progress=0.45)
+        from csv_editor.ui.main_window import run_app
+
+        initial_file = _extract_initial_file(args)
+        return int(
+            run_app(
+                initial_file=initial_file,
+                splash=splash,
+                manage_event_loop=created_app,
+            )
+        )
+    except Exception as exc:  # noqa: BLE001
+        if splash is not None:
+            splash.safe_close()
+        log_path, tb_text = write_crash_entry(
+            type(exc),
+            exc,
+            exc.__traceback__,
+            context="startup",
+        )
+        if sys.stderr is not None:
+            try:
+                print(tb_text, file=sys.stderr)
+            except OSError:
+                pass
+        try:
+            from csv_editor.ui.splash import show_crash_dialog as _show_dialog
+
+            _show_dialog(exc, log_path, tb_text)
+        except Exception:  # noqa: BLE001
+            pass
+        return 1
+    finally:
+        if splash is not None:
+            splash.safe_close()
+
+
 def main(argv: list[str] | None = None) -> int:
     """Start headless CLI (`csv-editor run ...`) or the PySide6 desktop GUI."""
     args = sys.argv[1:] if argv is None else list(argv)
@@ -138,17 +205,7 @@ def main(argv: list[str] | None = None) -> int:
     if args and args[0] == "run":
         return _run_headless_cli(args[1:])
 
-    # Lazy-import Qt UI only in GUI mode, initializing saved UI language before widgets exist
-    from PySide6.QtCore import QSettings
-
-    settings = QSettings(SETTINGS_ORG, SETTINGS_APP)
-    saved_lang = str(settings.value(SETTINGS_LANGUAGE_KEY, DEFAULT_LANGUAGE) or DEFAULT_LANGUAGE)
-    set_language(saved_lang)
-
-    from csv_editor.ui.main_window import run_app
-
-    initial_file = _extract_initial_file(args)
-    return int(run_app(initial_file=initial_file))
+    return _run_gui(args)
 
 
 if __name__ == "__main__":

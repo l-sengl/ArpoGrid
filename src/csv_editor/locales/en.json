@@ -1170,5 +1170,13 @@
       "merge_row_desc": "Repair line break (appended next row)",
       "merge_row_done": "Next row appended."
     }
+  },
+  "startup": {
+    "subtitle": "High-Performance CSV & Tabular Data Editor",
+    "starting": "Starting ArpoGrid...",
+    "loading_ui": "Loading interface...",
+    "loading_engine": "Initializing data engine...",
+    "initializing_window": "Preparing main window...",
+    "opening_file": "Opening file {name}..."
   }
 }

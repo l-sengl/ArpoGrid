@@ -2984,4 +2984,45 @@ Aufgabe – Implementiere Teilpaket 39c (UI-, Clipboard-, OOC- & CI/Packaging-H�
   5. **UI & Threading (40e):** `PageCache` lädt bei 200 Spalten nur das sichtbare Spaltenfenster (+ Frozen + Puffer) und hält das Byte-Cap strikt ein; Seitengrenzen zeigen keinen Blank-Half-Screen; Disjoint-Multi-Range-Clear/Fill, `apply_memory_mode("eco")`, `refresh_heartbeat()` und Row-Index-Rewrites blockieren den Qt-Main-Thread nicht.
   6. **Vertrags- & Architektur-Treue:** Keine bestehenden öffentlichen Klassen/Felder/Methodensignaturen in `types.py` oder `csv_engine.py` umbenannt; `engine/` `PySide6`-frei, `ui/` `pyarrow`-frei, `locales/de.json` und `locales/en.json` 1:1 synchron; `uv run ruff check .`, `uv run mypy` und `uv run pytest` komplett grün.
 
+---
+
+### Phase 41 (Startup-UX, Splash Screen, Konsolenlose Desktop-Auslieferung & Crash-Logging, ~0,5–1 Tag)
+
+> **Status:** `abgeschlossen`
+> **Relevante Dateien:** `src/csv_editor/main.py`, `src/csv_editor/ui/splash.py` *(neu)*, `src/csv_editor/crash_log.py` *(neu)*, `src/csv_editor/ui/main_window.py` *(nur `run_app()` & Top-Level-Imports gezielt per Symbolsuche prüfen)*, `src/csv_editor/locales/de.json`, `src/csv_editor/locales/en.json`, `packaging/windows/ArpoGrid.spec`, `packaging/windows/build_windows.ps1`, `run.ps1`. *(Andere Dateien nur bei konkretem Bedarf z. B. für Aufrufer-Checks lesen; `engine/` bleibt `PySide6`-frei, `ui/` bleibt `pyarrow`-/`polars`-frei.)*
+
+* **Architektur-Hinweis (bewusste Entscheidung gegen PyInstaller-Tk-Splash):**
+  * `packaging/*/ArpoGrid.spec` schließt `tkinter` bewusst aus (`excludes=["tkinter", ...]`), und PyInstallers `Splash(...)` startet vor `sys.argv`-Parsing über Tcl/Tk — das würde Headless-CLI-Aufrufe (`run`, `--version`) und Server-/Offscreen-Umgebungen stören.
+  * Stattdessen wird ein schlanker, plattformübergreifender **`QSplashScreen` (Windows, Linux, macOS)** direkt nach `QApplication` angezeigt, während schwere Imports (`polars`, `pyarrow`, `CsvEngine`, Hauptfenster-Module) gezielt **erst nach** `splash.show()` geladen werden.
+
+* **Aufgaben:**
+  1. **Start-Ladeanzeige (`QSplashScreen`) & Lazy-Startup (`src/csv_editor/ui/splash.py`, `main.py`, `main_window.py`, `locales/*.json`):**
+     * Leichtgewichtiges `StartupSplash(QSplashScreen)` mit App-Logo/Icon, Titel (`ArpoGrid`), Version und lokalisierter Statuszeile (`t("startup....")`) implementieren (saubere Optik im hellen/dunklen Theme; keine Imports aus `engine/`).
+     * Start-Reihenfolge in `main.py` / `run_app()` so strukturieren, dass `QApplication` + `StartupSplash.show()` + `app.processEvents()` laufen, **bevor** `polars`, `pyarrow`, `CsvEngine` und schwere UI-Module importiert/initialisiert werden (Splash erscheint in `< 250 ms`).
+     * Statusmeldungen während des Starts aktualisieren (z. B. Oberfläche laden → Daten-Engine initialisieren → Startdatei öffnen) und den Splash deterministisch im `try/finally` bzw. via `splash.finish(window)` schließen, sobald `MainWindow` sichtbar ist.
+     * Im Headless-CLI-Modus (`csv-editor run ...`, `--version`) wird weiterhin weder `PySide6` noch der Splash geladen; bei `QT_QPA_PLATFORM=offscreen` (CI/Tests) läuft der Start fehlerfrei durch.
+  2. **Konsolenlose GUI-EXE + separates Windows-CLI-Binary (`packaging/windows/ArpoGrid.spec`, `packaging/windows/build_windows.ps1`, `run.ps1`):**
+     * `ArpoGrid.exe` behält verbindlich `console=False` (kein schwarzes Commandline-Fenster für Endnutzer).
+     * In `packaging/windows/ArpoGrid.spec` ein zweites kleines `EXE(..., name="ArpoGrid-cli", console=True, exclude_binaries=True)` in denselben `COLLECT`-Ordner aufnehmen (teilt sich alle DLLs/Daten mit `ArpoGrid.exe` → kaum Mehraufwand in MB), damit Admins/Power-User unter Windows `ArpoGrid-cli.exe run ...` und `--version` mit sauberem `stdout`/`stderr` und Exit-Code nutzen können.
+     * `packaging/windows/build_windows.ps1` erweitern, sodass `ArpoGrid-cli.exe` mitgeprüft wird (inkl. `--version`-Ausgabe & Headless-Recipe-Smoke-Test).
+     * In `run.ps1` optionalen `-NoConsole`-Parameter (startet `.venv\Scripts\pythonw.exe`) für konsolenlosen lokalen Dev-Start ergänzen; Standardverhalten für CLI-Nutzung bleibt kompatibel.
+  3. **Startup- & Unhandled-Crash-Logging (`src/csv_editor/crash_log.py`, `main.py`, `locales/*.json`):**
+     * Da Endnutzer bei `console=False` keinen Terminal-Traceback sehen: zentrales Crash-Log-Modul (ohne `PySide6`-Import!) mit Größenbegrenzung/Rotation im plattformüblichen Log-Ordner (`%LOCALAPPDATA%/ArpoGrid/logs/crash.log` auf Windows, `~/.local/state/ArpoGrid/logs/crash.log` auf Linux, `~/Library/Logs/ArpoGrid/crash.log` auf macOS).
+     * Startup- und `sys.excepthook`-Fehler in `main.py` / `run_app()` sicher ins Crash-Log schreiben und im GUI-Modus (sofern `QApplication` verfügbar und nicht `offscreen`) einen lokalisierten Fehlerdialog mit Log-Pfad anzeigen.
+     * Alle neuen sichtbaren Texte 1:1 synchron in `src/csv_editor/locales/de.json` und `src/csv_editor/locales/en.json` pflegen.
+
+* **Akzeptanzkriterien:**
+  1. Beim GUI-Start erscheint der `StartupSplash` vor Initialisierung von `MainWindow`/`CsvEngine` und wird nach `window.show()` (sowie bei Start-Exception) zuverlässig geschlossen.
+  2. `csv-editor --version` und `csv-editor run ...` importieren weiterhin kein `PySide6` und zeigen keinen Splash.
+  3. `packaging/windows/ArpoGrid.spec` definiert `ArpoGrid` mit `console=False` und `ArpoGrid-cli` mit `console=True` im selben `COLLECT`-Bundle (ohne `tkinter` wieder aufzunehmen).
+  4. Unbehandelte Startup-/Runtime-Exceptions schreiben einen vollständigen Traceback ins OS-Crash-Log (mit Größenlimit, ohne selbst bei nicht schreibbarem Pfad abzustürzen).
+  5. `de.json` und `en.json` bleiben 1:1 synchron; `engine/` `PySide6`-frei, `ui/` `pyarrow`-frei; `uv run ruff check .`, `uv run mypy` und `uv run pytest` komplett grün.
+
+* **Ziel-Tests (während Entwicklung):**
+  * `tests/test_phase41_startup_and_packaging.py` *(neu anlegen: `StartupSplash`-Lifecycle inkl. `finish`/Fehlerfall, Lazy-Import-Check dass `main.py` im `--version`/`run`-Pfad kein `PySide6` lädt, Crash-Log-Schreiben & Größenrotation, Spec-Prüfung für `ArpoGrid` `console=False` + `ArpoGrid-cli` `console=True` + kein `tkinter`)*
+  * `tests/test_release_workflows.py`
+  * `tests/test_i18n.py`
+  * `tests/test_phase38_macos.py`
+* **Abschluss-Check (am Ende von Phase 41):** `uv run ruff check .`, `uv run mypy`, volle Suite `uv run pytest`, danach Status von Phase 41 auf `abgeschlossen` setzen.
+
 

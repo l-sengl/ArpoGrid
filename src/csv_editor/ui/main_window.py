@@ -2,22 +2,17 @@
 
 from __future__ import annotations
 
-import datetime
-import faulthandler
 import os
 import sys
 import time
-import traceback
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, Literal, TextIO
+from typing import Any, Literal
 
 from PySide6.QtCore import (
-    QEvent,
     QItemSelectionModel,
     QLibraryInfo,
     QLocale,
-    QObject,
     QPointF,
     QProcess,
     QRectF,
@@ -26,7 +21,6 @@ from PySide6.QtCore import (
     QThreadPool,
     QTimer,
     QTranslator,
-    Signal,
 )
 from PySide6.QtGui import (
     QAction,
@@ -35,7 +29,6 @@ from PySide6.QtGui import (
     QColor,
     QDragEnterEvent,
     QDropEvent,
-    QFileOpenEvent,
     QIcon,
     QKeySequence,
     QPainter,
@@ -59,6 +52,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from csv_editor.crash_log import (
+    get_crash_log_path as get_crash_log_path,
+)
+from csv_editor.crash_log import (
+    install_crash_hook,
+)
 from csv_editor.engine.calc_parser import is_calc_error_value
 from csv_editor.engine.csv_engine import CsvEngine
 from csv_editor.engine.file_lock import (
@@ -134,6 +133,17 @@ from csv_editor.ui.dialogs.settings_dialog import SettingsDialog
 from csv_editor.ui.dialogs.sort_dialog import SortDialog
 from csv_editor.ui.dialogs.text_to_cols import TextToColumnsDialog
 from csv_editor.ui.formula_bar import FormulaBar
+from csv_editor.ui.splash import (
+    ArpoGridApplication as ArpoGridApplication,
+)
+from csv_editor.ui.splash import (
+    FileOpenEventController as FileOpenEventController,
+)
+from csv_editor.ui.splash import (
+    StartupSplash,
+    create_gui_application,
+    show_crash_dialog,
+)
 from csv_editor.ui.table_model import (
     PAGE_CACHE_BYTE_CAP_DEFAULT,
     PAGE_CACHE_BYTE_CAP_ECO,
@@ -3706,87 +3716,9 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
 
 
-_FAULT_LOG_HANDLE: TextIO | None = None
-
-
-def get_crash_log_path() -> Path:
-    """Return the path to the persistent crash log file in a private per-user directory."""
-    if sys.platform == "darwin":
-        base = Path.home() / "Library" / "Logs" / "ArpoGrid"
-    elif os.name == "nt":
-        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
-        base = (
-            Path(local_app_data) / "ArpoGrid" / "logs"
-            if local_app_data
-            else default_config_path().parent / "logs"
-        )
-    else:
-        xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
-        base = (
-            Path(xdg_state) / "ArpoGrid"
-            if xdg_state
-            else Path.home() / ".local" / "state" / "ArpoGrid"
-        )
-    return base / "csv_editor_crash.log"
-
-
-def _open_private_append(path: Path) -> TextIO:
-    """Open `path` for appending with private user-only permissions (`0o700` dir, `0o600` file)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if os.name == "posix":
-        try:
-            os.chmod(path.parent, 0o700)
-        except OSError:
-            pass
-        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-        fd = os.open(str(path), flags, 0o600)
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
-        return os.fdopen(fd, "a", encoding="utf-8")
-    return open(path, "a", encoding="utf-8")
-
-
 def install_exception_hook() -> None:
-    """Install a global `sys.excepthook` + `faulthandler` writing to a persistent crash log."""
-    global _FAULT_LOG_HANDLE
-    log_path = get_crash_log_path()
-    try:
-        if _FAULT_LOG_HANDLE is None or _FAULT_LOG_HANDLE.closed:
-            _FAULT_LOG_HANDLE = _open_private_append(log_path)
-        faulthandler.enable(file=_FAULT_LOG_HANDLE, all_threads=True)
-    except OSError:
-        pass
-
-    def _excepthook(
-        exc_type: type[BaseException], exc_value: BaseException, exc_tb: Any
-    ) -> None:
-        tb_text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
-        print(tb_text, file=sys.stderr)
-        try:
-            ts = datetime.datetime.now().isoformat(timespec="seconds")
-            with _open_private_append(log_path) as fh:
-                fh.write(f"\n=== Crash {ts} (PID {os.getpid()}) ===\n{tb_text}\n")
-        except OSError:
-            pass
-        if QApplication.instance() is not None:
-            QMessageBox.critical(
-                None,
-                t("dialogs.crash.title"),
-                safe_plain_dialog_text(
-                    t(
-                        "dialogs.crash.msg",
-                        error=exc_value,
-                        log_path=log_path,
-                        traceback=tb_text[:1000],
-                    )
-                ),
-            )
-
-    sys.excepthook = _excepthook
+    """Install a global `sys.excepthook` + `faulthandler` writing to the persistent crash log."""
+    install_crash_hook(on_exception=show_crash_dialog)
 
 
 _QT_TRANSLATOR: QTranslator | None = None
@@ -3811,112 +3743,47 @@ def install_qt_translator(app: QApplication, lang_code: str) -> QTranslator | No
     return None
 
 
-class FileOpenEventController(QObject):
-    """Handles macOS Finder/Dock `QFileOpenEvent` deliveries (before and after window startup)."""
-
-    file_open_requested = Signal(Path)
-
-    def __init__(self, parent: QObject | None = None) -> None:
-        super().__init__(parent)
-        self._main_window: MainWindow | None = None
-        self._pending_files: list[Path] = []
-
-    @property
-    def pending_files(self) -> tuple[Path, ...]:
-        return tuple(self._pending_files)
-
-    def attach_main_window(self, window: MainWindow) -> None:
-        """Bind `window` and flush any `QFileOpenEvent` paths queued during application startup."""
-        self._main_window = window
-        if self._pending_files:
-            queued = list(self._pending_files)
-            self._pending_files.clear()
-            for path in queued:
-                QTimer.singleShot(0, lambda p=path: self._dispatch(p))
-
-    def _dispatch(self, path: Path) -> None:
-        if self._main_window is not None:
-            self._main_window.handle_external_file_open(path)
-
-    def handle_event(self, event: QEvent) -> bool:
-        """Process a `QFileOpenEvent`; returns True when a supported local file was accepted."""
-        if event.type() != QEvent.Type.FileOpen or not isinstance(event, QFileOpenEvent):
-            return False
-        raw_path = event.file()
-        if not raw_path and event.url().isLocalFile():
-            raw_path = event.url().toLocalFile()
-        if not raw_path:
-            return False
-        path = Path(raw_path)
-        if not path.is_file() or not is_supported_open_file(path):
-            return False
-        self.file_open_requested.emit(path)
-        if self._main_window is not None:
-            QTimer.singleShot(0, lambda p=path: self._dispatch(p))
-        else:
-            self._pending_files.append(path)
-        event.accept()
-        return True
-
-    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
-        if self.handle_event(event):
-            return True
-        return super().eventFilter(watched, event)
-
-
-class ArpoGridApplication(QApplication):
-    """QApplication subclass routing macOS Finder/Dock `QFileOpenEvent` to `MainWindow`."""
-
-    file_open_requested = Signal(Path)
-
-    def __init__(self, argv: list[str]) -> None:
-        super().__init__(argv)
-        self._file_open_controller = FileOpenEventController(self)
-        self._file_open_controller.file_open_requested.connect(self.file_open_requested)
-
-    @property
-    def file_open_controller(self) -> FileOpenEventController:
-        return self._file_open_controller
-
-    def attach_main_window(self, window: MainWindow) -> None:
-        self._file_open_controller.attach_main_window(window)
-
-    def event(self, event: QEvent) -> bool:
-        if self._file_open_controller.handle_event(event):
-            return True
-        return super().event(event)
-
-
-def run_app(initial_file: Path | None = None) -> int:
+def run_app(
+    initial_file: Path | None = None,
+    *,
+    splash: StartupSplash | None = None,
+    manage_event_loop: bool | None = None,
+) -> int:
     """Create the QApplication, load saved language & Qt translator, and launch `MainWindow`."""
     settings = QSettings(SETTINGS_ORG, SETTINGS_APP)
     saved_lang = str(settings.value(SETTINGS_LANGUAGE_KEY, DEFAULT_LANGUAGE) or DEFAULT_LANGUAGE)
     set_language(saved_lang)
 
-    app = QApplication.instance()
-    created_app = False
-    if app is None:
-        QApplication.setHighDpiScaleFactorRoundingPolicy(
-            Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
-        )
-        app = ArpoGridApplication(sys.argv)
-        app.setApplicationName(t("window.app_name"))
-        app.setApplicationDisplayName("ArpoGrid")
-        app.setOrganizationName(SETTINGS_ORG)
-        app.setStyle("Fusion")
-        created_app = True
+    app, created_app = create_gui_application(sys.argv)
+    should_exec = created_app if manage_event_loop is None else manage_event_loop
 
     install_qt_translator(app, get_language())
     install_exception_hook()
 
-    window = MainWindow()
-    if isinstance(app, ArpoGridApplication):
-        app.attach_main_window(window)
-    window.show()
+    try:
+        if splash is not None:
+            splash.set_status(t("startup.initializing_window"), progress=0.75)
 
-    if initial_file is not None and initial_file.exists():
-        QTimer.singleShot(0, lambda: window.handle_external_file_open(initial_file))
+        window = MainWindow()
+        if isinstance(app, ArpoGridApplication):
+            app.attach_main_window(window)
 
-    if created_app:
+        if initial_file is not None and initial_file.exists():
+            if splash is not None:
+                splash.set_status(
+                    t("startup.opening_file", name=initial_file.name),
+                    progress=0.92,
+                )
+            QTimer.singleShot(0, lambda: window.handle_external_file_open(initial_file))
+
+        window.show()
+        if splash is not None:
+            splash.finish(window)
+    except Exception:
+        if splash is not None:
+            splash.safe_close()
+        raise
+
+    if should_exec:
         return int(app.exec())
     return 0

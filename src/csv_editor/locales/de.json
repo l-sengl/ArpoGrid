@@ -1170,5 +1170,13 @@
       "merge_row_desc": "Zeilenumbruch reparieren (Folgezeile angefügt)",
       "merge_row_done": "Folgezeile angefügt."
     }
+  },
+  "startup": {
+    "subtitle": "High-Performance CSV- & Tabellen-Editor",
+    "starting": "Starte ArpoGrid...",
+    "loading_ui": "Oberfläche wird geladen...",
+    "loading_engine": "Daten-Engine wird initialisiert...",
+    "initializing_window": "Hauptfenster wird vorbereitet...",
+    "opening_file": "Öffne Datei {name}..."
   }
 }
