@@ -515,6 +515,8 @@ def build_filter_sort_recipe_steps(
                 ),
                 "value2": f.value2,
                 "case_sensitive": f.case_sensitive,
+                "stage": f.stage,
+                "combinator": f.combinator,
             }
             for f in filters
         ]

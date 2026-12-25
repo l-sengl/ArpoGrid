@@ -46,6 +46,7 @@ from csv_editor.engine.types import (
 from csv_editor.engine.user_config import UserConfig, load_user_config, save_user_config
 from csv_editor.i18n import t
 from csv_editor.ui._text_safety import escape_html
+from csv_editor.ui.dialogs._widgets import LazyPopupComboBox
 from csv_editor.ui.dialogs.jagged_repair_dialog import JaggedRepairDialog
 
 _COMMON_ENCODINGS: tuple[str, ...] = (
@@ -221,8 +222,8 @@ class ImportWizardDialog(QDialog):
         # Spreadsheet sources (.xlsx/.xls/.xlsb/.ods): worksheet picker replaces CSV dialect.
         self.sheet_group = QGroupBox(t("dialogs.import_wizard.group_sheet"), self)
         sheet_form = QFormLayout(self.sheet_group)
-        self.sheet_combo = QComboBox(self)
-        self.sheet_combo.setMinimumContentsLength(18)
+        self.sheet_combo = LazyPopupComboBox(self, popup_min_width=220)
+        self.sheet_combo.setMinimumWidth(140)
         sheet_form.addRow(t("dialogs.import_wizard.sheet_label"), self.sheet_combo)
         options_row.addWidget(self.sheet_group, 1)
         left_group.setVisible(self._is_csv)
@@ -233,10 +234,10 @@ class ImportWizardDialog(QDialog):
         json_form = QFormLayout(self.json_group)
         self.json_layout_label = QLabel("", self)
         json_form.addRow(self.json_layout_label)
-        self.json_path_combo = QComboBox(self)
+        self.json_path_combo = LazyPopupComboBox(self, popup_min_width=220)
         self.json_path_combo.setEditable(True)
         self.json_path_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        self.json_path_combo.setMinimumContentsLength(18)
+        self.json_path_combo.setMinimumWidth(140)
         self.json_path_combo.setToolTip(t("dialogs.import_wizard.json_path_tooltip"))
         json_form.addRow(t("dialogs.import_wizard.json_path_label"), self.json_path_combo)
         self.json_flatten_check = QCheckBox(t("dialogs.import_wizard.json_flatten"), self)
@@ -251,10 +252,10 @@ class ImportWizardDialog(QDialog):
         # XML sources: record-element path, attribute columns, and namespace stripping.
         self.xml_group = QGroupBox(t("dialogs.import_wizard.group_xml"), self)
         xml_form = QFormLayout(self.xml_group)
-        self.xml_path_combo = QComboBox(self)
+        self.xml_path_combo = LazyPopupComboBox(self, popup_min_width=220)
         self.xml_path_combo.setEditable(True)
         self.xml_path_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        self.xml_path_combo.setMinimumContentsLength(18)
+        self.xml_path_combo.setMinimumWidth(140)
         self.xml_path_combo.setToolTip(t("dialogs.import_wizard.xml_path_tooltip"))
         xml_form.addRow(t("dialogs.import_wizard.xml_path_label"), self.xml_path_combo)
         self.xml_attrs_check = QCheckBox(
@@ -567,15 +568,15 @@ class ImportWizardDialog(QDialog):
                 old_combo.deleteLater()
             self.column_type_combos.clear()
 
+            type_options = get_import_column_type_options()
             for col_idx in range(len(headers)):
-                combo = QComboBox(self._type_clip_widget)
-                combo.setSizeAdjustPolicy(
-                    QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+                combo = LazyPopupComboBox(
+                    self._type_clip_widget,
+                    popup_min_width=220,
+                    min_hint_width=48,
                 )
-                combo.setMinimumContentsLength(6)
-                for label, value in get_import_column_type_options():
+                for label, value in type_options:
                     combo.addItem(label, value)
-                combo.view().setMinimumWidth(220)
                 combo.currentIndexChanged.connect(
                     lambda _idx, c=col_idx: self._on_column_dropdown_changed(c)
                 )

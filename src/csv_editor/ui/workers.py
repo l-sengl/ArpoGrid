@@ -9,6 +9,7 @@ from __future__ import annotations
 import functools
 from collections import OrderedDict
 from collections.abc import Callable, Collection, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
@@ -161,6 +162,51 @@ class _PageFetchSignals(QObject):
     done = Signal(int, int, object, object)
 
 
+@dataclass(frozen=True, slots=True)
+class PreparedPagePayload:
+    """Background-fetched viewport page with pre-computed heap byte estimates.
+
+    Supports legacy tuple unpacking (`data, formulas = payload` or
+    `data, formulas, row_numbers = payload`) for full backward compatibility.
+    """
+
+    page_data: dict[str, list[Any]]
+    page_formulas: dict[tuple[int, str], str] | None = None
+    page_row_numbers: list[int] | None = None
+    col_byte_estimates: dict[str, int] | None = None
+    row_numbers_bytes: int | None = None
+
+    def _as_legacy_tuple(self) -> tuple[Any, ...]:
+        if self.page_row_numbers is not None:
+            return (self.page_data, self.page_formulas, self.page_row_numbers)
+        return (self.page_data, self.page_formulas)
+
+    def __iter__(self) -> Any:
+        return iter(self._as_legacy_tuple())
+
+    def __len__(self) -> int:
+        return 3 if self.page_row_numbers is not None else 2
+
+    def __getitem__(self, idx: int) -> Any:
+        return self._as_legacy_tuple()[idx]
+
+
+def estimate_col_values_bytes(vals: Sequence[Any]) -> int:
+    """Fast approximate Python heap byte estimate for one cached page column list."""
+    n = len(vals)
+    total = 64 + n * 8
+    for v in vals:
+        if v is None:
+            continue
+        if isinstance(v, str):
+            total += 56 + len(v)
+        elif isinstance(v, (int, float)):
+            total += 28
+        else:
+            total += 48
+    return total
+
+
 class _PageFetchRunnable(QRunnable):
     """Background runnable that fetches one viewport page (or column slice) from `CsvEngine`."""
 
@@ -196,13 +242,29 @@ class _PageFetchRunnable(QRunnable):
             start_row = self._page_idx * self._page_size
             col_list = list(self._col_ids) if self._col_ids is not None else None
             if self._include_row_numbers:
-                payload: object = self._engine.fetch_page_bundle(
+                page_data, page_formulas, page_row_numbers = self._engine.fetch_page_bundle(
                     start_row, self._page_size, col_ids=col_list
                 )
             else:
-                payload = self._engine.fetch_page_with_formulas(
+                page_data, page_formulas = self._engine.fetch_page_with_formulas(
                     start_row, self._page_size, col_ids=col_list
                 )
+                page_row_numbers = None
+            col_byte_estimates = {
+                cid: estimate_col_values_bytes(vals) for cid, vals in page_data.items()
+            }
+            row_numbers_bytes = (
+                estimate_col_values_bytes(page_row_numbers)
+                if page_row_numbers is not None
+                else None
+            )
+            payload: object = PreparedPagePayload(
+                page_data=page_data,
+                page_formulas=page_formulas,
+                page_row_numbers=page_row_numbers,
+                col_byte_estimates=col_byte_estimates,
+                row_numbers_bytes=row_numbers_bytes,
+            )
         except Exception as exc:  # noqa: BLE001
             self._signals.failed.emit(self._generation, self._page_idx, str(exc))
         else:
@@ -241,7 +303,7 @@ class DebouncedPageFetcher(QObject):
         self,
         engine: CsvEngine,
         page_size: int = PAGE_SIZE,
-        debounce_ms: int = 15,
+        debounce_ms: int = 21,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -263,6 +325,7 @@ class DebouncedPageFetcher(QObject):
         self._pool.setMaxThreadCount(2)
 
         self._timer = QTimer(self)
+        self._timer.setTimerType(Qt.TimerType.CoarseTimer)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._dispatch_pending)
 

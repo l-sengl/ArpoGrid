@@ -14,7 +14,7 @@ import logging
 import math
 import re
 from collections import OrderedDict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from PySide6.QtCore import (
@@ -36,7 +36,11 @@ from csv_editor.engine.types import (
     excel_col_name,
 )
 from csv_editor.i18n import t
-from csv_editor.ui.workers import DebouncedPageFetcher
+from csv_editor.ui.workers import (
+    DebouncedPageFetcher,
+    PreparedPagePayload,
+    estimate_col_values_bytes,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -51,18 +55,7 @@ PHANTOM_ASYNC_ROW_THRESHOLD: int = 50_000
 
 def _estimate_col_values_bytes(vals: Sequence[Any]) -> int:
     """Fast approximate Python heap byte estimate for one cached page column list."""
-    n = len(vals)
-    total = 64 + n * 8
-    for v in vals:
-        if v is None:
-            continue
-        if isinstance(v, str):
-            total += 56 + len(v)
-        elif isinstance(v, (int, float)):
-            total += 28
-        else:
-            total += 48
-    return total
+    return estimate_col_values_bytes(vals)
 
 VALID_NUMBER_DISPLAY_FORMATS: frozenset[str] = frozenset(
     {"international", "german", "dot_only", "comma_only"}
@@ -70,6 +63,12 @@ VALID_NUMBER_DISPLAY_FORMATS: frozenset[str] = frozenset(
 
 _ALIGN_LEFT = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
 _ALIGN_RIGHT = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+_ROLE_DISPLAY = Qt.ItemDataRole.DisplayRole
+_ROLE_FOREGROUND = Qt.ItemDataRole.ForegroundRole
+_ROLE_FONT = Qt.ItemDataRole.FontRole
+_ROLE_TOOLTIP = Qt.ItemDataRole.ToolTipRole
+_ORIENT_HORIZONTAL = Qt.Orientation.Horizontal
+_ORIENT_VERTICAL = Qt.Orientation.Vertical
 
 _DATE_VALUE_RE = re.compile(
     r"^(?:"
@@ -163,7 +162,7 @@ class VirtualCsvTableModel(QAbstractTableModel):
         parent: QObject | None = None,
         page_size: int = PAGE_SIZE,
         max_cached_pages: int = MAX_CACHED_PAGES,
-        debounce_ms: int = 15,
+        debounce_ms: int = 21,
         phantom_enabled: bool = True,
         number_display_format: NumberDisplayFormat = "dot_only",
         max_cached_bytes: int | None = None,
@@ -916,46 +915,49 @@ class VirtualCsvTableModel(QAbstractTableModel):
         orientation: Qt.Orientation,
         role: int = Qt.ItemDataRole.DisplayRole,
     ) -> Any:
-        if role == Qt.ItemDataRole.FontRole and orientation == Qt.Orientation.Horizontal:
+        if role == _ROLE_DISPLAY:
+            if orientation == _ORIENT_HORIZONTAL:
+                if 0 <= section < self._col_count:
+                    return self._header_labels[section]
+                if self.is_phantom_col(section):
+                    return excel_col_name(section)
+                return None
+            if 0 <= section < self._row_count:
+                if self._filtered_unsorted:
+                    page_idx = section // self._page_size
+                    nums = self._page_row_numbers.get(page_idx)
+                    if nums is not None:
+                        local = section - page_idx * self._page_size
+                        if local < len(nums):
+                            return str(nums[local])
+                    return "…"
+                return str(section + 1)
+            if self.is_phantom_row(section):
+                if self._filtered_unsorted:
+                    return str(self._total_rows + 1 + (section - self._row_count))
+                return str(section + 1)
+            return None
+        if role == _ROLE_FOREGROUND:
+            if orientation == _ORIENT_VERTICAL:
+                if 0 <= section < self._row_count:
+                    if self._filtered_unsorted:
+                        return self._filtered_row_header_brush
+                    return None
+                if self.is_phantom_row(section):
+                    return self._phantom_header_brush
+                return None
+            if orientation == _ORIENT_HORIZONTAL and self.is_phantom_col(section):
+                return self._phantom_header_brush
+            return None
+        if role == _ROLE_FONT and orientation == _ORIENT_HORIZONTAL:
             if 0 <= section < self._col_count and self._col_ids[section] in self._filtered_col_ids:
                 return self._filtered_header_font
             return None
-        if role == Qt.ItemDataRole.ForegroundRole:
-            if orientation == Qt.Orientation.Horizontal and self.is_phantom_col(section):
-                return self._phantom_header_brush
-            if orientation == Qt.Orientation.Vertical:
-                if self.is_phantom_row(section):
-                    return self._phantom_header_brush
-                if self._filtered_unsorted and 0 <= section < self._row_count:
-                    return self._filtered_row_header_brush
-            return None
-        if role == Qt.ItemDataRole.ToolTipRole and orientation == Qt.Orientation.Horizontal:
+        if role == _ROLE_TOOLTIP and orientation == _ORIENT_HORIZONTAL:
             if 0 <= section < self._col_count:
                 tip = self._header_tooltips[section]
                 return tip or None
             return None
-        if role != Qt.ItemDataRole.DisplayRole:
-            return None
-        if orientation == Qt.Orientation.Horizontal:
-            if 0 <= section < self._col_count:
-                return self._header_labels[section]
-            if self.is_phantom_col(section):
-                return excel_col_name(section)
-            return None
-        if 0 <= section < self._row_count:
-            if self._filtered_unsorted:
-                page_idx = section // self._page_size
-                nums = self._page_row_numbers.get(page_idx)
-                if nums is not None:
-                    local = section - page_idx * self._page_size
-                    if local < len(nums):
-                        return str(nums[local])
-                return "…"
-            return str(section + 1)
-        if self.is_phantom_row(section):
-            if self._filtered_unsorted:
-                return str(self._total_rows + 1 + (section - self._row_count))
-            return str(section + 1)
         return None
 
     def flags(
@@ -1423,6 +1425,9 @@ class VirtualCsvTableModel(QAbstractTableModel):
         page_data: dict[str, list[Any]],
         page_formulas: dict[tuple[int, str], str] | None = None,
         page_row_numbers: list[int] | None = None,
+        *,
+        col_byte_estimates: Mapping[str, int] | None = None,
+        row_numbers_bytes: int | None = None,
     ) -> None:
         existing = self._page_cache.get(page_idx)
         col_bytes = self._page_col_bytes.setdefault(page_idx, {})
@@ -1430,13 +1435,21 @@ class VirtualCsvTableModel(QAbstractTableModel):
             stored_page = dict(page_data)
             self._page_cache[page_idx] = stored_page
             for cid, vals in stored_page.items():
-                b = _estimate_col_values_bytes(vals)
+                b = (
+                    col_byte_estimates[cid]
+                    if (col_byte_estimates is not None and cid in col_byte_estimates)
+                    else _estimate_col_values_bytes(vals)
+                )
                 col_bytes[cid] = b
                 self._cached_bytes += b
         else:
             for cid, vals in page_data.items():
                 old_b = col_bytes.get(cid, 0)
-                new_b = _estimate_col_values_bytes(vals)
+                new_b = (
+                    col_byte_estimates[cid]
+                    if (col_byte_estimates is not None and cid in col_byte_estimates)
+                    else _estimate_col_values_bytes(vals)
+                )
                 existing[cid] = vals
                 col_bytes[cid] = new_b
                 self._cached_bytes = max(0, self._cached_bytes - old_b + new_b)
@@ -1445,7 +1458,11 @@ class VirtualCsvTableModel(QAbstractTableModel):
         if page_row_numbers is not None:
             old_rb = self._page_row_num_bytes.get(page_idx, 0)
             nums_copy = list(page_row_numbers)
-            new_rb = _estimate_col_values_bytes(nums_copy)
+            new_rb = (
+                row_numbers_bytes
+                if row_numbers_bytes is not None
+                else _estimate_col_values_bytes(nums_copy)
+            )
             self._page_row_numbers[page_idx] = nums_copy
             self._page_row_num_bytes[page_idx] = new_rb
             self._cached_bytes = max(0, self._cached_bytes - old_rb + new_rb)
@@ -1477,7 +1494,15 @@ class VirtualCsvTableModel(QAbstractTableModel):
             return
         page_formulas: dict[tuple[int, str], str] | None = None
         page_row_numbers: list[int] | None = None
-        if isinstance(payload, tuple) and len(payload) == 3 and isinstance(payload[0], dict):
+        col_byte_estimates: Mapping[str, int] | None = None
+        row_numbers_bytes: int | None = None
+        if isinstance(payload, PreparedPagePayload):
+            page_data = payload.page_data
+            page_formulas = payload.page_formulas
+            page_row_numbers = payload.page_row_numbers
+            col_byte_estimates = payload.col_byte_estimates
+            row_numbers_bytes = payload.row_numbers_bytes
+        elif isinstance(payload, tuple) and len(payload) == 3 and isinstance(payload[0], dict):
             page_data = payload[0]
             if isinstance(payload[1], dict):
                 page_formulas = payload[1]
@@ -1491,7 +1516,14 @@ class VirtualCsvTableModel(QAbstractTableModel):
             page_data = payload
         else:
             return
-        self._store_page(page_idx, page_data, page_formulas, page_row_numbers)
+        self._store_page(
+            page_idx,
+            page_data,
+            page_formulas,
+            page_row_numbers,
+            col_byte_estimates=col_byte_estimates,
+            row_numbers_bytes=row_numbers_bytes,
+        )
 
         top_row = page_idx * self._page_size
         if top_row >= self._row_count or self._col_count <= 0:

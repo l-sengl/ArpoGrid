@@ -232,15 +232,20 @@ class ColumnRef:
     is_date: bool = False
 
 
+FilterCombinator = Literal["and", "or"]
+
+
 @dataclass(frozen=True, slots=True)
 class FilterCondition:
-    """Single column filter rule combined via logical AND across active filters."""
+    """Single column filter rule combined via logical AND/OR within ordered stages."""
 
     col_id: str
     op: FilterOperator
     value: Any = None
     value2: Any = None
     case_sensitive: bool = False
+    stage: int = 0
+    combinator: FilterCombinator = "and"
 
 
 @dataclass(frozen=True, slots=True)

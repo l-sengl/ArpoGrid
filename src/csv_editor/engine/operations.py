@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -258,54 +258,163 @@ def _build_filter_expr(cond: FilterCondition, dtype: pl.DataType) -> pl.Expr:
     raise ValueError(f"Unsupported filter operator: {op!r}")
 
 
-def _compile_filter_plan(
+@dataclass(frozen=True, slots=True)
+class _CompiledCondition:
+    cond: FilterCondition
+    py_regex: tuple[re.Pattern[str], bool] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _CompiledLocalStage:
+    conditions: tuple[_CompiledCondition, ...]
+    has_or: bool
+    has_py_regex: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _CompiledFilterPlan:
+    stages: tuple[_CompiledLocalStage, ...]
+    all_polars_native: bool
+
+
+def _group_filters_by_stage(
     filters: Sequence[FilterCondition],
-) -> tuple[list[FilterCondition], list[tuple[str, re.Pattern[str], bool]]]:
-    """Split filters into native Polars filters and Python-`re` fallback filters."""
-    polars_filters: list[FilterCondition] = []
-    py_regex_filters: list[tuple[str, re.Pattern[str], bool]] = []
+) -> list[list[FilterCondition]]:
+    """Group filters by ascending `stage`, preserving within-stage order."""
+    by_stage: dict[int, list[FilterCondition]] = {}
     for cond in filters:
-        if cond.op in ("regex", "not_regex"):
-            needle = "" if cond.value is None else str(cond.value)
-            err = validate_regex_pattern(needle, case_sensitive=cond.case_sensitive)
-            if err is not None:
-                raise ValueError(err)
-            if is_polars_regex_supported(needle, case_sensitive=cond.case_sensitive):
-                polars_filters.append(cond)
-            else:
-                flags = 0 if cond.case_sensitive else re.IGNORECASE
-                py_regex_filters.append(
-                    (cond.col_id, re.compile(needle, flags), cond.op == "not_regex")
-                )
+        by_stage.setdefault(cond.stage, []).append(cond)
+    return [by_stage[s] for s in sorted(by_stage)]
+
+
+def _compile_single_condition(cond: FilterCondition) -> _CompiledCondition:
+    if cond.op in ("regex", "not_regex"):
+        needle = "" if cond.value is None else str(cond.value)
+        err = validate_regex_pattern(needle, case_sensitive=cond.case_sensitive)
+        if err is not None:
+            raise ValueError(err)
+        if is_polars_regex_supported(needle, case_sensitive=cond.case_sensitive):
+            return _CompiledCondition(cond=cond, py_regex=None)
+        flags = 0 if cond.case_sensitive else re.IGNORECASE
+        return _CompiledCondition(
+            cond=cond,
+            py_regex=(re.compile(needle, flags), cond.op == "not_regex"),
+        )
+    return _CompiledCondition(cond=cond, py_regex=None)
+
+
+def _compile_filter_plan(filters: Sequence[FilterCondition]) -> _CompiledFilterPlan:
+    """Compile row-local filters grouped by stage into a vectorized/fallback filter plan."""
+    compiled_stages: list[_CompiledLocalStage] = []
+    all_native = True
+    for stage_conds in _group_filters_by_stage(filters):
+        compiled = tuple(_compile_single_condition(c) for c in stage_conds)
+        has_or = any(cc.cond.combinator == "or" for cc in compiled[1:])
+        has_py = any(cc.py_regex is not None for cc in compiled)
+        if has_py:
+            all_native = False
+        compiled_stages.append(
+            _CompiledLocalStage(
+                conditions=compiled,
+                has_or=has_or,
+                has_py_regex=has_py,
+            )
+        )
+    return _CompiledFilterPlan(
+        stages=tuple(compiled_stages),
+        all_polars_native=all_native,
+    )
+
+
+def _eval_py_regex_mask(
+    df: pl.DataFrame,
+    col_id: str,
+    compiled_re: re.Pattern[str],
+    negate: bool,
+    cancel: CancelToken | None = None,
+) -> pl.Series:
+    vals = df.get_column(col_id).cast(pl.String, strict=False).fill_null("").to_list()
+    search = compiled_re.search
+    mask: list[bool] = []
+    for idx, v in enumerate(vals):
+        if cancel is not None and (idx & 1023) == 0:
+            cancel.raise_if_cancelled()
+        matched = search(v) is not None
+        mask.append((not matched) if negate else matched)
+    return pl.Series("_py_re_mask", mask, dtype=pl.Boolean)
+
+
+def _build_stage_polars_expr(
+    stage: _CompiledLocalStage, schema: Mapping[str, pl.DataType]
+) -> pl.Expr:
+    first = stage.conditions[0].cond
+    stage_expr = _build_filter_expr(first, schema[first.col_id])
+    for cc in stage.conditions[1:]:
+        expr_i = _build_filter_expr(cc.cond, schema[cc.cond.col_id])
+        if cc.cond.combinator == "or":
+            stage_expr = stage_expr | expr_i
         else:
-            polars_filters.append(cond)
-    return polars_filters, py_regex_filters
+            stage_expr = stage_expr & expr_i
+    return stage_expr
 
 
 def _apply_filter_plan(
     df: pl.DataFrame,
-    polars_filters: Sequence[FilterCondition],
-    py_regex_filters: Sequence[tuple[str, re.Pattern[str], bool]],
+    plan: _CompiledFilterPlan,
     cancel: CancelToken | None = None,
 ) -> pl.DataFrame:
-    """Apply Polars-native filters first, then any Python-`re` fallback filters on a batch."""
-    if polars_filters:
-        mask_expr = pl.lit(True)
-        for cond in polars_filters:
-            mask_expr = mask_expr & _build_filter_expr(cond, df.schema[cond.col_id])
-        df = df.filter(mask_expr)
-    for col_id, compiled_re, negate in py_regex_filters:
+    """Apply compiled multi-stage filters (Polars-native fast path + OR-safe Python-re fallback)."""
+    if not plan.stages or df.height == 0:
+        return df
+
+    # Fast-path: all stages are pure Polars expressions -> single combined filter pass
+    if plan.all_polars_native:
+        total_expr: pl.Expr | None = None
+        for st in plan.stages:
+            stage_expr = _build_stage_polars_expr(st, df.schema)
+            total_expr = stage_expr if total_expr is None else (total_expr & stage_expr)
+        assert total_expr is not None
+        return df.filter(total_expr)
+
+    # General path with Python-re fallback: evaluate stage-by-stage; within OR stages never
+    # prematurely filter `df` before combining all sibling boolean masks.
+    for st in plan.stages:
         if df.height == 0:
             break
-        vals = df.get_column(col_id).cast(pl.String, strict=False).fill_null("").to_list()
-        search = compiled_re.search
-        mask: list[bool] = []
-        for idx, v in enumerate(vals):
-            if cancel is not None and (idx & 1023) == 0:
-                cancel.raise_if_cancelled()
-            matched = search(v) is not None
-            mask.append((not matched) if negate else matched)
-        df = df.filter(pl.Series("_py_re_mask", mask, dtype=pl.Boolean))
+        if not st.has_py_regex:
+            df = df.filter(_build_stage_polars_expr(st, df.schema))
+        elif not st.has_or:
+            native = [cc.cond for cc in st.conditions if cc.py_regex is None]
+            if native:
+                mask_expr = _build_filter_expr(native[0], df.schema[native[0].col_id])
+                for cond in native[1:]:
+                    mask_expr = mask_expr & _build_filter_expr(cond, df.schema[cond.col_id])
+                df = df.filter(mask_expr)
+            for cc in st.conditions:
+                if cc.py_regex is None or df.height == 0:
+                    continue
+                df = df.filter(
+                    _eval_py_regex_mask(df, cc.cond.col_id, cc.py_regex[0], cc.py_regex[1], cancel)
+                )
+        else:
+            stage_mask: pl.Series | None = None
+            for cc in st.conditions:
+                if cc.py_regex is None:
+                    m = df.select(
+                        _build_filter_expr(cc.cond, df.schema[cc.cond.col_id]).alias("_m")
+                    ).get_column("_m")
+                else:
+                    m = _eval_py_regex_mask(
+                        df, cc.cond.col_id, cc.py_regex[0], cc.py_regex[1], cancel
+                    )
+                if stage_mask is None:
+                    stage_mask = m
+                elif cc.cond.combinator == "or":
+                    stage_mask = stage_mask | m
+                else:
+                    stage_mask = stage_mask & m
+            assert stage_mask is not None
+            df = df.filter(stage_mask)
     return df
 
 
@@ -322,21 +431,87 @@ def _has_aggregate_filters(filters: Sequence[FilterCondition]) -> bool:
 
 def _segment_filter_stages(
     filters: Sequence[FilterCondition],
-) -> list[tuple[Literal["local", "aggregate"], list[FilterCondition]]]:
-    """Segment filters along their exact set order into local and aggregate stages."""
-    stages: list[tuple[Literal["local", "aggregate"], list[FilterCondition]]] = []
+) -> list[tuple[Literal["local", "aggregate", "aggregate_mixed"], list[FilterCondition]]]:
+    """Segment filters by ascending `stage` into local, single-aggregate, and mixed-OR stages.
+
+    Consecutive pure-local stages are coalesced so they run in a single 65k-batch pass.
+    Pure-AND stages containing aggregates are split sequentially (Phase 45 set-order semantics).
+    Stages mixing aggregates with `OR` run as an `aggregate_mixed` stage over the same input stream.
+    """
+    segments: list[
+        tuple[Literal["local", "aggregate", "aggregate_mixed"], list[FilterCondition]]
+    ] = []
     local_buf: list[FilterCondition] = []
-    for cond in filters:
-        if cond.op in _AGGREGATE_FILTER_OPS:
-            if local_buf:
-                stages.append(("local", local_buf))
-                local_buf = []
-            stages.append(("aggregate", [cond]))
+
+    def _flush_local() -> None:
+        nonlocal local_buf
+        if local_buf:
+            segments.append(("local", local_buf))
+            local_buf = []
+
+    for stage_conds in _group_filters_by_stage(filters):
+        has_agg = any(c.op in _AGGREGATE_FILTER_OPS for c in stage_conds)
+        if not has_agg:
+            local_buf.extend(stage_conds)
+            continue
+
+        has_or = any(c.combinator == "or" for c in stage_conds[1:])
+        if has_or:
+            _flush_local()
+            segments.append(("aggregate_mixed", list(stage_conds)))
         else:
-            local_buf.append(cond)
-    if local_buf:
-        stages.append(("local", local_buf))
-    return stages
+            # Pure-AND stage: evaluate sequentially in exact order (Phase 45 backward compatible)
+            for cond in stage_conds:
+                if cond.op in _AGGREGATE_FILTER_OPS:
+                    _flush_local()
+                    segments.append(("aggregate", [cond]))
+                else:
+                    local_buf.append(cond)
+
+    _flush_local()
+    return segments
+
+
+class _MonotonePosCursor:
+    """Streaming cursor converting a sorted UInt32 position IPC file into per-batch bool masks."""
+
+    def __init__(self, path: Path, total_count: int, temp_store: TempStore) -> None:
+        self._it: Iterator[np.ndarray] = (
+            _iter_row_id_chunks(path, total_count, temp_store)
+            if total_count > 0
+            else iter(())
+        )
+        self._buf: np.ndarray = np.empty(0, dtype=np.uint32)
+        self._pos: int = 0
+
+    def mask_for_range(self, batch_start: int, batch_len: int) -> pl.Series:
+        mask_arr = np.zeros(batch_len, dtype=np.bool_)
+        if batch_len <= 0:
+            return pl.Series("_agg_m", mask_arr)
+        batch_end = batch_start + batch_len
+        while True:
+            if self._pos >= int(self._buf.size):
+                nxt = next(self._it, None)
+                if nxt is None:
+                    break
+                self._buf = nxt
+                self._pos = 0
+            rem = self._buf[self._pos :]
+            if rem.size == 0:
+                self._pos = int(self._buf.size)
+                continue
+            if int(rem[0]) >= batch_end:
+                break
+            cut = int(np.searchsorted(rem, np.uint64(batch_end), side="left"))
+            if cut > 0:
+                local_idx = rem[:cut].astype(np.int64, copy=False) - batch_start
+                valid = local_idx[(local_idx >= 0) & (local_idx < batch_len)]
+                if valid.size > 0:
+                    mask_arr[valid] = True
+                self._pos += cut
+            else:
+                break
+        return pl.Series("_agg_m", mask_arr)
 
 
 def _evaluate_staged_filters_to_row_ids(
@@ -354,10 +529,10 @@ def _evaluate_staged_filters_to_row_ids(
     progress_end: int = 99,
     ooc_threshold_bytes: int | None = None,
 ) -> tuple[Path, int]:
-    """Evaluate ordered filter stages (mixing row-local and `non_unique`/`is_unique`).
+    """Evaluate ordered filter stages (mixing row-local, `OR`, and `non_unique`/`is_unique`).
 
     Each stage consumes the surviving `UInt32` row-ID stream of the preceding stage,
-    guaranteeing exact set-order semantics with projection pushdown and bounded RAM.
+    guaranteeing exact stage-order semantics with projection pushdown and bounded RAM.
     """
     stages = _segment_filter_stages(filters)
     # Fail-fast validation of all regex patterns before scanning data
@@ -400,7 +575,7 @@ def _evaluate_staged_filters_to_row_ids(
             stage_hi = progress_start + ((s_idx + 1) * span) // num_stages
 
             if stage_kind == "local":
-                stage_polars, stage_py_re = _compile_filter_plan(stage_conds)
+                stage_plan = _compile_filter_plan(stage_conds)
                 stage_col_ids: list[str] = []
                 seen_sc: set[str] = set()
                 for c in stage_conds:
@@ -415,8 +590,7 @@ def _evaluate_staged_filters_to_row_ids(
                         _rows: int = cur_rows,
                         _has_base: bool = cur_has_base_idx,
                         _cols: tuple[ColumnRef, ...] = stage_cols,
-                        _pf: list[FilterCondition] = stage_polars,
-                        _rf: list[tuple[str, re.Pattern[str], bool]] = stage_py_re,
+                        _plan: _CompiledFilterPlan = stage_plan,
                         _lo: int = stage_lo,
                         _hi: int = stage_hi,
                     ) -> Iterator[tuple[np.ndarray, np.ndarray]]:
@@ -434,7 +608,7 @@ def _evaluate_staged_filters_to_row_ids(
                                 use_cache=use_batch_cache,
                                 row_id_col="__row_id__",
                             ).with_columns(pl.Series("__base_row_idx__", base_chunk))
-                            filtered_df = _apply_filter_plan(df, _pf, _rf, cancel=cancel)
+                            filtered_df = _apply_filter_plan(df, _plan, cancel=cancel)
                             if filtered_df.height > 0:
                                 yield (
                                     filtered_df["__row_id__"]
@@ -470,8 +644,7 @@ def _evaluate_staged_filters_to_row_ids(
                         _rows: int = cur_rows,
                         _has_base: bool = cur_has_base_idx,
                         _cols: tuple[ColumnRef, ...] = stage_cols,
-                        _pf: list[FilterCondition] = stage_polars,
-                        _rf: list[tuple[str, re.Pattern[str], bool]] = stage_py_re,
+                        _plan: _CompiledFilterPlan = stage_plan,
                         _lo: int = stage_lo,
                         _hi: int = stage_hi,
                     ) -> Iterator[np.ndarray]:
@@ -489,7 +662,7 @@ def _evaluate_staged_filters_to_row_ids(
                                 row_id_col="__row_id__",
                             )
                             filtered_ids = _apply_filter_plan(
-                                df, _pf, _rf, cancel=cancel
+                                df, _plan, cancel=cancel
                             )["__row_id__"].to_numpy()
                             if filtered_ids.size > 0:
                                 yield filtered_ids.astype(np.uint32, copy=False)
@@ -513,7 +686,7 @@ def _evaluate_staged_filters_to_row_ids(
                         prefix=stage_prefix,
                         cancel=cancel,
                     )
-            else:
+            elif stage_kind == "aggregate":
                 cond = stage_conds[0]
                 assert cond.op in ("non_unique", "is_unique")
                 mode: Literal["non_unique", "is_unique"] = (
@@ -577,6 +750,223 @@ def _evaluate_staged_filters_to_row_ids(
                     progress_end=stage_hi,
                     ooc_threshold_bytes=ooc_threshold_bytes,
                 )
+            else:
+                # stage_kind == "aggregate_mixed": OR/AND combining aggregate + sibling conditions
+                compiled_entries: list[_CompiledCondition | None] = [
+                    None
+                    if c.op in _AGGREGATE_FILTER_OPS
+                    else _compile_single_condition(c)
+                    for c in stage_conds
+                ]
+                agg_indices = [
+                    i for i, c in enumerate(stage_conds) if c.op in _AGGREGATE_FILTER_OPS
+                ]
+                local_col_ids: list[str] = []
+                seen_lc: set[str] = set()
+                for c in stage_conds:
+                    if c.op not in _AGGREGATE_FILTER_OPS and c.col_id not in seen_lc:
+                        seen_lc.add(c.col_id)
+                        local_col_ids.append(c.col_id)
+                local_cols = tuple(col_map[cid] for cid in local_col_ids)
+
+                agg_pos_files: dict[int, tuple[Path, int]] = {}
+                agg_span = max(1, (stage_hi - stage_lo) * 2 // 3)
+                combine_lo = stage_lo + agg_span
+                try:
+                    for a_ord, c_idx in enumerate(agg_indices):
+                        a_cond = stage_conds[c_idx]
+                        a_mode: Literal["non_unique", "is_unique"] = (
+                            "non_unique" if a_cond.op == "non_unique" else "is_unique"
+                        )
+                        a_col = col_map[a_cond.col_id]
+                        a_lo = stage_lo + (a_ord * agg_span) // max(1, len(agg_indices))
+                        a_hi = stage_lo + ((a_ord + 1) * agg_span) // max(1, len(agg_indices))
+
+                        def _pos_key_batches(
+                            _path: Path | None = cur_path,
+                            _rows: int = cur_rows,
+                            _has_base: bool = cur_has_base_idx,
+                            _col: ColumnRef = a_col,
+                        ) -> Iterator[pl.DataFrame]:
+                            pos_offset = 0
+                            for ids_chunk, _base_chunk in _iter_candidates(
+                                _path, _rows, _has_base
+                            ):
+                                if cancel is not None:
+                                    cancel.raise_if_cancelled()
+                                n = int(ids_chunk.size)
+                                df = read_columns_as_polars_frame(
+                                    (_col,),
+                                    ids_chunk,
+                                    temp_store,
+                                    overlay=overlay,
+                                    use_cache=use_batch_cache,
+                                )
+                                pos_arr = np.arange(
+                                    pos_offset, pos_offset + n, dtype=np.uint32
+                                )
+                                yield df.with_columns(pl.Series("__row_id__", pos_arr))
+                                pos_offset += n
+
+                        pos_path, pos_count, _used_ooc = filter_unique_key_batches_hybrid(
+                            _pos_key_batches(),
+                            col_id=a_cond.col_id,
+                            mode=a_mode,
+                            case_sensitive=a_cond.case_sensitive,
+                            col_map=col_map,
+                            overlay=overlay,
+                            temp_store=temp_store,
+                            track_base_idx=False,
+                            output_prefix="agg_mask_pos",
+                            cancel=cancel,
+                            progress=progress,
+                            progress_start=a_lo,
+                            progress_end=a_hi,
+                            ooc_threshold_bytes=ooc_threshold_bytes,
+                        )
+                        agg_pos_files[c_idx] = (pos_path, pos_count)
+
+                    cursors = {
+                        c_idx: _MonotonePosCursor(p_path, p_cnt, temp_store)
+                        for c_idx, (p_path, p_cnt) in agg_pos_files.items()
+                    }
+
+                    def _eval_mixed_batch_mask(
+                        ids_chunk: np.ndarray,
+                        batch_start: int,
+                        _local_cols: tuple[ColumnRef, ...] = local_cols,
+                        _stage_conds: list[FilterCondition] = stage_conds,
+                        _cursors: dict[int, _MonotonePosCursor] = cursors,
+                        _compiled: list[_CompiledCondition | None] = compiled_entries,
+                    ) -> np.ndarray:
+                        n = int(ids_chunk.size)
+                        df_local = (
+                            read_columns_as_polars_frame(
+                                _local_cols,
+                                ids_chunk,
+                                temp_store,
+                                overlay=overlay,
+                                use_cache=use_batch_cache,
+                            )
+                            if _local_cols
+                            else None
+                        )
+                        stage_mask: pl.Series | None = None
+                        for c_idx, cond in enumerate(_stage_conds):
+                            if c_idx in _cursors:
+                                m = _cursors[c_idx].mask_for_range(batch_start, n)
+                            else:
+                                assert df_local is not None
+                                cc = _compiled[c_idx]
+                                assert cc is not None
+                                if cc.py_regex is None:
+                                    m = df_local.select(
+                                        _build_filter_expr(
+                                            cond, df_local.schema[cond.col_id]
+                                        ).alias("_m")
+                                    ).get_column("_m")
+                                else:
+                                    m = _eval_py_regex_mask(
+                                        df_local,
+                                        cond.col_id,
+                                        cc.py_regex[0],
+                                        cc.py_regex[1],
+                                        cancel,
+                                    )
+                            if stage_mask is None:
+                                stage_mask = m
+                            elif cond.combinator == "or":
+                                stage_mask = stage_mask | m
+                            else:
+                                stage_mask = stage_mask & m
+                        assert stage_mask is not None
+                        return stage_mask.to_numpy().astype(np.bool_, copy=False)
+
+                    if track_base_idx:
+                        def _mixed_pair_chunks(
+                            _path: Path | None = cur_path,
+                            _rows: int = cur_rows,
+                            _has_base: bool = cur_has_base_idx,
+                            _lo: int = combine_lo,
+                            _hi: int = stage_hi,
+                        ) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+                            processed = 0
+                            for ids_chunk, base_chunk in _iter_candidates(
+                                _path, _rows, _has_base
+                            ):
+                                if cancel is not None:
+                                    cancel.raise_if_cancelled()
+                                assert base_chunk is not None
+                                n = int(ids_chunk.size)
+                                mask_np = _eval_mixed_batch_mask(ids_chunk, processed)
+                                if np.any(mask_np):
+                                    yield (
+                                        ids_chunk[mask_np].astype(np.uint32, copy=False),
+                                        base_chunk[mask_np].astype(np.uint32, copy=False),
+                                    )
+                                processed += n
+                                pct = min(
+                                    _hi,
+                                    _lo
+                                    + int((processed * max(1, _hi - _lo)) // max(_rows, 1)),
+                                )
+                                progress(
+                                    pct,
+                                    t(
+                                        "engine.operations.filtering_progress",
+                                        processed=processed,
+                                        total=_rows,
+                                    ),
+                                )
+
+                        next_path, next_rows = write_view_row_id_chunks_with_base_idx(
+                            _mixed_pair_chunks(),
+                            temp_store=temp_store,
+                            prefix=stage_prefix,
+                            cancel=cancel,
+                        )
+                    else:
+                        def _mixed_id_chunks(
+                            _path: Path | None = cur_path,
+                            _rows: int = cur_rows,
+                            _has_base: bool = cur_has_base_idx,
+                            _lo: int = combine_lo,
+                            _hi: int = stage_hi,
+                        ) -> Iterator[np.ndarray]:
+                            processed = 0
+                            for ids_chunk, _base_chunk in _iter_candidates(
+                                _path, _rows, _has_base
+                            ):
+                                if cancel is not None:
+                                    cancel.raise_if_cancelled()
+                                n = int(ids_chunk.size)
+                                mask_np = _eval_mixed_batch_mask(ids_chunk, processed)
+                                if np.any(mask_np):
+                                    yield ids_chunk[mask_np].astype(np.uint32, copy=False)
+                                processed += n
+                                pct = min(
+                                    _hi,
+                                    _lo
+                                    + int((processed * max(1, _hi - _lo)) // max(_rows, 1)),
+                                )
+                                progress(
+                                    pct,
+                                    t(
+                                        "engine.operations.filtering_progress",
+                                        processed=processed,
+                                        total=_rows,
+                                    ),
+                                )
+
+                        next_path, next_rows = _write_row_id_chunks(
+                            _mixed_id_chunks(),
+                            temp_store=temp_store,
+                            prefix=stage_prefix,
+                            cancel=cancel,
+                        )
+                finally:
+                    for p_path, _p_cnt in agg_pos_files.values():
+                        temp_store.remove_file(p_path)
 
             if cur_is_temp and cur_path is not None:
                 temp_store.remove_file(cur_path)
@@ -628,10 +1018,9 @@ def apply_filters_and_sort_op(
     has_agg_filters = _has_aggregate_filters(filters)
     if has_agg_filters:
         _compile_filter_plan([f for f in filters if f.op not in _AGGREGATE_FILTER_OPS])
-        polars_filters: list[FilterCondition] = []
-        py_regex_filters: list[tuple[str, re.Pattern[str], bool]] = []
+        filter_plan = _CompiledFilterPlan(stages=(), all_polars_native=True)
     else:
-        polars_filters, py_regex_filters = _compile_filter_plan(filters)
+        filter_plan = _compile_filter_plan(filters)
     for s in sorts:
         if s.col_id not in col_map:
             raise KeyError(f"Unknown sort column id: {s.col_id!r}")
@@ -782,7 +1171,7 @@ def apply_filters_and_sort_op(
                         row_id_col="__row_id__",
                     )
                     filtered_ids = _apply_filter_plan(
-                        df, polars_filters, py_regex_filters, cancel=cancel
+                        df, filter_plan, cancel=cancel
                     )["__row_id__"].to_numpy()
                     if filtered_ids.size > 0:
                         yield filtered_ids.astype(np.uint32, copy=False)
@@ -827,7 +1216,7 @@ def apply_filters_and_sort_op(
                         )
                     )
                     filtered_df = _apply_filter_plan(
-                        df, polars_filters, py_regex_filters, cancel=cancel
+                        df, filter_plan, cancel=cancel
                     )
                     if filtered_df.height > 0:
                         f_ids = filtered_df["__row_id__"].to_numpy().astype(np.uint32, copy=False)
@@ -872,7 +1261,7 @@ def apply_filters_and_sort_op(
                     row_id_col="__row_id__",
                 )
                 if filters:
-                    df = _apply_filter_plan(df, polars_filters, py_regex_filters, cancel=cancel)
+                    df = _apply_filter_plan(df, filter_plan, cancel=cancel)
 
                 if df.height > 0:
                     yield df.select(["__row_id__", *sort_col_ids])
@@ -1145,7 +1534,7 @@ def distinct_column_sample_op(
             finally:
                 temp_store.remove_file(stage_path)
         else:
-            other_polars_filters, other_py_regex_filters = _compile_filter_plan(other_filters)
+            other_plan = _compile_filter_plan(other_filters)
             needed_ids: list[str] = [col_id]
             for cond in other_filters:
                 if cond.col_id not in needed_ids:
@@ -1164,7 +1553,7 @@ def distinct_column_sample_op(
                     use_cache=(temp_store.memory_mode != "eco"),
                 )
                 matched_series = _apply_filter_plan(
-                    df, other_polars_filters, other_py_regex_filters, cancel=cancel
+                    df, other_plan, cancel=cancel
                 )[col_id]
                 for val in matched_series.unique().head(limit + 1).to_list():
                     if _add_val(val):

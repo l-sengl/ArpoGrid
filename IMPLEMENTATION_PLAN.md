@@ -3229,7 +3229,7 @@ Aufgabe – Implementiere Teilpaket 39c (UI-, Clipboard-, OOC- & CI/Packaging-H�
 
 ### Phase 46 (UI-Responsiveness, Windows-Qt-Timer-Hygiene & Mehrstufiger Standardfilter mit `UND` / `ODER`, „Daten“-Menüpunkt & Calc-Toolbar-Symbol, ~1,5 Tage)
 
-> **Status:** `offen`
+> **Status:** `abgeschlossen`
 > **Relevante Dateien:** `src/csv_editor/engine/types.py` *(additiv optionale Felder auf `FilterCondition`)*, `src/csv_editor/engine/operations.py` *(gezielt `_compile_filter_plan`, `_apply_filter_plan`, `apply_filters_and_sort_op`)*, `src/csv_editor/engine/recipe.py` *(Serialisierung/Deserialisierung & `Recipe.validate()` für optionale `stage`/`combinator`-Felder)*, `src/csv_editor/ui/dialogs/import_wizard.py` *(gezielt `_rebuild_column_dropdowns` & Popup-Breite)*, `src/csv_editor/ui/dialogs/jagged_repair_dialog.py` *(gezielt `QComboBox`-Erzeugung in `rules_table`)*, `src/csv_editor/ui/dialogs/standard_filter_dialog.py` *(neu)*, `src/csv_editor/ui/workers.py`, `src/csv_editor/ui/table_model.py` *(gezielt `_estimate_col_values_bytes`, `_store_page`, `_on_page_loaded`, `debounce_ms`)*, `src/csv_editor/ui/main_window.py` *(gezielt Icon-Helper, Toolbar-Buttons, `data_menu`, `open_standard_filter_dialog`, `open_autofilter_dialog`, `_update_ui_state`, modale `Dialog(...)`-`deleteLater()`-Aufrufstellen)*, `src/csv_editor/ui/table_view.py` *(Spaltenkopf-Filter-Indikator für aktive Filter aus dem Standardfilter prüfen)*, `src/csv_editor/locales/de.json`, `src/csv_editor/locales/en.json`. *(Andere Dateien nur bei konkretem Bedarf z. B. Pflicht-Caller-Grep auf `FilterCondition` lesen; bestehende öffentliche Signaturen nicht brechen; `engine/` `PySide6`-frei, `ui/` `pyarrow`-frei!)*
 
 * **Hintergrund & Architektur-Konzept:**

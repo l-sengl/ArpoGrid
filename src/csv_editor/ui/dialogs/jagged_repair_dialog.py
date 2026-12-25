@@ -54,6 +54,7 @@ from csv_editor.engine.jagged_repair import (
 from csv_editor.engine.types import CancelToken, CsvImportConfig, excel_col_name
 from csv_editor.i18n import t
 from csv_editor.ui._text_safety import escape_html
+from csv_editor.ui.dialogs._widgets import LazyPopupComboBox
 from csv_editor.ui.workers import TaskWorker
 
 PREVIEW_MIN_SCAN_ROWS = 100
@@ -379,7 +380,7 @@ class JaggedRepairDialog(QDialog):
                 self._freetext_checks.append(ft_cb)
 
                 # Col 2: Stage-1 Anchor Rule ComboBox
-                anchor_combo = QComboBox(self.rules_table)
+                anchor_combo = LazyPopupComboBox(self.rules_table, popup_min_width=220)
                 for lbl, val in kind_options:
                     anchor_combo.addItem(lbl, val)
                 k_idx = anchor_combo.findData(rule.anchor_kind)
@@ -397,7 +398,7 @@ class JaggedRepairDialog(QDialog):
                 empty_edit.setEnabled(False)
                 stack.addWidget(empty_edit)
 
-                date_combo = QComboBox(stack)
+                date_combo = LazyPopupComboBox(stack, popup_min_width=220)
                 date_combo.setEditable(True)
                 for lbl, pat in date_presets:
                     date_combo.addItem(lbl, pat)

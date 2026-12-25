@@ -74,6 +74,7 @@ RecipeStepKind = Literal[
 
 VALID_RECIPE_STEP_KINDS: frozenset[str] = frozenset(get_args(RecipeStepKind))
 VALID_FILTER_OPERATORS: frozenset[str] = frozenset(get_args(FilterOperator))
+VALID_FILTER_COMBINATORS: frozenset[str] = frozenset(("and", "or"))
 VALID_LINE_TERMINATORS: frozenset[str] = frozenset(get_args(LineTerminatorOption))
 VALID_CONCRETE_LINE_TERMINATORS: frozenset[str] = frozenset(get_args(ConcreteLineTerminator))
 VALID_IMPORT_COLUMN_TYPES: frozenset[str] = frozenset(get_args(ImportColumnType))
@@ -663,6 +664,20 @@ def _validate_recipe_step(step: RecipeStep, idx: int) -> None:
                 raise ValueError(f"Unsupported filter operator: {raw_op!r}")
             if "case_sensitive" in flt:
                 _strict_bool(flt["case_sensitive"], f"{fp}.case_sensitive")
+            if "stage" in flt:
+                st_val = _strict_int(flt["stage"], f"{fp}.stage")
+                if st_val < 0:
+                    raise ValueError(
+                        t(
+                            "engine.recipe.err_invalid_field",
+                            field=f"{fp}.stage",
+                            reason="must be >= 0",
+                        )
+                    )
+            if "combinator" in flt:
+                _strict_choice(
+                    flt["combinator"], VALID_FILTER_COMBINATORS, f"{fp}.combinator"
+                )
             if raw_op in ("in_set", "not_in_set") and "value" in flt and flt["value"] is not None:
                 if not isinstance(flt["value"], (list, set, tuple, frozenset)):
                     raise ValueError(
@@ -984,6 +999,20 @@ class RecipeRunner:
             raw_op = f["op"]
             if not isinstance(raw_op, str) or raw_op not in VALID_FILTER_OPERATORS:
                 raise ValueError(f"Unsupported filter operator: {raw_op!r}")
+            stage_val = _strict_int(f.get("stage", 0), f"filters[{idx}].stage")
+            if stage_val < 0:
+                raise ValueError(
+                    t(
+                        "engine.recipe.err_invalid_field",
+                        field=f"filters[{idx}].stage",
+                        reason="must be >= 0",
+                    )
+                )
+            comb_val = _strict_choice(
+                f.get("combinator", "and"),
+                VALID_FILTER_COMBINATORS,
+                f"filters[{idx}].combinator",
+            )
             parsed.append(
                 FilterCondition(
                     col_id=_resolve_col_id(cols, f["col"]),
@@ -998,6 +1027,8 @@ class RecipeRunner:
                     case_sensitive=_strict_bool(
                         f.get("case_sensitive", False), f"filters[{idx}].case_sensitive"
                     ),
+                    stage=stage_val,
+                    combinator=comb_val,  # type: ignore[arg-type]
                 )
             )
         return parsed

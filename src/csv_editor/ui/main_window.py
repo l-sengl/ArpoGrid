@@ -6,6 +6,7 @@ import os
 import sys
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -131,6 +132,7 @@ from csv_editor.ui.dialogs.recipe_panel import (
 )
 from csv_editor.ui.dialogs.settings_dialog import SettingsDialog
 from csv_editor.ui.dialogs.sort_dialog import SortDialog
+from csv_editor.ui.dialogs.standard_filter_dialog import StandardFilterDialog
 from csv_editor.ui.dialogs.text_to_cols import TextToColumnsDialog
 from csv_editor.ui.formula_bar import FormulaBar
 from csv_editor.ui.splash import (
@@ -346,6 +348,80 @@ def _create_file_action_icon(
         )
         icon.addPixmap(
             _render_file_icon_pixmap(kind, disabled_color, 16, dpr, accent_off, window),
+            QIcon.Mode.Disabled,
+            QIcon.State.Off,
+        )
+    return icon
+
+
+def _render_standard_filter_icon_pixmap(
+    color: QColor,
+    accent: QColor,
+    logical_size: int = 16,
+    dpr: float = 1.0,
+) -> QPixmap:
+    """Render a crisp LibreOffice Calc-style filter funnel + rule bars vector icon."""
+    px_size = max(16, int(round(logical_size * dpr)))
+    pm = QPixmap(px_size, px_size)
+    pm.setDevicePixelRatio(dpr)
+    pm.fill(Qt.GlobalColor.transparent)
+
+    painter = QPainter(pm)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    scale = logical_size / 16.0
+    painter.scale(scale, scale)
+
+    funnel_pen = QPen(color)
+    funnel_pen.setWidthF(1.35)
+    funnel_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    funnel_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    painter.setPen(funnel_pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+
+    funnel = QPainterPath()
+    funnel.moveTo(1.5, 2.5)
+    funnel.lineTo(11.5, 2.5)
+    funnel.lineTo(7.8, 7.6)
+    funnel.lineTo(7.8, 13.5)
+    funnel.lineTo(5.2, 12.2)
+    funnel.lineTo(5.2, 7.6)
+    funnel.closeSubpath()
+    painter.drawPath(funnel)
+
+    bar_pen = QPen(accent)
+    bar_pen.setWidthF(1.5)
+    bar_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    painter.setPen(bar_pen)
+    painter.drawLine(QPointF(10.3, 7.2), QPointF(14.5, 7.2))
+    painter.drawLine(QPointF(10.3, 10.2), QPointF(14.5, 10.2))
+    painter.drawLine(QPointF(10.3, 13.2), QPointF(13.5, 13.2))
+
+    painter.end()
+    return pm
+
+
+def _dispose_modal_dialog(dialog: Any) -> None:
+    """Schedule Qt cleanup for a short-lived modal dialog (safe with minimal test stubs)."""
+    delete_later = getattr(dialog, "deleteLater", None)
+    if callable(delete_later):
+        delete_later()
+
+
+def _create_standard_filter_icon(palette: QPalette) -> QIcon:
+    """Create a theme-aware LibreOffice-style standard filter icon (Normal + Disabled)."""
+    icon = QIcon()
+    normal_color = palette.color(QPalette.ColorGroup.Active, QPalette.ColorRole.ButtonText)
+    disabled_color = palette.color(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText)
+    window = palette.color(QPalette.ColorGroup.Active, QPalette.ColorRole.Window)
+    accent_on = QColor("#7CC4FA") if window.lightness() < 128 else QColor("#1A5FB4")
+    for dpr in (1.0, 2.0):
+        icon.addPixmap(
+            _render_standard_filter_icon_pixmap(normal_color, accent_on, 16, dpr),
+            QIcon.Mode.Normal,
+            QIcon.State.Off,
+        )
+        icon.addPixmap(
+            _render_standard_filter_icon_pixmap(disabled_color, disabled_color, 16, dpr),
             QIcon.Mode.Disabled,
             QIcon.State.Off,
         )
@@ -658,6 +734,11 @@ class MainWindow(QMainWindow):
         self.action_sort = QAction(t("menu.actions.sort"), self)
         self.action_sort.triggered.connect(self.open_sort_dialog)
 
+        self.action_standard_filter = QAction(t("menu.actions.standard_filter"), self)
+        self.action_standard_filter.setIcon(_create_standard_filter_icon(self.palette()))
+        self.action_standard_filter.setToolTip(t("menu.actions.standard_filter_tooltip"))
+        self.action_standard_filter.triggered.connect(self.open_standard_filter_dialog)
+
         self.action_reset_filters = QAction(t("menu.actions.reset_filters"), self)
         self.action_reset_filters.triggered.connect(self.reset_all_filters)
 
@@ -753,6 +834,7 @@ class MainWindow(QMainWindow):
 
         data_menu = menu_bar.addMenu(t("menu.data"))
         data_menu.addAction(self.action_sort)
+        data_menu.addAction(self.action_standard_filter)
         data_menu.addAction(self.action_reset_filters)
         data_menu.addSeparator()
         data_menu.addAction(self.action_delete_visible_filtered)
@@ -885,6 +967,10 @@ class MainWindow(QMainWindow):
                 btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self.main_toolbar.addSeparator()
         self.main_toolbar.addAction(self.action_sort)
+        self.main_toolbar.addAction(self.action_standard_filter)
+        std_flt_btn = self.main_toolbar.widgetForAction(self.action_standard_filter)
+        if isinstance(std_flt_btn, QToolButton):
+            std_flt_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self.main_toolbar.addAction(self.action_reset_filters)
         self.main_toolbar.addAction(self.action_delete_visible_filtered)
         self.main_toolbar.addAction(self.action_keep_only_filtered)
@@ -1097,9 +1183,12 @@ class MainWindow(QMainWindow):
             config_path=target,
             parent=self,
         )
-        if dlg.exec() != SettingsDialog.DialogCode.Accepted:
-            return
-        new_cfg = dlg.get_config()
+        try:
+            if dlg.exec() != SettingsDialog.DialogCode.Accepted:
+                return
+            new_cfg = dlg.get_config()
+        finally:
+            _dispose_modal_dialog(dlg)
         if not new_cfg.last_open_dir and self._user_config.last_open_dir:
             new_cfg.last_open_dir = self._user_config.last_open_dir
         self.apply_user_config(new_cfg, persist=True)
@@ -1292,6 +1381,7 @@ class MainWindow(QMainWindow):
         self.action_find.setEnabled(has_doc)
         self.action_replace.setEnabled(can_edit)
         self.action_sort.setEnabled(has_doc)
+        self.action_standard_filter.setEnabled(has_doc)
         self.action_reset_filters.setEnabled(has_filters)
         self.action_delete_visible_filtered.setEnabled(can_delete_filtered)
         self.action_keep_only_filtered.setEnabled(can_delete_filtered)
@@ -1748,11 +1838,14 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, t("common.error"), safe_plain_dialog_text(str(exc)))
             return
         wizard.defaults_saved.connect(self._on_dialog_defaults_saved)
-        if wizard.exec() != ImportWizardDialog.DialogCode.Accepted:
-            self._restore_previous_lock_state(*prev_lock, staged_lock=staged_lock)
-            return
-        cfg = wizard.get_config()
-        repair_cfg = wizard.get_repair_config()
+        try:
+            if wizard.exec() != ImportWizardDialog.DialogCode.Accepted:
+                self._restore_previous_lock_state(*prev_lock, staged_lock=staged_lock)
+                return
+            cfg = wizard.get_config()
+            repair_cfg = wizard.get_repair_config()
+        finally:
+            _dispose_modal_dialog(wizard)
         if repair_cfg is not None:
             self.load_csv_repaired_config(
                 cfg,
@@ -1977,9 +2070,12 @@ class MainWindow(QMainWindow):
     ) -> bool:
         """Open Weg 2 'Erweitertes Einlesen (Struktur-Reparatur)' and re-import on accept."""
         dlg = JaggedRepairDialog(cfg, parent=self)
-        if dlg.exec() != JaggedRepairDialog.DialogCode.Accepted:
-            return False
-        repair_cfg = dlg.get_repair_config()
+        try:
+            if dlg.exec() != JaggedRepairDialog.DialogCode.Accepted:
+                return False
+            repair_cfg = dlg.get_repair_config()
+        finally:
+            _dispose_modal_dialog(dlg)
         effective_mode = open_mode if open_mode is not None else self._doc_open_mode
         return self.load_csv_repaired_config(cfg, repair_cfg, open_mode=effective_mode)
 
@@ -2170,9 +2266,12 @@ class MainWindow(QMainWindow):
             default_joiner=default_joiner,
             parent=self,
         )
-        if dlg.exec() != CollapseOverlongDialog.DialogCode.Accepted:
-            return
-        opts = dlg.get_options()
+        try:
+            if dlg.exec() != CollapseOverlongDialog.DialogCode.Accepted:
+                return
+            opts = dlg.get_options()
+        finally:
+            _dispose_modal_dialog(dlg)
 
         def _on_done(result: tuple[TableSnapshot, int, int]) -> None:
             new_snap, modified, dropped = result
@@ -2484,11 +2583,13 @@ class MainWindow(QMainWindow):
             default_only_visible=default_only_visible,
         )
         dialog.defaults_saved.connect(self._on_dialog_defaults_saved)
-        if dialog.exec() != ExportDialog.DialogCode.Accepted:
-            return False
-
-        cfg = dialog.get_config()
-        only_visible = dialog.only_visible()
+        try:
+            if dialog.exec() != ExportDialog.DialogCode.Accepted:
+                return False
+            cfg = dialog.get_config()
+            only_visible = dialog.only_visible()
+        finally:
+            _dispose_modal_dialog(dialog)
         self.export_csv_config(
             cfg,
             only_visible=only_visible,
@@ -2693,10 +2794,24 @@ class MainWindow(QMainWindow):
                 existing_conditions=existing_for_col,
                 parent=self,
             )
-            if dialog.exec() != AutoFilterDialog.DialogCode.Accepted:
-                return
+            try:
+                if dialog.exec() != AutoFilterDialog.DialogCode.Accepted:
+                    return
+                new_for_col = dialog.build_conditions()
+            finally:
+                dialog.deleteLater()
 
-            new_for_col = dialog.build_conditions()
+            if new_for_col:
+                existing_stage = next(
+                    (f.stage for f in cur_snap.active_filters if f.col_id == col.col_id),
+                    None,
+                )
+                target_stage = (
+                    existing_stage
+                    if existing_stage is not None
+                    else (max((f.stage for f in cur_snap.active_filters), default=-1) + 1)
+                )
+                new_for_col = [replace(c, stage=target_stage) for c in new_for_col]
             merged_filters = self._merge_column_filters(
                 cur_snap.active_filters, col.col_id, new_for_col
             )
@@ -2713,6 +2828,29 @@ class MainWindow(QMainWindow):
                 col.col_id, limit=1_000, cancel=cancel, progress=progress
             ),
             on_finished=_on_values_loaded,
+        )
+
+    def open_standard_filter_dialog(self) -> None:
+        """Open the multi-stage Standard Filter dialog (AND/OR groups & stage order)."""
+        snap = self._model.snapshot
+        if snap is None or not snap.columns:
+            return
+        dialog = StandardFilterDialog(
+            columns=snap.columns,
+            existing_filters=snap.active_filters,
+            parent=self,
+        )
+        try:
+            if dialog.exec() != StandardFilterDialog.DialogCode.Accepted:
+                return
+            new_filters = dialog.build_conditions()
+        finally:
+            _dispose_modal_dialog(dialog)
+
+        self._apply_filters_and_sort_async(
+            new_filters,
+            list(snap.active_sorts),
+            title=t("tasks.standard_filter_title"),
         )
 
     def reset_all_filters(self) -> None:
@@ -2764,9 +2902,12 @@ class MainWindow(QMainWindow):
             existing_sorts=snap.active_sorts,
             parent=self,
         )
-        if dialog.exec() != SortDialog.DialogCode.Accepted:
-            return
-        new_sorts = dialog.get_sorts()
+        try:
+            if dialog.exec() != SortDialog.DialogCode.Accepted:
+                return
+            new_sorts = dialog.get_sorts()
+        finally:
+            _dispose_modal_dialog(dialog)
         self._apply_filters_and_sort_async(
             list(snap.active_filters),
             new_sorts,
@@ -3105,9 +3246,12 @@ class MainWindow(QMainWindow):
             has_active_filters=bool(snap.active_filters),
             parent=self,
         )
-        if dlg.exec() != DeleteEveryNthDialog.DialogCode.Accepted:
-            return
-        n, offset, on_visible_only = dlg.get_params()
+        try:
+            if dlg.exec() != DeleteEveryNthDialog.DialogCode.Accepted:
+                return
+            n, offset, on_visible_only = dlg.get_params()
+        finally:
+            _dispose_modal_dialog(dlg)
 
         def _on_done(new_snap: TableSnapshot) -> None:
             removed = snap.total_rows - new_snap.total_rows
@@ -3133,9 +3277,12 @@ class MainWindow(QMainWindow):
         if snap is None or not snap.columns or self.is_read_only:
             return
         dlg = DeduplicateDialog(columns=snap.columns, parent=self)
-        if dlg.exec() != DeduplicateDialog.DialogCode.Accepted:
-            return
-        subset_ids, keep = dlg.get_params()
+        try:
+            if dlg.exec() != DeduplicateDialog.DialogCode.Accepted:
+                return
+            subset_ids, keep = dlg.get_params()
+        finally:
+            _dispose_modal_dialog(dlg)
         if not subset_ids:
             return
 
@@ -3163,9 +3310,12 @@ class MainWindow(QMainWindow):
         if snap is None or not snap.columns or self.is_read_only:
             return
         dlg = TextTransformDialog(columns=snap.columns, parent=self)
-        if dlg.exec() != TextTransformDialog.DialogCode.Accepted:
-            return
-        col_ids, mode = dlg.get_params()
+        try:
+            if dlg.exec() != TextTransformDialog.DialogCode.Accepted:
+                return
+            col_ids, mode = dlg.get_params()
+        finally:
+            _dispose_modal_dialog(dlg)
         if not col_ids:
             return
 
@@ -3204,10 +3354,13 @@ class MainWindow(QMainWindow):
             user_config=self._user_config,
             config_path=self._config_path,
         )
-        if dlg.exec() != TextToColumnsDialog.DialogCode.Accepted:
-            return
-        col_id, delimiter, max_splits = dlg.get_params()
-        trim_whitespace = dlg.trim_whitespace()
+        try:
+            if dlg.exec() != TextToColumnsDialog.DialogCode.Accepted:
+                return
+            col_id, delimiter, max_splits = dlg.get_params()
+            trim_whitespace = dlg.trim_whitespace()
+        finally:
+            _dispose_modal_dialog(dlg)
         if not delimiter:
             return
 
@@ -3254,9 +3407,12 @@ class MainWindow(QMainWindow):
                 parent=self,
                 preselect_only_initial=explicit_col,
             )
-            if dlg.exec() != MojibakeRepairDialog.DialogCode.Accepted:
-                return
-            cfg = dlg.get_config()
+            try:
+                if dlg.exec() != MojibakeRepairDialog.DialogCode.Accepted:
+                    return
+                cfg = dlg.get_config()
+            finally:
+                dlg.deleteLater()
             if not cfg.col_ids:
                 return
 
@@ -3326,10 +3482,12 @@ class MainWindow(QMainWindow):
             initial_col_ids=initial_col_ids,
             parent=self,
         )
-        if dlg.exec() != ColumnTypeDialog.DialogCode.Accepted:
-            return
-
-        cfg = dlg.get_config()
+        try:
+            if dlg.exec() != ColumnTypeDialog.DialogCode.Accepted:
+                return
+            cfg = dlg.get_config()
+        finally:
+            _dispose_modal_dialog(dlg)
         if not cfg.col_ids:
             return
 
@@ -3384,10 +3542,12 @@ class MainWindow(QMainWindow):
             user_config=self._user_config,
             config_path=self._config_path,
         )
-        if dlg.exec() != DateFormatDialog.DialogCode.Accepted:
-            return
-
-        cfg = dlg.get_config()
+        try:
+            if dlg.exec() != DateFormatDialog.DialogCode.Accepted:
+                return
+            cfg = dlg.get_config()
+        finally:
+            _dispose_modal_dialog(dlg)
         if not cfg.col_ids:
             return
 
@@ -3578,10 +3738,12 @@ class MainWindow(QMainWindow):
             initial_expr=initial_expr,
             parent=self,
         )
-        if dlg.exec() != PythonCalcDialog.DialogCode.Accepted:
-            return
-
-        target_name, overwrite_id, expr_text, mode, only_vis = dlg.get_params()
+        try:
+            if dlg.exec() != PythonCalcDialog.DialogCode.Accepted:
+                return
+            target_name, overwrite_id, expr_text, mode, only_vis = dlg.get_params()
+        finally:
+            _dispose_modal_dialog(dlg)
 
         def _on_done(new_snap: TableSnapshot) -> None:
             self._model.apply_snapshot(new_snap)
@@ -3614,8 +3776,11 @@ class MainWindow(QMainWindow):
         """Open the Recipe & Automation dialog (1-click templates & Polars script export)."""
         recipe = initial_recipe if initial_recipe is not None else self._engine.get_active_recipe()
         dlg = RecipePanelDialog(recipe=recipe, parent=self, is_external=is_external)
-        dlg.run_recipe_requested.connect(self.execute_recipe_async)
-        dlg.exec()
+        try:
+            dlg.run_recipe_requested.connect(self.execute_recipe_async)
+            dlg.exec()
+        finally:
+            _dispose_modal_dialog(dlg)
 
     def run_template_file_dialog(self) -> None:
         """Pick a `.csvrecipe.json` template, input CSV, and output CSV and execute async."""
