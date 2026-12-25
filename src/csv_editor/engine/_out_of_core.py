@@ -27,6 +27,10 @@ import numpy as np
 import polars as pl
 import pyarrow as pa
 
+from csv_editor.engine._arrow_utils import (
+    write_row_id_chunks,
+    write_view_row_id_chunks_with_base_idx,
+)
 from csv_editor.engine.dates import build_parse_datetime_expr, detect_date_sort_mode
 from csv_editor.engine.numbers import build_parse_float_expr
 from csv_editor.engine.overlay import EditOverlay
@@ -241,7 +245,7 @@ class _KeyIpcSpillWriter:
         # Check if any column requires widening to String compared to current spill schema
         widened: dict[str, pl.DataType] | None = None
         for col_name, target_dt in self._schema.items():
-            if col_name == "__row_id__":
+            if col_name in ("__row_id__", "__base_row_idx__"):
                 continue
             cur_dt = df.schema[col_name]
             if cur_dt != target_dt and target_dt != pl.String:
@@ -1525,5 +1529,376 @@ def deduplicate_key_batches_hybrid(
     finally:
         query = None
         lf = None
+        _safe_remove_temp_file(temp_store, keys_path)
+        pa.default_memory_pool().release_unused()
+
+
+# ---------------------------------------------------------------------------
+# Hybrid RAM-First / Polars-2.2 Out-of-Core Unique / Non-Unique Column Filter
+# ---------------------------------------------------------------------------
+
+
+def _normalize_unique_key_frame(
+    df: pl.DataFrame,
+    col_id: str,
+    target_dtype: pl.DataType,
+    case_sensitive: bool,
+    track_base_idx: bool,
+) -> pl.DataFrame:
+    """Normalize `col_id` into `__key__`, dropping empty (`None`/`""`) rows."""
+    cur_dt = df.schema[col_id]
+    col_expr = pl.col(col_id)
+
+    if target_dtype == pl.String or cur_dt == pl.String:
+        if cur_dt == pl.Boolean:
+            str_expr = (
+                pl.when(col_expr)
+                .then(pl.lit("True"))
+                .when(~col_expr)
+                .then(pl.lit("False"))
+                .otherwise(None)
+            )
+        elif cur_dt == pl.String:
+            str_expr = col_expr
+        else:
+            str_expr = col_expr.cast(pl.String, strict=False)
+        key_expr = (
+            pl.when(str_expr.is_null() | (str_expr == ""))
+            .then(None)
+            .otherwise(str_expr if case_sensitive else str_expr.str.to_lowercase())
+            .alias("__key__")
+        )
+    else:
+        cast_expr = (
+            col_expr
+            if cur_dt == target_dtype
+            else col_expr.cast(target_dtype, strict=False)
+        )
+        key_expr = cast_expr.alias("__key__")
+
+    select_cols: list[pl.Expr] = [pl.col("__row_id__")]
+    if track_base_idx:
+        select_cols.append(pl.col("__base_row_idx__"))
+    select_cols.append(key_expr)
+    return df.select(select_cols).filter(pl.col("__key__").is_not_null())
+
+
+def filter_unique_key_batches_hybrid(
+    key_batches: Iterable[pl.DataFrame],
+    *,
+    col_id: str,
+    mode: Literal["non_unique", "is_unique"],
+    case_sensitive: bool,
+    col_map: Mapping[str, ColumnRef],
+    overlay: EditOverlay,
+    temp_store: TempStore,
+    track_base_idx: bool,
+    output_prefix: str = "view_row_ids",
+    cancel: CancelToken | None = None,
+    progress: ProgressCallback = noop_progress,
+    progress_start: int = 0,
+    progress_end: int = 99,
+    ooc_threshold_bytes: int | None = None,
+) -> tuple[Path, int, bool]:
+    """Filter candidate row batches by `non_unique` (`count > 1`) or `is_unique` (`count == 1`).
+
+    - Empty cells (`None` / `""`) are excluded from both modes.
+    - **RAM-First Fast-Path (within budget):** keeps normalized keys in RAM (`0` temp disk writes).
+    - **Out-of-Core Spill Path (budget overflow or eco threshold):** spills normalized keys to an
+      LZ4-compressed Arrow IPC file via `TempStore`, computes `duplicated_keys` (`count > 1`)
+      with Polars streaming (`engine="streaming"`), and filters via in-RAM `is_in` or streaming
+      `semi`/`anti` join (so `is_unique` never collects all N unique values in RAM).
+    """
+    target_dtype = predict_unified_key_schema([col_id], col_map, overlay)[col_id]
+    spill_threshold = compute_ooc_key_budget_bytes(temp_store, ooc_threshold_bytes)
+
+    spill_schema: dict[str, pl.DataType] = {"__row_id__": pl.UInt32()}
+    if track_base_idx:
+        spill_schema["__base_row_idx__"] = pl.UInt32()
+    spill_schema["__key__"] = target_dtype
+
+    out_cols = ["__row_id__", "__base_row_idx__"] if track_base_idx else ["__row_id__"]
+
+    def _write_frames_to_output(frames: Iterable[pl.DataFrame]) -> tuple[Path, int]:
+        if track_base_idx:
+            def _pair_chunks() -> Iterator[tuple[np.ndarray, np.ndarray]]:
+                for f in frames:
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    if f.height > 0:
+                        yield (
+                            f["__row_id__"].to_numpy().astype(np.uint32, copy=False),
+                            f["__base_row_idx__"].to_numpy().astype(np.uint32, copy=False),
+                        )
+
+            return write_view_row_id_chunks_with_base_idx(
+                _pair_chunks(),
+                temp_store=temp_store,
+                prefix=output_prefix,
+                cancel=cancel,
+            )
+
+        def _id_chunks() -> Iterator[np.ndarray]:
+            for f in frames:
+                if cancel is not None:
+                    cancel.raise_if_cancelled()
+                if f.height > 0:
+                    yield f["__row_id__"].to_numpy().astype(np.uint32, copy=False)
+
+        return write_row_id_chunks(
+            _id_chunks(),
+            temp_store=temp_store,
+            prefix=output_prefix,
+            cancel=cancel,
+        )
+
+    ram_frames: list[pl.DataFrame] = []
+    ram_bytes = 0
+    total_non_empty = 0
+    spill_writer: _KeyIpcSpillWriter | None = None
+
+    try:
+        for raw_df in key_batches:
+            if cancel is not None:
+                cancel.raise_if_cancelled()
+            if raw_df.height == 0:
+                continue
+            norm_df = _normalize_unique_key_frame(
+                raw_df, col_id, target_dtype, case_sensitive, track_base_idx
+            )
+            if norm_df.height == 0:
+                continue
+            total_non_empty += norm_df.height
+            batch_bytes = int(norm_df.estimated_size())
+
+            if spill_writer is None:
+                if ram_bytes + batch_bytes > spill_threshold:
+                    temp_store.evict_read_cache()
+                    spill_writer = _KeyIpcSpillWriter(
+                        temp_store=temp_store,
+                        prefix="uniq_keys",
+                        initial_schema=spill_schema,
+                    )
+                    for prev_df in ram_frames:
+                        if cancel is not None:
+                            cancel.raise_if_cancelled()
+                        spill_writer.write_frame(prev_df, cancel=cancel)
+                    ram_frames.clear()
+                    ram_bytes = 0
+                    spill_writer.write_frame(norm_df, cancel=cancel)
+                else:
+                    ram_frames.append(norm_df)
+                    ram_bytes += batch_bytes
+            else:
+                spill_writer.write_frame(norm_df, cancel=cancel)
+    except BaseException:
+        if spill_writer is not None:
+            spill_writer.abort()
+        raise
+
+    if cancel is not None and cancel.is_cancelled:
+        if spill_writer is not None:
+            spill_writer.abort()
+        cancel.raise_if_cancelled()
+
+    if total_non_empty == 0:
+        if spill_writer is not None:
+            spill_writer.abort()
+        out_path, out_count = _write_frames_to_output(())
+        return out_path, out_count, False
+
+    mid_pct = progress_start + max(1, (progress_end - progress_start) * 2 // 3)
+    progress(mid_pct, t("engine.operations.filtering_unique_counting"))
+
+    # Path A: RAM-First Fast-Path (0 temp disk writes)
+    if spill_writer is None:
+        key_dtypes = {f.schema["__key__"] for f in ram_frames}
+        if len(key_dtypes) > 1:
+            unified_ram: dict[str, pl.DataType] = {"__row_id__": pl.UInt32()}
+            if track_base_idx:
+                unified_ram["__base_row_idx__"] = pl.UInt32()
+            unified_ram["__key__"] = pl.String()
+            aligned = [_align_frame_to_schema(f, unified_ram) for f in ram_frames]
+            combined = pl.concat(aligned, rechunk=False)
+            if not case_sensitive:
+                combined = combined.with_columns(pl.col("__key__").str.to_lowercase())
+            del aligned
+        else:
+            combined = pl.concat(ram_frames, rechunk=False)
+        del ram_frames
+
+        is_dup_expr = pl.col("__key__").is_duplicated()
+        matched = combined.filter(is_dup_expr if mode == "non_unique" else (~is_dup_expr))
+        del combined
+
+        progress(progress_end, t("engine.operations.filtering_unique_applying"))
+        out_path, out_count = _write_frames_to_output((matched.select(out_cols),))
+        del matched
+        return out_path, out_count, False
+
+    # Path B: Out-of-Core Streaming Path via spilled LZ4 Arrow IPC scratch file
+    keys_path = spill_writer.close()
+    key_dtype = spill_writer.schema["__key__"]
+    dup_keys_path: Path | None = None
+    dup_spill_writer: _KeyIpcSpillWriter | None = None
+    dup_lf: pl.LazyFrame | None = None
+    join_lf: pl.LazyFrame | None = None
+    try:
+        with temp_store.pin_paths(keys_path):
+            dup_lf = (
+                scan_ipc_no_mmap(keys_path)
+                .select("__key__")
+                .group_by("__key__")
+                .len()
+                .filter(pl.col("len") > 1)
+                .select("__key__")
+            )
+
+            dup_ram_frames: list[pl.DataFrame] = []
+            dup_ram_bytes = 0
+            dup_total_rows = 0
+
+            dup_iter = iter(
+                dup_lf.collect_batches(
+                    chunk_size=BATCH_SIZE,
+                    lazy=True,
+                    engine="streaming",
+                )
+            )
+            try:
+                for dup_batch in dup_iter:
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    if dup_batch.height == 0:
+                        continue
+                    dup_total_rows += dup_batch.height
+                    b_bytes = int(dup_batch.estimated_size())
+                    if dup_spill_writer is None:
+                        if dup_ram_bytes + b_bytes > spill_threshold:
+                            dup_spill_writer = _KeyIpcSpillWriter(
+                                temp_store=temp_store,
+                                prefix="uniq_dups",
+                                initial_schema={"__key__": key_dtype},
+                            )
+                            for prev_dup in dup_ram_frames:
+                                if cancel is not None:
+                                    cancel.raise_if_cancelled()
+                                dup_spill_writer.write_frame(prev_dup, cancel=cancel)
+                            dup_ram_frames.clear()
+                            dup_ram_bytes = 0
+                            dup_spill_writer.write_frame(dup_batch, cancel=cancel)
+                        else:
+                            dup_ram_frames.append(dup_batch)
+                            dup_ram_bytes += b_bytes
+                    else:
+                        dup_spill_writer.write_frame(dup_batch, cancel=cancel)
+            finally:
+                del dup_iter
+            dup_lf = None
+
+            if dup_spill_writer is not None:
+                dup_keys_path = dup_spill_writer.close()
+                dup_spill_writer = None
+
+            progress(progress_end, t("engine.operations.filtering_unique_applying"))
+
+            # Subcase B1: No duplicated keys at all
+            if dup_total_rows == 0:
+                if mode == "non_unique":
+                    out_path, out_count = _write_frames_to_output(())
+                    return out_path, out_count, True
+
+                # Every row in `keys_path` is non-empty and unique
+                def _iter_all_non_empty() -> Iterator[pl.DataFrame]:
+                    batch_iter = iter(
+                        scan_ipc_no_mmap(keys_path)
+                        .select(out_cols)
+                        .collect_batches(
+                            chunk_size=BATCH_SIZE,
+                            maintain_order=True,
+                            lazy=True,
+                            engine="streaming",
+                        )
+                    )
+                    try:
+                        yield from batch_iter
+                    finally:
+                        del batch_iter
+
+                out_path, out_count = _write_frames_to_output(_iter_all_non_empty())
+                return out_path, out_count, True
+
+            # Subcase B2: Duplicated keys fit in RAM -> single streaming scan over `keys_path`
+            if dup_keys_path is None:
+                dup_series = pl.concat(dup_ram_frames, rechunk=False)["__key__"]
+                dup_ram_frames.clear()
+
+                def _iter_filtered_by_ram_dups() -> Iterator[pl.DataFrame]:
+                    batch_iter = iter(
+                        scan_ipc_no_mmap(keys_path).collect_batches(
+                            chunk_size=BATCH_SIZE,
+                            maintain_order=True,
+                            lazy=True,
+                            engine="streaming",
+                        )
+                    )
+                    try:
+                        for batch_df in batch_iter:
+                            if cancel is not None:
+                                cancel.raise_if_cancelled()
+                            if batch_df.height == 0:
+                                continue
+                            in_dup = pl.col("__key__").is_in(dup_series.implode())
+                            matched_b = batch_df.filter(
+                                in_dup if mode == "non_unique" else (~in_dup)
+                            )
+                            if matched_b.height > 0:
+                                yield matched_b.select(out_cols)
+                    finally:
+                        del batch_iter
+
+                try:
+                    out_path, out_count = _write_frames_to_output(_iter_filtered_by_ram_dups())
+                finally:
+                    del dup_series
+                return out_path, out_count, True
+
+            # Subcase B3: Even duplicated keys spilled -> Polars 2.2 streaming semi/anti join
+            with temp_store.pin_paths(dup_keys_path):
+                join_how: Literal["semi", "anti"] = "semi" if mode == "non_unique" else "anti"
+                join_lf = (
+                    scan_ipc_no_mmap(keys_path)
+                    .join(
+                        scan_ipc_no_mmap(dup_keys_path),
+                        on="__key__",
+                        how=join_how,
+                        maintain_order="left",
+                    )
+                    .select(out_cols)
+                )
+
+                def _iter_joined_batches() -> Iterator[pl.DataFrame]:
+                    assert join_lf is not None
+                    batch_iter = iter(
+                        join_lf.collect_batches(
+                            chunk_size=BATCH_SIZE,
+                            maintain_order=True,
+                            lazy=True,
+                            engine="streaming",
+                        )
+                    )
+                    try:
+                        yield from batch_iter
+                    finally:
+                        del batch_iter
+
+                out_path, out_count = _write_frames_to_output(_iter_joined_batches())
+                return out_path, out_count, True
+    finally:
+        if dup_spill_writer is not None:
+            dup_spill_writer.abort()
+        join_lf = None
+        dup_lf = None
+        _safe_remove_temp_file(temp_store, dup_keys_path)
         _safe_remove_temp_file(temp_store, keys_path)
         pa.default_memory_pool().release_unused()

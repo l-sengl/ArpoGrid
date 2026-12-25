@@ -3070,4 +3070,203 @@ Aufgabe – Implementiere Teilpaket 39c (UI-, Clipboard-, OOC- & CI/Packaging-H�
   * `tests/test_i18n.py`
 * **Abschluss-Check (am Ende von Phase 42):** `uv run ruff check .`, `uv run mypy`, volle Suite `uv run pytest`, danach Status von Phase 42 auf `abgeschlossen` setzen.
 
+---
+
+### Phase 43 (Concurrency-Härtung & gezielte TempStore-GC: Atomare Stale-Lock-Übernahme, sicheres `release()` & Edit-Commit-Effizienz, ~0,5–1 Tag)
+
+> **Status:** `offen`
+> **Relevante Dateien:** `src/csv_editor/engine/file_lock.py`, `src/csv_editor/engine/csv_engine.py` *(gezielt `_iter_live_snapshots`, `_gc_temp_store`, `_try_pin_snapshot_with_formulas`, `_check_commit_locked`, `_push_snapshot`, `clear_history`)*, `src/csv_editor/engine/temp_store.py` *(gezielt `release_unreferenced` & `_pending_deletes`)*, `src/csv_editor/engine/exporter.py` *(nur `has_external_modification`-Aufrufstelle gezielt prüfen)*. *(Andere Dateien nur bei konkretem Bedarf z. B. Pflicht-Caller-Grep lesen; bestehende öffentliche Signaturen in `types.py`/`csv_engine.py` nicht brechen; `engine/` bleibt 100 % `PySide6`-frei!)*
+
+* **Architektur-Hinweis (bewusste Abgrenzung):**
+  * **Kein Dateiinhalt-Hash beim Speichern:** `FileFingerprint` darf für 5-GB-Dateien (und langsame SMB-/WorkSpaces-Laufwerke) **keinen** vollständigen Content-Hash berechnen. Eine optionale Härtung nutzt ausschließlich kostenlose `stat()`-Metadaten (0 Extra-Disk-Reads).
+  * **`read_columns_for_physical_ids()` nicht blind umschreiben:** Der allgemeine Python-Scatter-Pfad in `exporter.py` bedient primär 1.024-Zeilen-Viewport-Seiten und den Fallback-Export (nicht den schnellen Polars-UTF-8-Export) und wird ohne vorherigen reproduzierbaren Benchmark nicht auf NumPy-Object-Arrays umgebaut.
+
+* **Aufgaben:**
+  1. **Atomare Stale-Lock-Übernahme ohne TOCTOU-Race (`src/csv_editor/engine/file_lock.py`):**
+     * In `DocumentLockManager._acquire_locked()` die Stale-Lock-Übernahme so absichern, dass zwei gleichzeitig konkurrierende Prozesse niemals beide `acquired=True` erhalten können.
+     * Übernahme über eine kurzlebige, exklusive Guard-Datei (`O_CREAT | O_EXCL | O_NOFOLLOW`, z. B. `.<lockname>.takeover`) serialisieren:
+       * Nur der eine Prozess, der die Guard-Datei exklusiv anlegen kann, darf das veraltete Haupt-Lock übernehmen.
+       * **Nach** Erwerb der Guard-Datei nochmals verifizieren, dass das Haupt-Lock auf Disk noch exakt der zuvor erkannte veraltete Zustand ist (`token`/`lstat`), bevor per `_write_lock_file_atomic()` ersetzt wird (verhindert Überschreiben eines zwischenzeitlich regulär per `O_CREAT | O_EXCL` angelegten frischen Locks).
+       * Guard-Datei im `finally`-Block deterministisch per `unlink(missing_ok=True)` aufräumen; für nach einem Prozessabsturz verwaiste Guard-Dateien ein kurzes Stale-Timeout (z. B. `> 10 s`) vorsehen.
+       * Verlierer im Takeover-Rennen liefern sauber `acquired=False` mit dem aktuellen `FileLockInfo`-Konflikt zurück.
+  2. **Sichere Lock-Freigabe ohne Löschen fremder/unlesbarer Lockfiles (`src/csv_editor/engine/file_lock.py`):**
+     * In `DocumentLockManager.release()` die gefährliche Bedingung `if info is None or (info.token == token and info.pid == self._pid):` strikt auf **eindeutigen eigenen Besitz** verengen (`if info is not None and bool(info.token) and info.token == token and info.pid == self._pid:` – Parität mit `refresh_heartbeat()`).
+     * Verhindert das versehentliche Löschen eines gerade im Aufbau befindlichen (`_try_create_exclusive()`) oder unter Windows kurzzeitig gesperrten fremden Lockfiles. Dauerhaft beschädigte Lockfiles werden weiterhin nach 5 s automatisch durch `_is_lock_stale()` bereinigt.
+  3. **Kostenlose Metadaten-Härtung für `FileFingerprint` (`src/csv_editor/engine/file_lock.py`):**
+     * Optional `st_ino` (auf POSIX zuverlässig bei atomarem `os.replace()` fremder Programme) als abwärtskompatibles Feld mit Default (`ino: int | None = None`) in `FileFingerprint` ergänzen und in `has_external_modification()` nur vergleichen, wenn beide Seiten eine gültige, stabile Inode-ID liefern (plattform-/SMB-sicher, 0 Extra-I/O, bestehende Konstruktoraufrufe `FileFingerprint(mtime_ns=..., size_bytes=...)` bleiben 100 % kompatibel).
+  4. **Gezielte TempStore-GC statt pauschaler Disk-Iteration bei jedem Einzel-Edit (`src/csv_editor/engine/csv_engine.py`, `src/csv_editor/engine/temp_store.py`):**
+     * `CsvEngine._push_snapshot()` führt `self._gc_temp_store()` (und damit `TempStore.release_unreferenced()` inkl. `_session_dir.iterdir()` unter Lock) nur dann aus, wenn tatsächlich etwas bereinigt werden könnte:
+       * Redo-Stack war nicht leer und wurde verworfen, **oder**
+       * Undo-Stack ist über `MAX_UNDO_STEPS` übergelaufen, **oder**
+       * Undo ist deaktiviert (`not self._enable_undo`) und der vorherige Snapshot wird verworfen, **oder**
+       * ein verzögerter GC-Bedarf steht aus (`_gc_needed`-Flag, z. B. weil ein Snapshot aus `_pinned_snapshots` erst im `finally` von `_try_pin_snapshot_with_formulas()` freigegeben wurde, nachdem er nicht mehr in Current/Undo/Redo war), **oder**
+       * in `TempStore` stehen `_pending_deletes` an oder es gibt neue/unreferenzierte getrackte Pfade (schneller O(1)/In-Memory-Check ohne `iterdir()`).
+     * Bei reinen Overlay-Edits (`set_cells` mit aktiviertem Undo, leerem Redo-Stack und freiem Undo-Budget) entfallen `iterdir()` und unnötiger `TempStore`-Lock-Durchlauf vollständig.
+     * `clear_history()`, `_reset_document_state_locked()` sowie Cancel-/Conflict-Pfade in `_check_commit_locked()` rufen weiterhin deterministisch `_gc_temp_store()` auf.
+
+* **Akzeptanzkriterien:**
+  1. Parallele Stale-Lock-Übernahme durch mehrere Threads/Prozesse (Stress-Test) liefert garantiert **höchstens einmal** `acquired=True`; alle übrigen Aufrufer erkennen sauber den Gewinner als Konflikt (`acquired=False`) und lassen dessen Lockfile intakt.
+  2. `DocumentLockManager.release()` löscht **niemals** ein unlesbares, leeres, halb geschriebenes oder fremdes Lockfile (`info is None` oder fremdes Token/PID).
+  3. `FileFingerprint` führt weiterhin **0 Bytes** Content-Read aus (nur `stat()`), und bestehende Aufrufer mit `(mtime_ns, size_bytes)` bleiben voll kompatibel.
+  4. Gewöhnliche aufeinanderfolgende Zell-Edits (`set_cells` ohne Redo-Verwurf / Undo-Überlauf) lösen **kein** `TempStore.release_unreferenced()` / `_session_dir.iterdir()` aus; sobald Redo verworfen wird, `MAX_UNDO_STEPS` überschritten wird, Undo deaktiviert ist, ein abgelaufener gepinnter Snapshot entpinnt wird oder `clear_history()` läuft, werden verwaiste TempStore-Dateien und Overlays/Formeln vollständig bereinigt (0 Leaks).
+  5. Keine bestehenden öffentlichen Signaturen in `types.py`/`csv_engine.py` umbenannt; `engine/` `PySide6`-frei; `uv run ruff check .`, `uv run mypy` und `uv run pytest` komplett grün.
+
+* **Ziel-Tests (während Entwicklung):**
+  * `tests/test_phase43_lock_and_gc_hardening.py` *(neu anlegen: paralleler Stale-Takeover-Stresstest mit Barriere, verwaiste `.takeover`-Guard-Recovery, `release()` bei korruptem/leerem/fremdem Lockfile, `FileFingerprint`-Abwärtskompatibilität & Inode-Erkennung auf POSIX, `set_cells`-Fast-Path ohne unnötiges `release_unreferenced()`, vollständige Bereinigung bei Redo-Verwurf / `MAX_UNDO_STEPS` / Undo-Aus / verspätetem Unpin eines gepinnten Snapshots)*
+  * `tests/test_concurrent_access.py`
+  * `tests/test_phase39_security_and_integrity.py`
+  * `tests/test_engine_editoops_undo.py`
+  * `tests/test_engine_invariants.py`
+  * `tests/test_adaptive_cache.py`
+* **Abschluss-Check (am Ende von Phase 43):** `uv run ruff check .`, `uv run mypy`, volle Suite `uv run pytest`, danach Status von Phase 43 auf `abgeschlossen` setzen.
+
+---
+
+### Phase 44 (UI-Responsiveness & Windows-Qt-Timer-Hygiene: 20-ms-`PreciseTimer`-Eliminierung, Dialog-Lifecycle & Worker-Byte-Schätzung, ~0,5–1 Tag)
+
+> **Status:** `offen`
+> **Relevante Dateien:** `src/csv_editor/ui/dialogs/import_wizard.py` *(gezielt `_rebuild_column_dropdowns` & Popup-Breite)*, `src/csv_editor/ui/dialogs/jagged_repair_dialog.py` *(gezielt `QComboBox`-Erzeugung in `rules_table`)*, `src/csv_editor/ui/workers.py`, `src/csv_editor/ui/table_model.py` *(gezielt `_estimate_col_values_bytes`, `_store_page`, `_on_page_loaded`, `debounce_ms`)*, `src/csv_editor/ui/main_window.py` *(nur modale `Dialog(...)`-Aufrufstellen per Symbolsuche gezielt prüfen)*. *(Andere Dateien nur bei konkretem Bedarf z. B. Pflicht-Caller-Grep lesen; `ui/` bleibt `pyarrow`-frei; keine neuen hartcodierten sichtbaren Strings!)*
+
+* **Hintergrund (reproduzierte Windows-Qt-6.12-Ursache):**
+  * Qt 6 stuft in `QEventDispatcherWin32Private::registerTimer` unter Windows **jeden** Timer mit `interval <= 20 ms` (selbst `Qt.TimerType.CoarseTimer`) automatisch als WinMM-`PreciseTimer` (`timeSetEvent`, hartes Limit von **16 gleichzeitigen Timern pro Prozess**) ein.
+  * In `ImportWizardDialog._rebuild_column_dropdowns()` lösen `combo.setSizeAdjustPolicy(...)` und `combo.setMinimumContentsLength(6)` pro Spalte jeweils `QComboBoxPrivate::adjustComboBoxSize()` mit exakt **20 ms** aus — bei 40 Spalten führt das reproduzierbar sofort zu 48× `Failed to create a precise timer with interval 20 ms, downgrading to a coarse one...`. Gleiches Risiko besteht in `JaggedRepairDialog` (2 `QComboBox`es pro Spalte).
+  * Zusätzlich belegt `DebouncedPageFetcher` mit `debounce_ms = 15` (`<= 20`) beim Scrollen unnötig einen WinMM-`PreciseTimer`-Slot, und modale Dialoge mit `parent=self` werden nach `.exec()` in `MainWindow` bislang nicht per `deleteLater()` freigegeben.
+
+* **Aufgaben:**
+  1. **Eliminierung der `20 ms`-`PreciseTimer`-Kaskade in `ImportWizardDialog` & `JaggedRepairDialog` (`import_wizard.py`, `jagged_repair_dialog.py`):**
+     * In `ImportWizardDialog._rebuild_column_dropdowns()` die pro-Spalte-`QComboBox`-Erzeugung (z. B. kleine Hilfs-Subklasse mit lazy `showPopup()`-Breite und ohne unnötige `adjustComboBoxSize()`-20-ms-Timer-Flut bei Massenerzeugung bzw. nur sichtbare/lazy initialisierte Dropdowns) so umbauen, dass beim Öffnen und Aktualisieren von CSVs mit **40–200 Spalten** **0** `registerTimer`-/`precise timer`-Warnungen von Qt ausgegeben werden, während `column_type_combo_for(col_idx)` und die bestehende UX/Popup-Breite (`>= 220 px`) 100 % erhalten bleiben.
+     * `JaggedRepairDialog` (2 `QComboBox`es je Spalte) analog absichern, sodass auch bei 30+ Spalten keine `20 ms`-`PreciseTimer`-Warnungen entstehen.
+  2. **Scroll-Debouncer aus dem Windows-16-Timer-Limit lösen (`workers.py`, `table_model.py`):**
+     * Standard-`debounce_ms` in `DebouncedPageFetcher` und `VirtualCsvTableModel` von `15` ms auf **`21` ms** anheben und explizit `self._timer.setTimerType(Qt.TimerType.CoarseTimer)` setzen (oberhalb der Qt-20-ms-Schwelle → nutzt regulären Windows-`SetTimer`, 0 WinMM-`PreciseTimer`-Slots, visuell identisches 60-FPS-Scrollgefühl).
+     * Explizites `debounce_ms=0` (u. a. in synchronen Unit-Tests) bleibt unverändert sofort-dispatchend.
+  3. **Deterministisches Dialog-Cleanup (`deleteLater()`) in `MainWindow` (`main_window.py`):**
+     * Alle kurzlebigen modalen Dialoge in `MainWindow` (`ImportWizardDialog`, `SettingsDialog`, `JaggedRepairDialog`, `CollapseOverlongDialog`, `ExportDialog`, `AutoFilterDialog`, `SortDialog`, `DeduplicateDialog`, `TextTransformDialog`, `TextToColumnsDialog`, `DeleteEveryNthDialog`, `MojibakeRepairDialog`, `ColumnTypeDialog`, `DateFormatDialog`, `PythonCalcDialog`, `RecipePanelDialog`, `ProgressDialog`), die mit `parent=self` erzeugt werden, nach Abschluss sauber per `try ... finally: dlg.deleteLater()` freigeben (persistente/wiederverwendete Dialoge wie `self._find_dialog` bleiben bewusst unangetastet).
+  4. **PageCache-Speicherberechnung aus dem UI-Thread in `_PageFetchRunnable` verschieben (`workers.py`, `table_model.py`):**
+     * `_estimate_col_values_bytes()` (exakt dieselbe Formel!) in `_PageFetchRunnable.run()` im Hintergrundthread direkt auf den geladenen Spaltenlisten (und ggf. `row_numbers`) vorab berechnen und mit der Page-Payload an den Main-Thread übergeben (keine zusätzlichen Kopien der Zelllisten!).
+     * `VirtualCsvTableModel._store_page()` akzeptiert optionale vorberechnete `col_byte_estimates` / `row_numbers_bytes` und nutzt diese direkt für die Cache-Buchhaltung; fehlt der Parameter (z. B. bei synchronen Aufrufen wie `_apply_materialized_edit()` oder älteren Test-Payloads in `_on_page_loaded()`), greift automatisch der unveränderte Fallback `_estimate_col_values_bytes()`.
+     * Byte-Cap (`PAGE_CACHE_BYTE_CAP_ECO` / `PAGE_CACHE_BYTE_CAP_DEFAULT`) und LRU-Eviction-Verhalten bleiben bitgenau identisch.
+
+* **Akzeptanzkriterien:**
+  1. Öffnen von `ImportWizardDialog` mit einer 40+-Spalten-CSV (und `JaggedRepairDialog` mit 30+ Spalten) unter Windows erzeugt über `qInstallMessageHandler` **0** Warnungen zu `registerTimer` / `precise timer`.
+  2. `DebouncedPageFetcher` verwendet standardmäßig `debounce_ms >= 21` und `Qt.TimerType.CoarseTimer` (0 WinMM-`PreciseTimer`-Slots beim Scrollen); Tests mit `debounce_ms=0` funktionieren unverändert.
+  3. Kurzlebige modale Dialoge in `MainWindow` werden nach Abschluss deterministisch per `deleteLater()` abgebaut (kein dauerhaftes Anwachsen versteckter Dialog-Kinder unter `MainWindow.children()`).
+  4. Bei asynchron geladenen Seiten wird `_estimate_col_values_bytes()` im Hintergrund-Worker ausgeführt und **nicht** erneut auf dem GUI-Thread in `_on_page_loaded()` / `_store_page()`; die berechneten Cache-Bytes, Byte-Cap-Eviction und LRU-Reihenfolge sind identisch zum bisherigen Verhalten.
+  5. `ui/` bleibt `pyarrow`-frei, `engine/` bleibt `PySide6`-frei; `uv run ruff check .`, `uv run mypy` und `uv run pytest` komplett grün.
+
+* **Ziel-Tests (während Entwicklung):**
+  * `tests/test_phase44_ui_timers_and_cache_offload.py` *(neu anlegen: `qInstallMessageHandler`-Check für 0 `registerTimer`-Warnungen bei 40-Spalten-`ImportWizardDialog` & 30-Spalten-`JaggedRepairDialog`, `DebouncedPageFetcher`-TimerType `CoarseTimer` & `debounce_ms >= 21`, Dialog-`deleteLater()`-Cleanup-Check in `MainWindow`, Nachweis dass `_PageFetchRunnable` Byte-Schätzungen vorberechnet und `_store_page()` identische `_cached_bytes` ohne Main-Thread-Neuberechnung bucht inkl. Abwärtskompatibilität für Legacy-Payloads)*
+  * `tests/test_import_wizard_column_dropdowns.py`
+  * `tests/test_jagged_repair.py`
+  * `tests/test_phase34c_viewport_optimizations.py`
+  * `tests/test_phase40e_ui_and_responsiveness.py`
+  * `tests/test_ui_table_and_clipboard.py`
+  * `tests/test_phase42_filtered_row_numbers.py`
+* **Abschluss-Check (am Ende von Phase 44):** `uv run ruff check .`, `uv run mypy`, volle Suite `uv run pytest`, danach Status von Phase 44 auf `abgeschlossen` setzen.
+
+---
+
+### Phase 45 (Spaltenfilter-Upgrade: „Nicht einzigartig“ (`non_unique`) & „Einzigartig“ (`is_unique`) in Setz-Reihenfolge, ~0,5–1 Tag)
+
+> **Status:** `abgeschlossen`
+> **Relevante Dateien:** `src/csv_editor/engine/types.py` *(additiv `FilterOperator` erweitern)*, `src/csv_editor/engine/operations.py` *(gezielt `_compile_filter_plan`, `_apply_filter_plan`, `apply_filters_and_sort_op`)*, `src/csv_editor/engine/recipes.py` *(prüfen, ob neue `FilterOperator`-Werte sauber serialisiert/validiert werden)*, `src/csv_editor/ui/dialogs/autofilter.py`, `src/csv_editor/ui/main_window.py` *(nur `open_autofilter_dialog` für stabile Setz-Reihenfolge gezielt prüfen)*, `src/csv_editor/locales/de.json`, `src/csv_editor/locales/en.json`. *(Andere Dateien nur bei konkretem Bedarf z. B. Pflicht-Caller-Grep auf `FilterOperator` lesen; bestehende öffentliche Signaturen nicht brechen; `engine/` `PySide6`-frei, `ui/` `pyarrow`-frei!)*
+
+* **Fachliche Semantik:**
+  * **`non_unique` („Nicht einzigartig / Duplikate“):** Behält alle Zeilen, deren Wert in der Filterspalte **`> 1`-mal** vorkommt (zeigt also alle beteiligten Duplikat-Zeilen zum Prüfen, Vergleichen, Sortieren oder gezielten Löschen).
+  * **`is_unique` („Einzigartig“):** Behält alle Zeilen, deren Wert in der Filterspalte **genau `1`-mal** vorkommt.
+  * **Leere Zellen (`None` / `""`):** Werden standardmäßig **nicht** als Duplikate gezählt (leere Werte matchen weder `non_unique` noch erzeugen 50.000 Leerzeilen einen Fehlalarm; auch bei `is_unique` bleiben leere Zellen konsistent ausgeschlossen).
+  * **Groß-/Kleinschreibung:** Nutzt die bestehende `case_sensitive`-Checkbox aus `FilterCondition` / `AutoFilterDialog` (Default `False` = Groß-/Kleinschreibung wird ignoriert, z. B. `"abc"` und `"ABC"` gelten als gleich; Unterscheidung gilt **nur**, wenn die Checkbox aktiv gesetzt ist).
+  * **Auswertungs-Reihenfolge (Setz-Reihenfolge entscheidet):** Filter in `active_filters` werden in exakt der Reihenfolge ausgewertet, in der sie gesetzt wurden. Wird z. B. zuerst `Land = DE` und danach `Kunden_ID = non_unique` gesetzt, zählen Duplikate innerhalb der `DE`-Zeilen; wird umgekehrt zuerst `Kunden_ID = non_unique` und danach `Land = DE` gesetzt, werden zuerst global mehrfache Kunden-IDs ermittelt und anschließend auf `DE` eingeschränkt.
+
+* **Aufgaben:**
+  1. **Vertrag & Rezept-Unterstützung (`types.py`, `recipes.py`):**
+     * `FilterOperator` in `src/csv_editor/engine/types.py` rein additiv um `"non_unique"` und `"is_unique"` ergänzen.
+     * In `recipes.py` (falls Operatoren explizit whitelisted/validiert werden) `"non_unique"` und `"is_unique"` aufnehmen, damit Rezepte inkl. CLI `csv-editor run` die neuen Filter sauber reproduzieren.
+  2. **Out-of-Core-sichere 2-Pass-Filterausführung in Setz-Reihenfolge (`operations.py`):**
+     * Wenn `filters` keine Aggregationsoperatoren (`non_unique`/`is_unique`) enthält, bleibt der bestehende schnelle 1-Pass-Streaming-Pfad **100 % unverändert**.
+     * Sobald mindestens eine `non_unique`-/`is_unique`-Bedingung enthalten ist, `filters` entlang der Setz-Reihenfolge in Stufen segmentieren:
+       * Vorgelagerte zeilenlokale Filter schränken den aktuellen `UInt32`-Zeilenbestand ein.
+       * Für jede `non_unique`-/`is_unique`-Stufe im 1. Pass mit striktem **Projektions-Pushdown** (nur die eine Filterspalte) die Menge der doppelt vorkommenden, nicht-leeren Schlüssel (`count > 1`) per Polars-Streaming (`group_by(...).len().filter(pl.col("len") > 1)`, im Eco-/OOC-Fall über temporäre gespillte Scratch-IPC-Datei via `TempStore` + `pl.scan_ipc(..., memory_map=False)` + `collect(engine="streaming")`) berechnen.
+       * **Speicher-Trick für `is_unique`:** Auch für `is_unique` niemals alle N eindeutigen Werte im RAM sammeln, sondern ebenfalls `duplicated_values` (`count > 1`) berechnen und im 2. Pass invertieren (nicht-leer UND nicht in `duplicated_values` bzw. Polars-Streaming-Anti-Join bei sehr vielen Duplikat-Keys).
+       * Alle nachfolgenden zeilenlokalen Filter laufen wie gewohnt auf den überlebenden `UInt32`-Zeilen-IDs; `base_row_idx` (Phase 42 Original-Zeilennummern) und optionales anschließendes Sortieren bleiben 100 % intakt.
+  3. **UI & i18n (`autofilter.py`, `main_window.py`, `locales/de.json`, `locales/en.json`):**
+     * Im `AutoFilterDialog` (`_get_condition_operators()`) die beiden neuen Einträge *„Nicht einzigartig (Duplikate)“* (`non_unique`) und *„Einzigartig“* (`is_unique`) ergänzen.
+     * In `_update_condition_inputs()` die Werte-Eingabefelder (`_val1_edit`, `_val2_edit`) für `non_unique`/`is_unique` analog zu `is_empty`/`not_empty` ausblenden/deaktivieren, während die `case_sensitive`-Checkbox aktiv bleibt.
+     * In `MainWindow.open_autofilter_dialog()` prüfen, dass die Setz-Reihenfolge in `active_filters` konsistent erhalten bleibt (neu hinzugefügte Filter am Ende; beim bloßen Anpassen eines bestehenden Filters derselben Spalte optional Position bewahren oder konsistent dokumentieren).
+     * Alle neuen Texte 1:1 synchron in `de.json` und `en.json` pflegen.
+
+* **Akzeptanzkriterien:**
+  1. `non_unique` liefert alle Zeilen, deren nicht-leerer Spaltenwert `>= 2`-mal vorkommt; `is_unique` liefert alle Zeilen mit nicht-leerem Wert, der genau `1`-mal vorkommt; `None`/`""` werden nicht fälschlich als Duplikate gewertet.
+  2. `case_sensitive=False` vs. `case_sensitive=True` unterscheidet bei Textspalten korrekt zwischen `"abc"` und `"ABC"`.
+  3. Die Setz-Reihenfolge zweier Filter (z. B. `[B == "DE", A non_unique]` vs. `[A non_unique, B == "DE"]`) liefert deterministisch die jeweils erwarteten Ergebnisse.
+  4. Funktioniert korrekt bei `EditOverlay`-Änderungen, nach Zeilen-Löschen/-Einfügen (`base_row_ids_path` + Phase-42-Original-Zeilennummern), in Kombination mit Sortierung sowie im `"eco"`-Modus (Out-of-Core ohne OOM) und in `.csvrecipe.json`-Rezepten.
+  5. `de.json`/`en.json` 1:1 synchron; `engine/` `PySide6`-frei, `ui/` `pyarrow`-frei; `uv run ruff check .`, `uv run mypy` und `uv run pytest` komplett grün.
+
+* **Ziel-Tests (während Entwicklung):**
+  * `tests/test_phase45_unique_filters.py` *(neu anlegen: `non_unique` & `is_unique` auf Strings/Zahlen/Nulls/Leerstrings, `case_sensitive` True/False, Setz-Reihenfolge `[B=="DE", A non_unique]` vs. `[A non_unique, B=="DE"]`, `EditOverlay`-Overrides, `base_row_ids_path` + Phase-42-Original-Zeilennummern, Kombination mit Sortierung, Eco-/OOC-Modus, Rezept-Roundtrip, `AutoFilterDialog`-UI-Eingabefelder & Bedingungsbau)*
+  * `tests/test_filter_sort_mass_ops.py`
+  * `tests/test_phase42_filtered_row_numbers.py`
+  * `tests/test_recipe_and_codegen.py`
+  * `tests/test_i18n.py`
+* **Abschluss-Check (am Ende von Phase 45):** `uv run ruff check .`, `uv run mypy`, volle Suite `uv run pytest`, danach Status von Phase 45 auf `abgeschlossen` setzen.
+
+---
+
+### Phase 46 (Mehrstufiger Standardfilter mit `UND` / `ODER`, Filter-Stufen-Reihenfolge, „Daten“-Menüpunkt & Calc-Toolbar-Symbol, ~1–1,5 Tage)
+
+> **Status:** `offen`
+> **Relevante Dateien:** `src/csv_editor/engine/types.py` *(additiv optionale Felder auf `FilterCondition`)*, `src/csv_editor/engine/operations.py` *(gezielt `_compile_filter_plan`, `_apply_filter_plan`, `apply_filters_and_sort_op`)*, `src/csv_editor/engine/recipes.py` *(Serialisierung/Deserialisierung optionaler `stage`/`combinator`-Felder)*, `src/csv_editor/ui/dialogs/standard_filter_dialog.py` *(neu)*, `src/csv_editor/ui/main_window.py` *(gezielt Icon-Helper, Toolbar-Buttons, `data_menu`, `open_standard_filter_dialog`, `open_autofilter_dialog`, `_update_ui_state`)*, `src/csv_editor/ui/table_view.py` *(Spaltenkopf-Filter-Indikator für aktive Filter aus dem Standardfilter prüfen)*, `src/csv_editor/locales/de.json`, `src/csv_editor/locales/en.json`. *(Andere Dateien nur bei konkretem Bedarf z. B. Pflicht-Caller-Grep auf `FilterCondition` lesen; bestehende öffentliche Signaturen nicht brechen; `engine/` `PySide6`-frei, `ui/` `pyarrow`-frei!)*
+
+* **UX- & Architektur-Konzept (Stufen-Modell löst Reihenfolge UND `UND`/`ODER`-Klammerung eindeutig):**
+  * **Problem klassischer flacher Filterlisten:** Bei `"A nicht einzigartig" ODER "A leer" UND "B = DE"` ist für Nutzer oft unklar, ob `AND` stärker bindet als `OR` (`A_non_unique OR (A_empty AND B=DE)`) oder ob links-nach-rechts geklammert wird (`(A_non_unique OR A_empty) AND B=DE`) — und bei `non_unique`/`is_unique` hängt das Ergebnis zusätzlich davon ab, **welcher Filter zuerst** auf die Daten angewendet wird.
+  * **Die Lösung – Explizite „Filter-Stufen“ (Pipeline-Modell):**
+    * Ein Filter besteht aus einer geordneten Liste von **Stufen (`Stufe 1`, `Stufe 2`, …)**, die **streng nacheinander** (logisches `UND` in definierter Ausführungsreihenfolge) laufen: `Stufe 1` filtert die Gesamttabelle → `Stufe 2` filtert das Ergebnis von `Stufe 1` → usw.
+    * **Innerhalb einer Stufe** können beliebig viele Bedingungen über **`UND`** oder **`ODER`** verknüpft werden (z. B. `Stufe 1: [Land = "DE"]` ➜ `Stufe 2: [Kunden_ID nicht einzigartig ODER Kunden_ID leer]`). Jede Stufe entspricht einer sichtbaren Klammergruppe – keine versteckten Präzedenz-Fallen!
+    * **Steuerung für den Nutzer im Dialog:**
+      * Visuelle Stufen-Karten (`Stufe 1`, `Stufe 2`, …) mit **`+ Bedingung hinzufügen`** innerhalb der Stufe (mit `UND` / `ODER`-Umschalter), **`+ Neue nachfolgende Stufe`** sowie **`↑` / `↓`-Knöpfen** zum Verschieben von Stufen und Bedingungen.
+      * Oben im Dialog eine **Live-Klartext-Vorschau** der exakten Auswertungs-Pipeline (z. B. `1. (Land = "DE")  ➜  2. (Kunden_ID nicht einzigartig ODER Kunden_ID ist leer)`), damit jederzeit eindeutig sichtbar ist, wann welcher Filter nach welchem greift.
+      * **Nahtlose Brücke zum Spalten-Autofilter:** Spalten-Autofilter aus dem Tabellenkopf erscheinen im Standardfilter-Dialog automatisch als entsprechende Stufen in ihrer Setz-Reihenfolge und können dort nachträglich per `ODER` erweitert oder per `↑` / `↓` umsortiert werden.
+
+* **Aufgaben:**
+  1. **Abwärtskompatibles Datenmodell & Rezepte (`types.py`, `recipes.py`):**
+     * `FilterCondition` in `src/csv_editor/engine/types.py` rein additiv um zwei optionale Felder mit rückwärtskompatiblen Defaults erweitern:
+       * `stage: int = 0` *(0-basierte Ausführungsstufe; aufsteigend ausgewertet)*
+       * `combinator: Literal["and", "or"] = "and"` *(Verknüpfung mit vorheriger Bedingung innerhalb derselben Stufe; für die erste Bedingung einer Stufe ohne Wirkung)*
+     * Bestehende `FilterCondition(col_id=..., op=..., ...)`-Aufrufe sowie alte `.csvrecipe.json`-Dateien ohne `stage`/`combinator` bleiben 100 % kompatibel (`stage=0`, `combinator="and"`).
+     * `recipes.py` speichert und lädt `stage` und `combinator` sauber (Default-Werte bei alten Rezepten).
+  2. **Vektorisierte & Out-of-Core-sichere Stufen-Engine (`operations.py`):**
+     * `apply_filters_and_sort_op()` gruppiert `filters` nach aufsteigender `stage`:
+       * **Fast-Path (nur zeilenlokale Bedingungen über alle Stufen):** Alle Stufen werden als eine einzige kombinierte boolesche Polars-Expression (`stage0_mask & stage1_mask & ...`, innerhalb jeder Stufe links-nach-rechts bzw. konsistent nach `combinator` mit `&`/`|`) in **einem einzigen** 65k-Batch-Pass ausgewertet – 0 Extra-I/O!
+       * **Python-Regex-Fallback mit `ODER`:** Falls eine Stufe Python-`re`-Fallbacks enthält, jede Bedingung der Stufe als boolesche `pl.Series`-Maske auswerten und erst am Ende der Stufe per `&`/`|` verknüpfen (kein vorzeitiges `df.filter()`, damit `ODER`-Zweige korrekt erhalten bleiben).
+       * **Stufen mit `non_unique` / `is_unique`:** Die Pipeline teilt an jeder Stufe, die einen Aggregationsoperator enthält: alle vorgelagerten Stufen reduzieren zuerst den `UInt32`-Zeilenbestand; auf genau diesem Bestand berechnet die Stufe per Polars-Streaming (Out-of-Core-sicher über `TempStore`) die Duplikat-Maske und verknüpft sie innerhalb der Stufe sauber mit eventuellen `ODER`-/`UND`-Geschwisterbedingungen (z. B. `(A non_unique) | (A is_empty)`).
+       * `base_row_idx` (Phase 42 Original-Zeilennummern) und optionales Sortieren nach der letzten Stufe bleiben 100 % intakt.
+  3. **Standardfilter-Dialog (`src/csv_editor/ui/dialogs/standard_filter_dialog.py`, neu):**
+     * Neuer Dialog `StandardFilterDialog(QDialog)` mit:
+       * Live-Pipeline-Vorschauzeile (Klartext-Zusammenfassung aller Stufen & Verknüpfungen).
+       * Stufen-Container (`Stufe 1`, `Stufe 2`, …) mit Spalten-Auswahl, allen `FilterOperator`s (inkl. `non_unique`, `is_unique`, `regex`, `between`, `is_empty`, `not_empty`, …), Wert-/Wert2-Eingaben (dynamisch ein-/ausgeblendet je Operator), `case_sensitive`-Checkbox (Default `False`!), Regex-Live-Validierung wie im `AutoFilterDialog`, `UND`/`ODER`-Auswahl pro Folgezeile innerhalb einer Stufe, sowie `↑`/`↓`/Entfernen-Buttons für Bedingungen und ganze Stufen.
+       * Buttons: `+ Bedingung` (in Stufe), `+ Neue Stufe (danach)`, `Alle Filter zurücksetzen`, `Abbrechen`, `Anwenden`.
+       * Windows-Qt-Timer-Hygiene aus Phase 44 beachten (keine 20-ms-`PreciseTimer`-Kaskade beim Hinzufügen von Zeilen).
+  4. **LibreOffice-ähnliches Symbol, Toolbar-Knopf & „Daten“-Menüpunkt (`main_window.py`, `locales/*.json`):**
+     * Schlankes, theme-kompatibles Vektor-Icon via `QPainterPath` (analog den bestehenden Toolbar-Icon-Helfern in `main_window.py`): stilisiertes LibreOffice-Calc-Filtertrichter-Symbol mit kleinen Regelbalken (Normal- und Disabled-Zustand, HiDPI-scharf im hellen & dunklen Theme).
+     * Neue `QAction` `action_standard_filter` (*„Standardfilter…“* / *„Standard Filter…“*) mit eigenem Eintrag im Menü **„Daten“** (`data_menu`, direkt oberhalb von *„Alle Filter zurücksetzen“*) sowie als eigener Symbol-Button in der **Toolbar** neben den bestehenden Filter-Buttons.
+     * In `MainWindow.open_autofilter_dialog()` neue Spalten-Autofilter sauber auf die nächste freie `stage` setzen (und beim Ändern eines bestehenden Spaltenfilters konsistent halten); beim Schließen von `StandardFilterDialog` sauber `deleteLater()` aufrufen.
+     * Alle neuen Texte 1:1 synchron in `src/csv_editor/locales/de.json` und `src/csv_editor/locales/en.json` pflegen.
+
+* **Akzeptanzkriterien:**
+  1. Im Menü **„Daten“** gibt es den Eintrag *„Standardfilter…“* und in der Toolbar den zugehörigen Button mit LibreOffice-ähnlichem Filtertrichter-Symbol (aktiv sobald ein Dokument geladen ist).
+  2. Komplexe mehrstufige Filter wie `Stufe 1: (B = "DE")` ➜ `Stufe 2: (A nicht einzigartig ODER A ist leer)` sowie die umgekehrte Reihenfolge `Stufe 1: (A nicht einzigartig ODER A ist leer)` ➜ `Stufe 2: (B = "DE")` liefern deterministisch die exakt erwarteten Zeilensätze.
+  3. `UND`- und `ODER`-Verknüpfungen funktionieren auch mit Python-`re`-Regex-Fallbacks, `EditOverlay`-Änderungen, `case_sensitive` (Default `False`), `base_row_ids_path` + Phase-42-Original-Zeilennummern sowie anschließender Sortierung.
+  4. Reine zeilenlokale Mehrstufen-Filter laufen weiterhin in **einem einzigen** 65k-Batch-Pass (0 Performance-Regression); Stufen mit `non_unique`/`is_unique` laufen Out-of-Core-sicher im `"eco"`-Modus.
+  5. Alte & neue `.csvrecipe.json`-Rezepte (inkl. CLI `csv-editor run`) unterstützen `stage` und `combinator` verlustfrei und abwärtskompatibel; bestehende `FilterCondition`-Signaturen bleiben 100 % kompatibel.
+  6. `de.json`/`en.json` 1:1 synchron; `engine/` `PySide6`-frei, `ui/` `pyarrow`-frei; `uv run ruff check .`, `uv run mypy` und `uv run pytest` komplett grün.
+
+* **Ziel-Tests (während Entwicklung):**
+  * `tests/test_phase46_standard_filter.py` *(neu anlegen: `OR`/`AND` innerhalb einer Stufe inkl. Python-Regex-Fallback, mehrstufige Pipeline `[B=="DE"] -> [A non_unique OR A is_empty]` vs. umgekehrte Stufenreihenfolge, `case_sensitive` Default `False` vs `True`, Eco-/OOC-Modus, Rezept-Roundtrip inkl. Abwärtskompatibilität alter Rezepte ohne `stage`/`combinator`, `StandardFilterDialog`-UI-Tests inkl. Stufen-Umsortierung `↑`/`↓` & Live-Vorschau, `MainWindow`-Menüpunkt unter „Daten“ + Toolbar-Button mit nicht-leerem `QIcon` + `deleteLater()`)*
+  * `tests/test_phase45_unique_filters.py`
+  * `tests/test_filter_sort_mass_ops.py`
+  * `tests/test_phase27_regex_filter.py`
+  * `tests/test_phase42_filtered_row_numbers.py`
+  * `tests/test_recipe_and_codegen.py`
+  * `tests/test_i18n.py`
+* **Abschluss-Check (am Ende von Phase 46):** `uv run ruff check .`, `uv run mypy`, volle Suite `uv run pytest`, danach Status von Phase 46 auf `abgeschlossen` setzen.
+
 

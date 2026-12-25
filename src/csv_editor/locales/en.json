@@ -183,6 +183,8 @@
     "active_filters_header": "Active Filters:\n{lines}",
     "active_filter_regex": "{col}: Matches Regex /{pattern}/",
     "active_filter_not_regex": "{col}: Does Not Match Regex /{pattern}/",
+    "active_filter_non_unique": "{col}: Not unique (Duplicates)",
+    "active_filter_is_unique": "{col}: Unique",
     "active_filter_other": "{col}: {op}",
     "settings_saved": "Default configuration saved.",
     "operation_cancelled": "Operation cancelled.",
@@ -283,6 +285,8 @@
     "header_filter_case": " (Case-sensitive)",
     "header_filter_empty": "(Empty)",
     "header_filter_not_empty": "(Not empty)",
+    "header_filter_non_unique": "Not unique (Duplicates){cs}",
+    "header_filter_is_unique": "Unique{cs}",
     "header_filter_between": "between {v1} and {v2}",
     "autofill_title": "Auto-Fill",
     "autofill_msg": "Auto-filling {count:,} cells...",
@@ -523,7 +527,9 @@
       "op_lte": "less than or equal (<=)",
       "op_between": "between",
       "op_is_empty": "(Empty)",
-      "op_not_empty": "(Not empty)"
+      "op_not_empty": "(Not empty)",
+      "op_non_unique": "Not unique (Duplicates)",
+      "op_is_unique": "Unique"
     },
     "sort": {
       "title": "Multi-Column Sort",
@@ -1000,6 +1006,8 @@
       "filter_sort_reset_desc": "Reset filter/sort",
       "filter_sort_start": "Applying filter & sort...",
       "filtering_progress": "Filtering ({processed:,} / {total:,} rows)...",
+      "filtering_unique_counting": "Counting duplicates and unique values...",
+      "filtering_unique_applying": "Applying uniqueness filter...",
       "reading_sort_keys": "Reading sort keys ({processed:,} / {total:,} rows)...",
       "sorting_keys": "Sorting key columns...",
       "writing_sorted_index": "Writing sorted row index...",

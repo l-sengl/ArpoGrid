@@ -575,6 +575,12 @@ class VirtualCsvTableModel(QAbstractTableModel):
                 desc = t("table.header_filter_empty")
             elif f.op == "not_empty":
                 desc = t("table.header_filter_not_empty")
+            elif f.op == "non_unique":
+                cs = t("table.header_filter_case") if f.case_sensitive else ""
+                desc = t("table.header_filter_non_unique", cs=cs)
+            elif f.op == "is_unique":
+                cs = t("table.header_filter_case") if f.case_sensitive else ""
+                desc = t("table.header_filter_is_unique", cs=cs)
             elif f.op == "between":
                 desc = t("table.header_filter_between", v1=f.value, v2=f.value2)
             else:

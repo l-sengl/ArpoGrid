@@ -57,6 +57,8 @@ FilterOperator = Literal[
     "not_empty",
     "in_set",
     "not_in_set",
+    "non_unique",
+    "is_unique",
 ]
 TextTransformMode = Literal["trim", "upper", "lower", "title"]
 ExpressionMode = Literal["calc", "polars", "python"]

@@ -25,6 +25,7 @@ from csv_editor.engine.types import (
     DateConversionConfig,
     ExpressionMode,
     FilterCondition,
+    FilterOperator,
     MemoryMode,
     ProgressCallback,
     SortSpec,
@@ -64,6 +65,7 @@ RecipeStepKind = Literal[
 ]
 
 VALID_RECIPE_STEP_KINDS: frozenset[str] = frozenset(get_args(RecipeStepKind))
+VALID_FILTER_OPERATORS: frozenset[str] = frozenset(get_args(FilterOperator))
 
 
 def sanitize_recipe_filename(name: str, fallback: str = "recipe") -> str:
@@ -319,20 +321,26 @@ class RecipeRunner:
     def _parse_filter_conditions(
         cols: tuple[Any, ...], raw_filters: list[dict[str, Any]]
     ) -> list[FilterCondition]:
-        return [
-            FilterCondition(
-                col_id=_resolve_col_id(cols, f["col"]),
-                op=f["op"],
-                value=(
-                    set(f["value"])
-                    if f["op"] in ("in_set", "not_in_set") and isinstance(f.get("value"), list)
-                    else f.get("value")
-                ),
-                value2=f.get("value2"),
-                case_sensitive=bool(f.get("case_sensitive", False)),
+        parsed: list[FilterCondition] = []
+        for f in raw_filters:
+            raw_op = f["op"]
+            if not isinstance(raw_op, str) or raw_op not in VALID_FILTER_OPERATORS:
+                raise ValueError(f"Unsupported filter operator: {raw_op!r}")
+            parsed.append(
+                FilterCondition(
+                    col_id=_resolve_col_id(cols, f["col"]),
+                    op=raw_op,  # type: ignore[arg-type]
+                    value=(
+                        set(f["value"])
+                        if raw_op in ("in_set", "not_in_set")
+                        and isinstance(f.get("value"), list)
+                        else f.get("value")
+                    ),
+                    value2=f.get("value2"),
+                    case_sensitive=bool(f.get("case_sensitive", False)),
+                )
             )
-            for f in raw_filters
-        ]
+        return parsed
 
     @staticmethod
     def _parse_sort_specs(cols: tuple[Any, ...], raw_sorts: list[dict[str, Any]]) -> list[SortSpec]:

@@ -49,6 +49,8 @@ _CONDITION_OPERATORS: list[tuple[str, FilterOperator | None]] = [
     ("zwischen", "between"),
     ("(Leer)", "is_empty"),
     ("(Nicht leer)", "not_empty"),
+    ("Nicht einzigartig (Duplikate)", "non_unique"),
+    ("Einzigartig", "is_unique"),
 ]
 
 EMPTY_LABEL: str = "(Leer)"
@@ -72,6 +74,8 @@ def _get_condition_operators() -> list[tuple[str, FilterOperator | None]]:
         (t("dialogs.autofilter.op_between"), "between"),
         (t("dialogs.autofilter.op_is_empty"), "is_empty"),
         (t("dialogs.autofilter.op_not_empty"), "not_empty"),
+        (t("dialogs.autofilter.op_non_unique"), "non_unique"),
+        (t("dialogs.autofilter.op_is_unique"), "is_unique"),
     ]
 
 
@@ -300,7 +304,12 @@ class AutoFilterDialog(QDialog):
 
     def _update_condition_inputs(self) -> None:
         op = self._op_combo.currentData()
-        needs_val1 = op is not None and op not in ("is_empty", "not_empty")
+        needs_val1 = op is not None and op not in (
+            "is_empty",
+            "not_empty",
+            "non_unique",
+            "is_unique",
+        )
         needs_val2 = op == "between"
         self._val1_edit.setEnabled(needs_val1)
         self._val1_edit.setVisible(needs_val1)
@@ -322,6 +331,8 @@ class AutoFilterDialog(QDialog):
                 "ends_with",
                 "regex",
                 "not_regex",
+                "non_unique",
+                "is_unique",
             )
         )
         self._validate_regex_input()
@@ -379,6 +390,14 @@ class AutoFilterDialog(QDialog):
         if op is not None:
             if op in ("is_empty", "not_empty"):
                 conditions.append(FilterCondition(col_id=self._col_id, op=op))
+            elif op in ("non_unique", "is_unique"):
+                conditions.append(
+                    FilterCondition(
+                        col_id=self._col_id,
+                        op=op,
+                        case_sensitive=self._case_check.isChecked(),
+                    )
+                )
             elif op == "between":
                 v1 = self._val1_edit.text().strip()
                 v2 = self._val2_edit.text().strip()

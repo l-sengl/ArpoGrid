@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
@@ -33,6 +33,7 @@ from csv_editor.engine._arrow_utils import (
 )
 from csv_editor.engine._out_of_core import (
     deduplicate_key_batches_hybrid,
+    filter_unique_key_batches_hybrid,
     sort_key_batches_hybrid,
 )
 from csv_editor.engine.exporter import (
@@ -312,6 +313,300 @@ def _apply_filter_plan(
 # 1. apply_filters_and_sort
 # ---------------------------------------------------------------------------
 
+_AGGREGATE_FILTER_OPS: frozenset[str] = frozenset(("non_unique", "is_unique"))
+
+
+def _has_aggregate_filters(filters: Sequence[FilterCondition]) -> bool:
+    return any(f.op in _AGGREGATE_FILTER_OPS for f in filters)
+
+
+def _segment_filter_stages(
+    filters: Sequence[FilterCondition],
+) -> list[tuple[Literal["local", "aggregate"], list[FilterCondition]]]:
+    """Segment filters along their exact set order into local and aggregate stages."""
+    stages: list[tuple[Literal["local", "aggregate"], list[FilterCondition]]] = []
+    local_buf: list[FilterCondition] = []
+    for cond in filters:
+        if cond.op in _AGGREGATE_FILTER_OPS:
+            if local_buf:
+                stages.append(("local", local_buf))
+                local_buf = []
+            stages.append(("aggregate", [cond]))
+        else:
+            local_buf.append(cond)
+    if local_buf:
+        stages.append(("local", local_buf))
+    return stages
+
+
+def _evaluate_staged_filters_to_row_ids(
+    snapshot: TableSnapshot,
+    filters: Sequence[FilterCondition],
+    col_map: Mapping[str, ColumnRef],
+    overlay: EditOverlay,
+    temp_store: TempStore,
+    *,
+    track_base_idx: bool,
+    final_prefix: str = "view_row_ids",
+    cancel: CancelToken | None = None,
+    progress: ProgressCallback = noop_progress,
+    progress_start: int = 0,
+    progress_end: int = 99,
+    ooc_threshold_bytes: int | None = None,
+) -> tuple[Path, int]:
+    """Evaluate ordered filter stages (mixing row-local and `non_unique`/`is_unique`).
+
+    Each stage consumes the surviving `UInt32` row-ID stream of the preceding stage,
+    guaranteeing exact set-order semantics with projection pushdown and bounded RAM.
+    """
+    stages = _segment_filter_stages(filters)
+    # Fail-fast validation of all regex patterns before scanning data
+    _compile_filter_plan([f for f in filters if f.op not in _AGGREGATE_FILTER_OPS])
+
+    use_batch_cache = temp_store.memory_mode != "eco"
+    num_stages = len(stages)
+    cur_path: Path | None = snapshot.base_row_ids_path
+    cur_rows: int = snapshot.total_rows
+    cur_is_temp = False
+    cur_has_base_idx = False
+
+    def _iter_candidates(
+        path: Path | None,
+        n_rows: int,
+        has_base_idx: bool,
+    ) -> Iterator[tuple[np.ndarray, np.ndarray | None]]:
+        if has_base_idx:
+            assert path is not None
+            for ids_chunk, base_chunk in iter_view_row_id_and_base_idx_chunks(path, temp_store):
+                yield ids_chunk, base_chunk
+        else:
+            processed = 0
+            for ids_chunk in _iter_row_id_chunks(path, n_rows, temp_store):
+                n = int(ids_chunk.size)
+                if track_base_idx:
+                    yield ids_chunk, np.arange(processed, processed + n, dtype=np.uint32)
+                else:
+                    yield ids_chunk, None
+                processed += n
+
+    try:
+        for s_idx, (stage_kind, stage_conds) in enumerate(stages):
+            if cancel is not None:
+                cancel.raise_if_cancelled()
+            is_last = s_idx == num_stages - 1
+            stage_prefix = final_prefix if is_last else "filter_stage"
+            span = max(1, progress_end - progress_start)
+            stage_lo = progress_start + (s_idx * span) // num_stages
+            stage_hi = progress_start + ((s_idx + 1) * span) // num_stages
+
+            if stage_kind == "local":
+                stage_polars, stage_py_re = _compile_filter_plan(stage_conds)
+                stage_col_ids: list[str] = []
+                seen_sc: set[str] = set()
+                for c in stage_conds:
+                    if c.col_id not in seen_sc:
+                        seen_sc.add(c.col_id)
+                        stage_col_ids.append(c.col_id)
+                stage_cols = tuple(col_map[cid] for cid in stage_col_ids)
+
+                if track_base_idx:
+                    def _local_pair_chunks(
+                        _path: Path | None = cur_path,
+                        _rows: int = cur_rows,
+                        _has_base: bool = cur_has_base_idx,
+                        _cols: tuple[ColumnRef, ...] = stage_cols,
+                        _pf: list[FilterCondition] = stage_polars,
+                        _rf: list[tuple[str, re.Pattern[str], bool]] = stage_py_re,
+                        _lo: int = stage_lo,
+                        _hi: int = stage_hi,
+                    ) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+                        processed = 0
+                        for ids_chunk, base_chunk in _iter_candidates(_path, _rows, _has_base):
+                            if cancel is not None:
+                                cancel.raise_if_cancelled()
+                            assert base_chunk is not None
+                            n = int(ids_chunk.size)
+                            df = read_columns_as_polars_frame(
+                                _cols,
+                                ids_chunk,
+                                temp_store,
+                                overlay=overlay,
+                                use_cache=use_batch_cache,
+                                row_id_col="__row_id__",
+                            ).with_columns(pl.Series("__base_row_idx__", base_chunk))
+                            filtered_df = _apply_filter_plan(df, _pf, _rf, cancel=cancel)
+                            if filtered_df.height > 0:
+                                yield (
+                                    filtered_df["__row_id__"]
+                                    .to_numpy()
+                                    .astype(np.uint32, copy=False),
+                                    filtered_df["__base_row_idx__"]
+                                    .to_numpy()
+                                    .astype(np.uint32, copy=False),
+                                )
+                            processed += n
+                            pct = min(
+                                _hi,
+                                _lo + int((processed * max(1, _hi - _lo)) // max(_rows, 1)),
+                            )
+                            progress(
+                                pct,
+                                t(
+                                    "engine.operations.filtering_progress",
+                                    processed=processed,
+                                    total=_rows,
+                                ),
+                            )
+
+                    next_path, next_rows = write_view_row_id_chunks_with_base_idx(
+                        _local_pair_chunks(),
+                        temp_store=temp_store,
+                        prefix=stage_prefix,
+                        cancel=cancel,
+                    )
+                else:
+                    def _local_id_chunks(
+                        _path: Path | None = cur_path,
+                        _rows: int = cur_rows,
+                        _has_base: bool = cur_has_base_idx,
+                        _cols: tuple[ColumnRef, ...] = stage_cols,
+                        _pf: list[FilterCondition] = stage_polars,
+                        _rf: list[tuple[str, re.Pattern[str], bool]] = stage_py_re,
+                        _lo: int = stage_lo,
+                        _hi: int = stage_hi,
+                    ) -> Iterator[np.ndarray]:
+                        processed = 0
+                        for ids_chunk, _base_chunk in _iter_candidates(_path, _rows, _has_base):
+                            if cancel is not None:
+                                cancel.raise_if_cancelled()
+                            n = int(ids_chunk.size)
+                            df = read_columns_as_polars_frame(
+                                _cols,
+                                ids_chunk,
+                                temp_store,
+                                overlay=overlay,
+                                use_cache=use_batch_cache,
+                                row_id_col="__row_id__",
+                            )
+                            filtered_ids = _apply_filter_plan(
+                                df, _pf, _rf, cancel=cancel
+                            )["__row_id__"].to_numpy()
+                            if filtered_ids.size > 0:
+                                yield filtered_ids.astype(np.uint32, copy=False)
+                            processed += n
+                            pct = min(
+                                _hi,
+                                _lo + int((processed * max(1, _hi - _lo)) // max(_rows, 1)),
+                            )
+                            progress(
+                                pct,
+                                t(
+                                    "engine.operations.filtering_progress",
+                                    processed=processed,
+                                    total=_rows,
+                                ),
+                            )
+
+                    next_path, next_rows = _write_row_id_chunks(
+                        _local_id_chunks(),
+                        temp_store=temp_store,
+                        prefix=stage_prefix,
+                        cancel=cancel,
+                    )
+            else:
+                cond = stage_conds[0]
+                assert cond.op in ("non_unique", "is_unique")
+                mode: Literal["non_unique", "is_unique"] = (
+                    "non_unique" if cond.op == "non_unique" else "is_unique"
+                )
+                agg_col = col_map[cond.col_id]
+                read_hi = stage_lo + max(1, (stage_hi - stage_lo) // 2)
+
+                def _agg_key_batches(
+                    _path: Path | None = cur_path,
+                    _rows: int = cur_rows,
+                    _has_base: bool = cur_has_base_idx,
+                    _col: ColumnRef = agg_col,
+                    _lo: int = stage_lo,
+                    _rhi: int = read_hi,
+                ) -> Iterator[pl.DataFrame]:
+                    processed = 0
+                    for ids_chunk, base_chunk in _iter_candidates(_path, _rows, _has_base):
+                        if cancel is not None:
+                            cancel.raise_if_cancelled()
+                        n = int(ids_chunk.size)
+                        df = read_columns_as_polars_frame(
+                            (_col,),
+                            ids_chunk,
+                            temp_store,
+                            overlay=overlay,
+                            use_cache=use_batch_cache,
+                            row_id_col="__row_id__",
+                        )
+                        if track_base_idx:
+                            assert base_chunk is not None
+                            df = df.with_columns(pl.Series("__base_row_idx__", base_chunk))
+                        yield df
+                        processed += n
+                        pct = min(
+                            _rhi,
+                            _lo + int((processed * max(1, _rhi - _lo)) // max(_rows, 1)),
+                        )
+                        progress(
+                            pct,
+                            t(
+                                "engine.operations.filtering_progress",
+                                processed=processed,
+                                total=_rows,
+                            ),
+                        )
+
+                next_path, next_rows, _used_ooc = filter_unique_key_batches_hybrid(
+                    _agg_key_batches(),
+                    col_id=cond.col_id,
+                    mode=mode,
+                    case_sensitive=cond.case_sensitive,
+                    col_map=col_map,
+                    overlay=overlay,
+                    temp_store=temp_store,
+                    track_base_idx=track_base_idx,
+                    output_prefix=stage_prefix,
+                    cancel=cancel,
+                    progress=progress,
+                    progress_start=read_hi,
+                    progress_end=stage_hi,
+                    ooc_threshold_bytes=ooc_threshold_bytes,
+                )
+
+            if cur_is_temp and cur_path is not None:
+                temp_store.remove_file(cur_path)
+            cur_path = next_path
+            cur_rows = next_rows
+            cur_is_temp = True
+            cur_has_base_idx = track_base_idx
+
+            if cur_rows == 0 and not is_last:
+                # Short-circuit remaining stages on empty intermediate result
+                old_scratch = cur_path
+                if track_base_idx:
+                    cur_path, cur_rows = write_view_row_id_chunks_with_base_idx(
+                        (), temp_store=temp_store, prefix=final_prefix, cancel=cancel
+                    )
+                else:
+                    cur_path, cur_rows = _write_row_id_chunks(
+                        (), temp_store=temp_store, prefix=final_prefix, cancel=cancel
+                    )
+                if old_scratch is not None:
+                    temp_store.remove_file(old_scratch)
+                break
+
+        assert cur_path is not None
+        return cur_path, cur_rows
+    except BaseException:
+        if cur_is_temp and cur_path is not None:
+            temp_store.remove_file(cur_path)
+        raise
+
 
 def apply_filters_and_sort_op(
     snapshot: TableSnapshot,
@@ -330,7 +625,13 @@ def apply_filters_and_sort_op(
     for f in filters:
         if f.col_id not in col_map:
             raise KeyError(f"Unknown filter column id: {f.col_id!r}")
-    polars_filters, py_regex_filters = _compile_filter_plan(filters)
+    has_agg_filters = _has_aggregate_filters(filters)
+    if has_agg_filters:
+        _compile_filter_plan([f for f in filters if f.op not in _AGGREGATE_FILTER_OPS])
+        polars_filters: list[FilterCondition] = []
+        py_regex_filters: list[tuple[str, re.Pattern[str], bool]] = []
+    else:
+        polars_filters, py_regex_filters = _compile_filter_plan(filters)
     for s in sorts:
         if s.col_id not in col_map:
             raise KeyError(f"Unknown sort column id: {s.col_id!r}")
@@ -366,7 +667,100 @@ def apply_filters_and_sort_op(
     use_batch_cache = temp_store.memory_mode != "eco"
     progress(0, t("engine.operations.filter_sort_start"))
 
-    if not sorts:
+    if has_agg_filters:
+        if not sorts:
+            view_path, visible_count = _evaluate_staged_filters_to_row_ids(
+                snapshot,
+                filters,
+                col_map,
+                overlay,
+                temp_store,
+                track_base_idx=(snapshot.base_row_ids_path is not None),
+                final_prefix="view_row_ids",
+                cancel=cancel,
+                progress=progress,
+                progress_start=0,
+                progress_end=99,
+                ooc_threshold_bytes=ooc_threshold_bytes,
+            )
+        else:
+            filtered_path, filtered_count = _evaluate_staged_filters_to_row_ids(
+                snapshot,
+                filters,
+                col_map,
+                overlay,
+                temp_store,
+                track_base_idx=False,
+                final_prefix="filter_stage",
+                cancel=cancel,
+                progress=progress,
+                progress_start=0,
+                progress_end=55,
+                ooc_threshold_bytes=ooc_threshold_bytes,
+            )
+            try:
+                if filtered_count == 0:
+                    view_path, visible_count = _write_row_id_chunks(
+                        (),
+                        temp_store=temp_store,
+                        prefix="view_row_ids",
+                        cancel=cancel,
+                    )
+                else:
+                    sort_cols = tuple(col_map[cid] for cid in sort_col_ids)
+
+                    def _stream_staged_sort_key_batches() -> Iterator[pl.DataFrame]:
+                        processed = 0
+                        for chunk in _iter_row_id_chunks(
+                            filtered_path, filtered_count, temp_store
+                        ):
+                            if cancel is not None:
+                                cancel.raise_if_cancelled()
+                            n = int(chunk.size)
+                            df = read_columns_as_polars_frame(
+                                sort_cols,
+                                chunk,
+                                temp_store,
+                                overlay=overlay,
+                                use_cache=use_batch_cache,
+                                row_id_col="__row_id__",
+                            )
+                            if df.height > 0:
+                                yield df.select(["__row_id__", *sort_col_ids])
+                            processed += n
+                            pct = min(
+                                70, 55 + int((processed * 15) // max(filtered_count, 1))
+                            )
+                            progress(
+                                pct,
+                                t(
+                                    "engine.operations.reading_sort_keys",
+                                    processed=processed,
+                                    total=filtered_count,
+                                ),
+                            )
+
+                    view_path, visible_count, _used_ooc = sort_key_batches_hybrid(
+                        key_batches=_stream_staged_sort_key_batches(),
+                        sorts=sorts,
+                        sort_col_ids=sort_col_ids,
+                        col_map=col_map,
+                        overlay=overlay,
+                        temp_store=temp_store,
+                        write_row_ids_fn=lambda chunks: _write_row_id_chunks(
+                            chunks,
+                            temp_store=temp_store,
+                            prefix="view_row_ids",
+                            cancel=cancel,
+                        ),
+                        cancel=cancel,
+                        progress=progress,
+                        ooc_threshold_bytes=ooc_threshold_bytes,
+                        ooc_strategy=ooc_strategy,
+                    )
+            finally:
+                temp_store.remove_file(filtered_path)
+    elif not sorts:
         # Pure filter path: zero-copy Arrow -> Polars batches, stream surviving UInt32 IDs.
         # When `base_row_ids_path` is set (deleted/inserted rows), also record the exact 0-based
         # unfiltered `base_row_idx` alongside `row_id` so headers & Ctrl+G stay 100% accurate.
@@ -712,35 +1106,74 @@ def distinct_column_sample_op(
 
     # Case 2: Cascading WITH an active filter on `col_id` -> evaluate `other_filters` in 65k batches
     elif other_filters and has_self_filter:
-        other_polars_filters, other_py_regex_filters = _compile_filter_plan(other_filters)
-        needed_ids: list[str] = [col_id]
-        for cond in other_filters:
-            if cond.col_id not in needed_ids:
-                needed_ids.append(cond.col_id)
-        ref_cols = tuple(col_map[cid] for cid in needed_ids)
-        total_rows = snapshot.total_rows
-        processed = 0
-        for chunk in _iter_row_id_chunks(snapshot.base_row_ids_path, total_rows, temp_store):
-            if cancel is not None:
-                cancel.raise_if_cancelled()
-            df = read_columns_as_polars_frame(
-                ref_cols,
-                chunk,
+        if _has_aggregate_filters(other_filters):
+            stage_path, stage_rows = _evaluate_staged_filters_to_row_ids(
+                snapshot,
+                other_filters,
+                col_map,
+                overlay,
                 temp_store,
-                overlay=overlay,
-                use_cache=(temp_store.memory_mode != "eco"),
+                track_base_idx=False,
+                final_prefix="distinct_stage",
+                cancel=cancel,
+                progress=progress,
+                progress_start=0,
+                progress_end=60,
             )
-            matched_series = _apply_filter_plan(
-                df, other_polars_filters, other_py_regex_filters, cancel=cancel
-            )[col_id]
-            for val in matched_series.unique().head(limit + 1).to_list():
-                if _add_val(val):
+            try:
+                processed = 0
+                for chunk in _iter_row_id_chunks(stage_path, stage_rows, temp_store):
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    df = read_columns_as_polars_frame(
+                        (col_ref,),
+                        chunk,
+                        temp_store,
+                        overlay=overlay,
+                        use_cache=(temp_store.memory_mode != "eco"),
+                    )
+                    for val in df.get_column(col_id).unique().head(limit + 1).to_list():
+                        if _add_val(val):
+                            break
+                    if has_more:
+                        break
+                    processed += int(chunk.size)
+                    pct = min(99, 60 + int((processed * 39) // max(stage_rows, 1)))
+                    progress(
+                        pct, t("engine.operations.distinct_progress", col=col_ref.name, pct=pct)
+                    )
+            finally:
+                temp_store.remove_file(stage_path)
+        else:
+            other_polars_filters, other_py_regex_filters = _compile_filter_plan(other_filters)
+            needed_ids: list[str] = [col_id]
+            for cond in other_filters:
+                if cond.col_id not in needed_ids:
+                    needed_ids.append(cond.col_id)
+            ref_cols = tuple(col_map[cid] for cid in needed_ids)
+            total_rows = snapshot.total_rows
+            processed = 0
+            for chunk in _iter_row_id_chunks(snapshot.base_row_ids_path, total_rows, temp_store):
+                if cancel is not None:
+                    cancel.raise_if_cancelled()
+                df = read_columns_as_polars_frame(
+                    ref_cols,
+                    chunk,
+                    temp_store,
+                    overlay=overlay,
+                    use_cache=(temp_store.memory_mode != "eco"),
+                )
+                matched_series = _apply_filter_plan(
+                    df, other_polars_filters, other_py_regex_filters, cancel=cancel
+                )[col_id]
+                for val in matched_series.unique().head(limit + 1).to_list():
+                    if _add_val(val):
+                        break
+                if has_more:
                     break
-            if has_more:
-                break
-            processed += int(chunk.size)
-            pct = min(99, int((processed * 100) // max(total_rows, 1)))
-            progress(pct, t("engine.operations.distinct_progress", col=col_ref.name, pct=pct))
+                processed += int(chunk.size)
+                pct = min(99, int((processed * 100) // max(total_rows, 1)))
+                progress(pct, t("engine.operations.distinct_progress", col=col_ref.name, pct=pct))
 
     # Case 3: No other-column filters -> fast vectorized C++ path when base_row_ids is implicit
     elif (

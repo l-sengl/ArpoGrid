@@ -1350,6 +1350,10 @@ class MainWindow(QMainWindow):
                         tip_lines.append(
                             t("status.active_filter_not_regex", col=cname, pattern=f.value)
                         )
+                    elif f.op == "non_unique":
+                        tip_lines.append(t("status.active_filter_non_unique", col=cname))
+                    elif f.op == "is_unique":
+                        tip_lines.append(t("status.active_filter_is_unique", col=cname))
                     else:
                         tip_lines.append(t("status.active_filter_other", col=cname, op=f.op))
                 self.row_count_label.setToolTip(
@@ -2606,6 +2610,36 @@ class MainWindow(QMainWindow):
             on_finished=_on_done,
         )
 
+    @staticmethod
+    def _merge_column_filters(
+        active_filters: Sequence[FilterCondition],
+        col_id: str,
+        new_for_col: Sequence[FilterCondition],
+    ) -> list[FilterCondition]:
+        """Merge updated AutoFilter conditions for `col_id` while preserving set order.
+
+        - Newly added column filters are appended at the end (evaluation follows set order).
+        - Editing an existing filter on the same column replaces it in-place at its original
+          position so tweaking options (e.g. `case_sensitive`) never silently reorders stages.
+        - Clearing a column filter (`new_for_col == []`) removes it cleanly.
+        """
+        first_idx = next(
+            (idx for idx, f in enumerate(active_filters) if f.col_id == col_id),
+            None,
+        )
+        if first_idx is None:
+            return [*active_filters, *new_for_col]
+        merged: list[FilterCondition] = []
+        inserted = False
+        for f in active_filters:
+            if f.col_id == col_id:
+                if not inserted:
+                    merged.extend(new_for_col)
+                    inserted = True
+            else:
+                merged.append(f)
+        return merged
+
     def open_autofilter_dialog(self, col_idx: int) -> None:
         snap = self._model.snapshot
         if snap is None or not (0 <= col_idx < len(snap.columns)):
@@ -2630,8 +2664,9 @@ class MainWindow(QMainWindow):
                 return
 
             new_for_col = dialog.build_conditions()
-            other_filters = [f for f in cur_snap.active_filters if f.col_id != col.col_id]
-            merged_filters = other_filters + new_for_col
+            merged_filters = self._merge_column_filters(
+                cur_snap.active_filters, col.col_id, new_for_col
+            )
             self._apply_filters_and_sort_async(
                 merged_filters,
                 list(cur_snap.active_sorts),

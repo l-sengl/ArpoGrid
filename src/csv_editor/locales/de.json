@@ -183,6 +183,8 @@
     "active_filters_header": "Aktive Filter:\n{lines}",
     "active_filter_regex": "{col}: Entspricht Regex /{pattern}/",
     "active_filter_not_regex": "{col}: Entspricht Regex nicht /{pattern}/",
+    "active_filter_non_unique": "{col}: Nicht einzigartig (Duplikate)",
+    "active_filter_is_unique": "{col}: Einzigartig",
     "active_filter_other": "{col}: {op}",
     "settings_saved": "Standard-Konfiguration gespeichert.",
     "operation_cancelled": "Operation abgebrochen.",
@@ -283,6 +285,8 @@
     "header_filter_case": " (Groß-/Kleinschreibung)",
     "header_filter_empty": "(Leer)",
     "header_filter_not_empty": "(Nicht leer)",
+    "header_filter_non_unique": "Nicht einzigartig (Duplikate){cs}",
+    "header_filter_is_unique": "Einzigartig{cs}",
     "header_filter_between": "zwischen {v1} und {v2}",
     "autofill_title": "Auto-Fill",
     "autofill_msg": "Fülle {count:,} Zellen aus...",
@@ -523,7 +527,9 @@
       "op_lte": "kleiner gleich (<=)",
       "op_between": "zwischen",
       "op_is_empty": "(Leer)",
-      "op_not_empty": "(Nicht leer)"
+      "op_not_empty": "(Nicht leer)",
+      "op_non_unique": "Nicht einzigartig (Duplikate)",
+      "op_is_unique": "Einzigartig"
     },
     "sort": {
       "title": "Mehrspaltig sortieren",
@@ -1000,6 +1006,8 @@
       "filter_sort_reset_desc": "Filter/Sortierung zurücksetzen",
       "filter_sort_start": "Wende Filter & Sortierung an...",
       "filtering_progress": "Filtere ({processed:,} / {total:,} Zeilen)...",
+      "filtering_unique_counting": "Ermittle Duplikate und eindeutige Werte...",
+      "filtering_unique_applying": "Wende Eindeutigkeitsfilter an...",
       "reading_sort_keys": "Lese Sortierschlüssel ({processed:,} / {total:,} Zeilen)...",
       "sorting_keys": "Sortiere Schlüsselspalten...",
       "writing_sorted_index": "Schreibe sortierten Zeilenindex...",

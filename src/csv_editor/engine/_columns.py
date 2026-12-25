@@ -528,6 +528,9 @@ def build_filter_sort_recipe_steps(
                 if op == "not_regex":
                     cs = " [Aa]" if sf.get("case_sensitive") else ""
                     return f"{sf['col']} !~ /{sf['value']}/{cs}"
+                if op in ("non_unique", "is_unique"):
+                    cs = " [Aa]" if sf.get("case_sensitive") else ""
+                    return f"{sf['col']} {op}{cs}"
                 return f"{sf['col']} {op} {sf['value']!r}"
 
             summary = ", ".join(_fmt_filter(sf) for sf in ser_filters[:3])
