@@ -413,57 +413,64 @@ class CsvEngine:
     def fetch_page(
         self, start_visual_row: int, count: int, col_ids: list[str] | None = None
     ) -> dict[str, list[Any]]:
-        with self._pin_snapshot() as (snap, ov):
+        with self._pin_snapshot() as (s, ov):
             return _arrow_utils.fetch_page_from_snapshot(
-                snap, ov, self._temp_store, start_visual_row, count, col_ids
+                s, ov, self._temp_store, start_visual_row, count, col_ids
             )
 
     def fetch_page_formulas(
         self, start_visual_row: int, count: int, col_ids: list[str] | None = None
     ) -> dict[tuple[int, str], str]:
-        with self._try_pin_snapshot_with_formulas() as pinned:
-            if pinned is None:
-                return {}
-            snap, _ov, cur_f = pinned
-            return _arrow_utils.fetch_page_formulas_from_snapshot(
-                snap, cur_f, self._temp_store, start_visual_row, count, col_ids
+        with self._try_pin_snapshot_with_formulas() as p:
+            return {} if p is None else _arrow_utils.fetch_page_formulas_from_snapshot(
+                p[0], p[2], self._temp_store, start_visual_row, count, col_ids
             )
 
     def fetch_page_with_formulas(
         self, start_visual_row: int, count: int, col_ids: list[str] | None = None
     ) -> tuple[dict[str, list[Any]], dict[tuple[int, str], str]]:
-        with self._pin_snapshot_with_formulas() as (snap, ov, forms):
+        with self._pin_snapshot_with_formulas() as (s, ov, f):
             return _arrow_utils.fetch_page_with_formulas_from_snapshot(
-                snap, ov, forms, self._temp_store, start_visual_row, count, col_ids
+                s, ov, f, self._temp_store, start_visual_row, count, col_ids
+            )
+
+    def fetch_page_bundle(
+        self, start_visual_row: int, count: int, col_ids: list[str] | None = None
+    ) -> tuple[dict[str, list[Any]], dict[tuple[int, str], str], list[int] | None]:
+        with self._pin_snapshot_with_formulas() as (s, ov, f):
+            return _arrow_utils.fetch_page_bundle_from_snapshot(
+                s, ov, f, self._temp_store, start_visual_row, count, col_ids
+            )
+
+    def find_visual_row_for_unfiltered_row(
+        self, unfiltered_row_1based: int
+    ) -> tuple[int, bool, int]:
+        with self._pin_snapshot() as (s, _):
+            return _arrow_utils.find_visual_row_for_unfiltered_row_from_snapshot(
+                s, self._temp_store, unfiltered_row_1based
             )
 
     def get_cell_formula(self, visual_row: int, col_id: str) -> str | None:
-        with self._try_pin_snapshot_with_formulas() as pinned:
-            if pinned is None:
-                return None
-            snap, _ov, cur_f = pinned
-            return _arrow_utils.get_cell_formula_from_snapshot(
-                snap, cur_f, self._temp_store, visual_row, col_id
+        with self._try_pin_snapshot_with_formulas() as p:
+            return None if p is None else _arrow_utils.get_cell_formula_from_snapshot(
+                p[0], p[2], self._temp_store, visual_row, col_id
             )
 
     def get_cell_formula_error(self, visual_row: int, col_id: str) -> str | None:
-        """Return localized diagnostic if the cell's cached Calc formula fails (O(1) cached)."""
-        with self._try_pin_snapshot_with_formulas() as pinned:
-            if pinned is None:
+        with self._try_pin_snapshot_with_formulas() as p:
+            if p is None:
                 return None
-            snap, ov, cur_f = pinned
             hit = _arrow_utils.resolve_cell_formula_pid_and_str(
-                snap, cur_f, self._temp_store, visual_row, col_id
+                p[0], p[2], self._temp_store, visual_row, col_id
             )
             if hit is None:
                 return None
-            pid, formula = hit
-            ver = snap.overlay_version
+            pid, formula, ver = hit[0], hit[1], p[0].overlay_version
             with self._lock:
                 col_errs = self._formula_errors.get(ver, {}).get(col_id)
                 if col_errs is not None and pid in col_errs:
                     return col_errs[pid]
-            _val, err = formulas.diagnose_calc_formula(formula, snap, ov, self._temp_store)
+            _, err = formulas.diagnose_calc_formula(formula, p[0], p[1], self._temp_store)
             with self._lock:
                 if ver in self._formulas:
                     self._formula_errors.setdefault(ver, {}).setdefault(col_id, {})[pid] = err
@@ -480,9 +487,8 @@ class CsvEngine:
     @property
     def undo_description(self) -> str | None:
         with self._lock:
-            if not self._undo_stack or self._current_snapshot is None:
-                return None
-            return self._current_snapshot.description or None
+            cur = self._current_snapshot
+            return cur.description or None if self._undo_stack and cur is not None else None
 
     @property
     def redo_description(self) -> str | None:
@@ -562,10 +568,9 @@ class CsvEngine:
     ) -> TableSnapshot:
         if res is None:
             return snap
-        cols, new_ov, new_f = res
         return self._commit_with_overlay(
             snap, source_snapshot=snap, description=description,
-            columns=cols, overlay=new_ov, formulas=new_f, cancel=cancel,
+            columns=res[0], overlay=res[1], formulas=res[2], cancel=cancel,
         )
 
     def fill_selection_blocks(
@@ -1123,9 +1128,9 @@ class CsvEngine:
     def preview_merge_next_unfiltered_row(
         self, visual_row: int, col_idx: int
     ) -> jagged_repair.MergeRowPreview:
-        with self._pin_snapshot() as (snap, ov):
+        with self._pin_snapshot() as (s, ov):
             return jagged_repair.inspect_merge_next_unfiltered_row(
-                snap, visual_row, col_idx, ov, self._temp_store
+                s, visual_row, col_idx, ov, self._temp_store
             )
 
     def merge_next_unfiltered_row(
@@ -1137,9 +1142,8 @@ class CsvEngine:
                 snap, visual_row, col_idx, ov, cur_f, self._temp_store,
                 allow_overwrite=allow_overwrite, cancel=cancel, progress=progress,
             )
-            if res is None:
-                return snap, None
-            tpl, new_ov, new_f, preview = res
-            return self._commit_with_overlay(
-                tpl, source_snapshot=snap, overlay=new_ov, formulas=new_f, cancel=cancel
-            ), preview
+            return (snap, None) if res is None else (
+                self._commit_with_overlay(
+                    res[0], source_snapshot=snap, overlay=res[1], formulas=res[2], cancel=cancel
+                ), res[3],
+            )

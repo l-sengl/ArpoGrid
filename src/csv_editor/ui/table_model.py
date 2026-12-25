@@ -25,7 +25,7 @@ from PySide6.QtCore import (
     Qt,
     Signal,
 )
-from PySide6.QtGui import QBrush, QColor, QFont
+from PySide6.QtGui import QBrush, QColor, QFont, QGuiApplication, QPalette
 
 from csv_editor.engine.csv_engine import CsvEngine
 from csv_editor.engine.types import (
@@ -141,6 +141,16 @@ ModelTaskRunnerCallback = Callable[
 ]
 
 
+def _resolve_filtered_row_header_brush() -> QBrush:
+    """Return a theme-compatible Calc/Excel-style blue highlight brush for filtered row headers."""
+    app = QGuiApplication.instance()
+    if isinstance(app, QGuiApplication):
+        bg = app.palette().color(QPalette.ColorRole.Window)
+        if bg.lightness() < 128:
+            return QBrush(QColor("#7CC4FA"))
+    return QBrush(QColor("#1A5FB4"))
+
+
 class VirtualCsvTableModel(QAbstractTableModel):
     """High-performance virtual QAbstractTableModel with 8-page LRU cache."""
 
@@ -178,14 +188,17 @@ class VirtualCsvTableModel(QAbstractTableModel):
             else "dot_only"
         )
         self._phantom_header_brush = QBrush(QColor("#888888"))
+        self._filtered_row_header_brush = _resolve_filtered_row_header_brush()
         self._filtered_header_font = QFont()
         self._filtered_header_font.setBold(True)
         self._task_runner: ModelTaskRunnerCallback | None = None
 
         self._snapshot: TableSnapshot | None = None
         self._row_count: int = 0
+        self._total_rows: int = 0
         self._col_count: int = 0
         self._max_page: int = -1
+        self._filtered_unsorted: bool = False
         self._col_ids: tuple[str, ...] = ()
         self._col_id_to_idx: dict[str, int] = {}
         self._col_is_numeric: tuple[bool, ...] = ()
@@ -204,6 +217,8 @@ class VirtualCsvTableModel(QAbstractTableModel):
         self._generation: int = 0
         self._page_cache: OrderedDict[int, dict[str, list[Any]]] = OrderedDict()
         self._page_col_bytes: dict[int, dict[str, int]] = {}
+        self._page_row_numbers: dict[int, list[int]] = {}
+        self._page_row_num_bytes: dict[int, int] = {}
         self._cached_bytes: int = 0
         self._page_formulas: dict[int, dict[tuple[int, str], str]] = {}
         self._known_formulas: dict[tuple[int, str], str] = {}
@@ -232,6 +247,41 @@ class VirtualCsvTableModel(QAbstractTableModel):
     def data_row_count(self) -> int:
         """Number of real CSV rows currently visible (excluding trailing phantom rows)."""
         return self._row_count
+
+    @property
+    def total_row_count(self) -> int:
+        """Total unfiltered row count in the active snapshot (or 0 if none)."""
+        return self._total_rows
+
+    @property
+    def is_filtered_unsorted(self) -> bool:
+        """True when a filter is active without sorting (Calc-style original row numbers)."""
+        return self._filtered_unsorted
+
+    def display_row_number(self, visual_row: int) -> int | None:
+        """Return the 1-based row number shown in the vertical header for `visual_row` (O(1)).
+
+        In filter-only mode, returns the cached 1-based unfiltered row number (or `None` while
+        the page is still loading). For phantom rows, returns `total_rows + 1 + offset` in
+        filter-only mode and `visual_row + 1` otherwise.
+        """
+        if visual_row < 0:
+            return None
+        if 0 <= visual_row < self._row_count:
+            if not self._filtered_unsorted:
+                return visual_row + 1
+            page_idx = visual_row // self._page_size
+            nums = self._page_row_numbers.get(page_idx)
+            if nums is not None:
+                local = visual_row - page_idx * self._page_size
+                if local < len(nums):
+                    return nums[local]
+            return None
+        if self.is_phantom_row(visual_row):
+            if self._filtered_unsorted:
+                return self._total_rows + 1 + (visual_row - self._row_count)
+            return visual_row + 1
+        return None
 
     @property
     def data_col_count(self) -> int:
@@ -440,9 +490,12 @@ class VirtualCsvTableModel(QAbstractTableModel):
     def _evict_page(self, page_idx: int) -> None:
         self._page_cache.pop(page_idx, None)
         self._page_formulas.pop(page_idx, None)
+        self._page_row_numbers.pop(page_idx, None)
         col_bytes = self._page_col_bytes.pop(page_idx, None)
-        if col_bytes:
-            self._cached_bytes = max(0, self._cached_bytes - sum(col_bytes.values()))
+        row_num_bytes = self._page_row_num_bytes.pop(page_idx, 0)
+        removed = (sum(col_bytes.values()) if col_bytes else 0) + row_num_bytes
+        if removed:
+            self._cached_bytes = max(0, self._cached_bytes - removed)
 
     def _evict_if_needed(self, keep_page: int | None = None) -> None:
         while len(self._page_cache) > self._max_cached_pages:
@@ -569,10 +622,19 @@ class VirtualCsvTableModel(QAbstractTableModel):
     def set_snapshot(self, snapshot: TableSnapshot | None) -> None:
         """Reset the model to display `snapshot` and clear the LRU page cache."""
         self.beginResetModel()
+        new_filtered_unsorted = (
+            bool(snapshot.active_filters) and not bool(snapshot.active_sorts)
+            if snapshot is not None
+            else False
+        )
         self._generation += 1
-        self._fetcher.set_generation(self._generation)
+        self._fetcher.set_generation(
+            self._generation, include_row_numbers=new_filtered_unsorted
+        )
         self._page_cache.clear()
         self._page_col_bytes.clear()
+        self._page_row_numbers.clear()
+        self._page_row_num_bytes.clear()
         self._cached_bytes = 0
         self._page_formulas.clear()
         if snapshot is None or snapshot.overlay_version == 0:
@@ -582,9 +644,11 @@ class VirtualCsvTableModel(QAbstractTableModel):
             cached_f = self._formulas_by_snapshot_key.get(self._formula_cache_key(snapshot))
             self._known_formulas = dict(cached_f) if cached_f is not None else {}
         self._snapshot = snapshot
+        self._filtered_unsorted = new_filtered_unsorted
 
         if snapshot is None:
             self._row_count = 0
+            self._total_rows = 0
             self._col_count = 0
             self._max_page = -1
             self._col_ids = ()
@@ -600,6 +664,7 @@ class VirtualCsvTableModel(QAbstractTableModel):
             self._viewport_last_row = 0
         else:
             self._row_count = snapshot.visible_rows
+            self._total_rows = snapshot.total_rows
             self._col_count = len(snapshot.columns)
             self._max_page = (
                 (self._row_count - 1) // self._page_size if self._row_count > 0 else -1
@@ -651,6 +716,7 @@ class VirtualCsvTableModel(QAbstractTableModel):
             f.col_id for f in snapshot.active_filters if f.op in ("regex", "not_regex")
         )
         new_sorts = {s.col_id: s.descending for s in snapshot.active_sorts}
+        new_filtered_unsorted = bool(snapshot.active_filters) and not bool(snapshot.active_sorts)
         new_headers = self._build_header_labels(snapshot)
         new_tooltips = self._build_header_tooltips(snapshot)
         headers_changed = (
@@ -660,7 +726,13 @@ class VirtualCsvTableModel(QAbstractTableModel):
             or new_regex_filtered != self._regex_filtered_col_ids
             or new_sorts != self._sort_directions
         )
+        vheader_changed = (
+            new_filtered_unsorted != self._filtered_unsorted
+            or snapshot.total_rows != self._total_rows
+        )
         self._snapshot = snapshot
+        self._total_rows = snapshot.total_rows
+        self._filtered_unsorted = new_filtered_unsorted
         self._col_is_numeric = tuple(bool(col.dtype.is_numeric()) for col in snapshot.columns)
         self._col_is_date = tuple(bool(col.is_date) for col in snapshot.columns)
         self._filtered_col_ids = new_filtered
@@ -674,6 +746,12 @@ class VirtualCsvTableModel(QAbstractTableModel):
                 Qt.Orientation.Horizontal,
                 0,
                 self._col_count - 1,
+            )
+        if vheader_changed and self.rowCount() > 0:
+            self.headerDataChanged.emit(
+                Qt.Orientation.Vertical,
+                0,
+                self.rowCount() - 1,
             )
 
         self.invalidate_cache()
@@ -726,7 +804,9 @@ class VirtualCsvTableModel(QAbstractTableModel):
 
         self._snapshot = snapshot
         self._generation += 1
-        self._fetcher.set_generation(self._generation)
+        self._fetcher.set_generation(
+            self._generation, include_row_numbers=self._filtered_unsorted
+        )
         start_r = max(0, row_slice.start or 0)
         stop_r = min(self._row_count, row_slice.stop or 0)
         first_page = start_r // self._page_size
@@ -768,9 +848,13 @@ class VirtualCsvTableModel(QAbstractTableModel):
     def invalidate_cache(self) -> None:
         """Clear cached pages without resetting the entire model structure."""
         self._generation += 1
-        self._fetcher.set_generation(self._generation)
+        self._fetcher.set_generation(
+            self._generation, include_row_numbers=self._filtered_unsorted
+        )
         self._page_cache.clear()
         self._page_col_bytes.clear()
+        self._page_row_numbers.clear()
+        self._page_row_num_bytes.clear()
         self._cached_bytes = 0
         self._page_formulas.clear()
         self._known_formulas.clear()
@@ -824,8 +908,11 @@ class VirtualCsvTableModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.ForegroundRole:
             if orientation == Qt.Orientation.Horizontal and self.is_phantom_col(section):
                 return self._phantom_header_brush
-            if orientation == Qt.Orientation.Vertical and self.is_phantom_row(section):
-                return self._phantom_header_brush
+            if orientation == Qt.Orientation.Vertical:
+                if self.is_phantom_row(section):
+                    return self._phantom_header_brush
+                if self._filtered_unsorted and 0 <= section < self._row_count:
+                    return self._filtered_row_header_brush
             return None
         if role == Qt.ItemDataRole.ToolTipRole and orientation == Qt.Orientation.Horizontal:
             if 0 <= section < self._col_count:
@@ -840,7 +927,19 @@ class VirtualCsvTableModel(QAbstractTableModel):
             if self.is_phantom_col(section):
                 return excel_col_name(section)
             return None
-        if 0 <= section < self._row_count or self.is_phantom_row(section):
+        if 0 <= section < self._row_count:
+            if self._filtered_unsorted:
+                page_idx = section // self._page_size
+                nums = self._page_row_numbers.get(page_idx)
+                if nums is not None:
+                    local = section - page_idx * self._page_size
+                    if local < len(nums):
+                        return str(nums[local])
+                return "…"
+            return str(section + 1)
+        if self.is_phantom_row(section):
+            if self._filtered_unsorted:
+                return str(self._total_rows + 1 + (section - self._row_count))
             return str(section + 1)
         return None
 
@@ -1014,8 +1113,15 @@ class VirtualCsvTableModel(QAbstractTableModel):
         raw_value: Any,
     ) -> None:
         """Incrementally grow model dimensions after phantom materialization (preserves cursor)."""
+        old_unfiltered_total = self._total_rows
+        self._filtered_unsorted = bool(new_snap.active_filters) and not bool(
+            new_snap.active_sorts
+        )
+        self._total_rows = new_snap.total_rows
         self._generation += 1
-        self._fetcher.set_generation(self._generation)
+        self._fetcher.set_generation(
+            self._generation, include_row_numbers=self._filtered_unsorted
+        )
 
         old_data_rows = self._row_count
         old_data_cols = self._col_count
@@ -1098,7 +1204,16 @@ class VirtualCsvTableModel(QAbstractTableModel):
                 and new_data_rows <= self._page_size
                 and 0 not in self._page_cache
             ):
-                self._store_page(0, {cid: [None] * new_data_rows for cid in new_col_ids})
+                appended_nums = (
+                    list(range(old_unfiltered_total + 1, old_unfiltered_total + 1 + new_data_rows))
+                    if self._filtered_unsorted
+                    else None
+                )
+                self._store_page(
+                    0,
+                    {cid: [None] * new_data_rows for cid in new_col_ids},
+                    page_row_numbers=appended_nums,
+                )
             else:
                 last_old_page = (old_data_rows - 1) // self._page_size if old_data_rows > 0 else 0
                 if last_old_page in self._page_cache:
@@ -1112,6 +1227,20 @@ class VirtualCsvTableModel(QAbstractTableModel):
                             tail_page[cid] = [None] * target_len
                         elif len(col_list) < target_len:
                             col_list.extend([None] * (target_len - len(col_list)))
+                    if self._filtered_unsorted:
+                        tail_nums = self._page_row_numbers.get(last_old_page)
+                        if tail_nums is not None and len(tail_nums) < target_len:
+                            extra_on_tail = target_len - len(tail_nums)
+                            tail_nums.extend(
+                                range(
+                                    old_unfiltered_total + 1,
+                                    old_unfiltered_total + 1 + extra_on_tail,
+                                )
+                            )
+                            old_rb = self._page_row_num_bytes.get(last_old_page, 0)
+                            new_rb = _estimate_col_values_bytes(tail_nums)
+                            self._page_row_num_bytes[last_old_page] = new_rb
+                            self._cached_bytes = max(0, self._cached_bytes - old_rb + new_rb)
 
         edit_page_idx = edit_row // self._page_size
         if isinstance(raw_value, str) and raw_value.startswith("="):
@@ -1211,7 +1340,9 @@ class VirtualCsvTableModel(QAbstractTableModel):
         # any in-flight adjacent viewport page fetches so they are not silently dropped.
         prior_in_flight = self._fetcher.in_flight_pages()
         self._generation += 1
-        self._fetcher.set_generation(self._generation)
+        self._fetcher.set_generation(
+            self._generation, include_row_numbers=self._filtered_unsorted
+        )
         for p_idx_if, cols_if in prior_in_flight:
             if 0 <= p_idx_if <= self._max_page:
                 existing_p = self._page_cache.get(p_idx_if)
@@ -1276,6 +1407,7 @@ class VirtualCsvTableModel(QAbstractTableModel):
         page_idx: int,
         page_data: dict[str, list[Any]],
         page_formulas: dict[tuple[int, str], str] | None = None,
+        page_row_numbers: list[int] | None = None,
     ) -> None:
         existing = self._page_cache.get(page_idx)
         col_bytes = self._page_col_bytes.setdefault(page_idx, {})
@@ -1294,6 +1426,19 @@ class VirtualCsvTableModel(QAbstractTableModel):
                 col_bytes[cid] = new_b
                 self._cached_bytes = max(0, self._cached_bytes - old_b + new_b)
         self._page_cache.move_to_end(page_idx)
+
+        if page_row_numbers is not None:
+            old_rb = self._page_row_num_bytes.get(page_idx, 0)
+            nums_copy = list(page_row_numbers)
+            new_rb = _estimate_col_values_bytes(nums_copy)
+            self._page_row_numbers[page_idx] = nums_copy
+            self._page_row_num_bytes[page_idx] = new_rb
+            self._cached_bytes = max(0, self._cached_bytes - old_rb + new_rb)
+        elif existing is None:
+            old_rb = self._page_row_num_bytes.pop(page_idx, 0)
+            self._page_row_numbers.pop(page_idx, None)
+            if old_rb:
+                self._cached_bytes = max(0, self._cached_bytes - old_rb)
 
         if page_formulas:
             existing_f = self._page_formulas.get(page_idx)
@@ -1316,7 +1461,14 @@ class VirtualCsvTableModel(QAbstractTableModel):
         if generation != self._generation:
             return
         page_formulas: dict[tuple[int, str], str] | None = None
-        if isinstance(payload, tuple) and len(payload) == 2 and isinstance(payload[0], dict):
+        page_row_numbers: list[int] | None = None
+        if isinstance(payload, tuple) and len(payload) == 3 and isinstance(payload[0], dict):
+            page_data = payload[0]
+            if isinstance(payload[1], dict):
+                page_formulas = payload[1]
+            if isinstance(payload[2], list):
+                page_row_numbers = payload[2]
+        elif isinstance(payload, tuple) and len(payload) == 2 and isinstance(payload[0], dict):
             page_data = payload[0]
             if isinstance(payload[1], dict):
                 page_formulas = payload[1]
@@ -1324,12 +1476,14 @@ class VirtualCsvTableModel(QAbstractTableModel):
             page_data = payload
         else:
             return
-        self._store_page(page_idx, page_data, page_formulas)
+        self._store_page(page_idx, page_data, page_formulas, page_row_numbers)
 
         top_row = page_idx * self._page_size
         if top_row >= self._row_count or self._col_count <= 0:
             return
         bottom_row = min(self._row_count - 1, top_row + self._page_size - 1)
+        if page_row_numbers is not None or self._filtered_unsorted:
+            self.headerDataChanged.emit(Qt.Orientation.Vertical, top_row, bottom_row)
         loaded_col_indices = [
             self._col_id_to_idx[cid] for cid in page_data if cid in self._col_id_to_idx
         ]

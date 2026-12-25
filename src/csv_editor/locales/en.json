@@ -273,7 +273,8 @@
     "calc_column_btn": "Calculate Column...",
     "calc_column_tooltip": "Calculated Column / Python Transformation (Ctrl+E)",
     "placeholder_py": "Python column expression (e.g. f\"{row['A']}_{row['B']}\" or Ctrl+E)...",
-    "placeholder_fx": "Enter value or Calc formula (e.g. =IF(B1>100; ROUND(B1*1.19; 2); 0))..."
+    "placeholder_fx": "Enter value or Calc formula (e.g. =IF(B1>100; ROUND(B1*1.19; 2); 0))...",
+    "filtered_address_tooltip": "Original row {original_row} (visible position {visible_row} in filter; formula cell references use visible row numbers)"
   },
   "table": {
     "header_filter_active": "Active Filter:\n{items}",
@@ -1178,5 +1179,9 @@
     "loading_engine": "Initializing data engine...",
     "initializing_window": "Preparing main window...",
     "opening_file": "Opening file {name}..."
+  },
+  "goto": {
+    "row_filtered_nearest": "Row {target} is hidden by the active filter — jumped to nearest visible row {actual}.",
+    "row_filtered_empty": "Row {target} is hidden (active filter matches 0 visible rows)."
   }
 }

@@ -2725,12 +2725,15 @@ class MainWindow(QMainWindow):
         )
         if not ok or not spec.strip():
             return
-        if not self._table_view.goto_cell_or_row(spec):
+        ok_goto, status_hint = self._table_view.goto_cell_or_row_detailed(spec)
+        if not ok_goto:
             QMessageBox.information(
                 self,
                 t("dialogs.goto.title"),
                 t("dialogs.goto.invalid_msg", spec=spec),
             )
+        elif status_hint:
+            self.statusBar().showMessage(status_hint, 6000)
 
     def _preset_selection_only(self, dlg: FindReplaceDialog) -> None:
         """Pre-check "Nur Auswahl" when more than one real data cell is selected."""
@@ -3397,7 +3400,8 @@ class MainWindow(QMainWindow):
         if not detail:
             self._formula_bar.set_error_hint(None)
             return
-        cell_addr = f"{excel_col_name(col)}{row + 1}"
+        disp_row = self._model.display_row_number(row)
+        cell_addr = f"{excel_col_name(col)}{disp_row if disp_row is not None else (row + 1)}"
         msg = t("status.formula_error", cell=cell_addr, code=disp, detail=detail)
         self._formula_bar.set_error_hint(msg)
         if show_status:
@@ -3414,12 +3418,38 @@ class MainWindow(QMainWindow):
         ):
             self._formula_bar.set_cell_context(-1, -1, "")
             return
+        disp_row = self._model.display_row_number(row)
+        addr_text: str | None = None
+        addr_tip: str = ""
+        if self._model.is_filtered_unsorted:
+            if disp_row is None:
+                addr_text = f"{excel_col_name(col)}…"
+            elif not self._model.is_phantom_row(row):
+                addr_tip = t(
+                    "formula_bar.filtered_address_tooltip",
+                    original_row=disp_row,
+                    visible_row=row + 1,
+                )
         if self._model.is_phantom_cell(row, col):
-            self._formula_bar.set_cell_context(row, col, "")
+            self._formula_bar.set_cell_context(
+                row,
+                col,
+                "",
+                display_row_1based=disp_row,
+                address_text=addr_text,
+                address_tooltip=addr_tip,
+            )
             return
         idx = self._model.index(row, col)
         val = self._model.data(idx, Qt.ItemDataRole.EditRole)
-        self._formula_bar.set_cell_context(row, col, "" if val is None else str(val))
+        self._formula_bar.set_cell_context(
+            row,
+            col,
+            "" if val is None else str(val),
+            display_row_1based=disp_row,
+            address_text=addr_text,
+            address_tooltip=addr_tip,
+        )
         self._report_formula_error_for_cell(row, col, show_status=report_error)
 
     def _on_formula_bar_cancel(self) -> None:

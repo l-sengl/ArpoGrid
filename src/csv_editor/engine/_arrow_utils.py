@@ -19,7 +19,11 @@ import polars as pl
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from csv_editor.engine.exporter import read_columns_for_physical_ids, read_row_ids_slice
+from csv_editor.engine.exporter import (
+    read_columns_for_physical_ids,
+    read_row_ids_and_base_indices_slice,
+    read_row_ids_slice,
+)
 from csv_editor.engine.temp_store import TempStore
 from csv_editor.engine.types import (
     BATCH_SIZE,
@@ -31,6 +35,10 @@ from csv_editor.engine.types import (
 from csv_editor.i18n import t
 
 ROW_ID_SCHEMA: pa.Schema = pa.schema([pa.field("row_id", pa.uint32())])
+BASE_ROW_IDX_COL: str = "base_row_idx"
+ROW_ID_WITH_BASE_IDX_SCHEMA: pa.Schema = pa.schema(
+    [pa.field("row_id", pa.uint32()), pa.field(BASE_ROW_IDX_COL, pa.uint32())]
+)
 INT64_MIN: int = -(1 << 63)
 INT64_MAX: int = (1 << 63) - 1
 MAX_SAFE_FLOAT_INT: int = 1 << 53
@@ -253,6 +261,162 @@ def active_row_ids_path(snapshot: TableSnapshot) -> Path | None:
     )
 
 
+def is_filtered_unsorted(snapshot: TableSnapshot) -> bool:
+    """Return True when at least one filter is active and no sort is active."""
+    return bool(snapshot.active_filters) and not bool(snapshot.active_sorts)
+
+
+def iter_view_row_id_and_base_idx_chunks(
+    view_row_ids_path: Path,
+    temp_store: TempStore,
+) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    """Yield `(row_id, base_row_idx)` UInt32 chunks from `view_row_ids_path` in one batch read.
+
+    If `base_row_idx` is not stored (because `base_row_ids_path` was `None` when the filter ran),
+    `row_id` itself is the exact 0-based unfiltered index and is yielded for both elements.
+    """
+    reader = temp_store.open_reader(view_row_ids_path)
+    num_batches = reader.num_record_batches
+    if num_batches == 0:
+        return
+    col0_name = reader.schema.field(0).name
+    has_base_idx = reader.schema.get_field_index(BASE_ROW_IDX_COL) >= 0
+    use_cache = temp_store.memory_mode != "eco"
+    for b_idx in range(num_batches):
+        if has_base_idx:
+            cols = temp_store.get_columns_batch(
+                view_row_ids_path, b_idx, (col0_name, BASE_ROW_IDX_COL), use_cache=use_cache
+            )
+            ids_arr = cols[0].to_numpy(zero_copy_only=False)
+            base_arr = cols[1].to_numpy(zero_copy_only=False)
+            if ids_arr.dtype != np.uint32:
+                ids_arr = ids_arr.astype(np.uint32, copy=False)
+            if base_arr.dtype != np.uint32:
+                base_arr = base_arr.astype(np.uint32, copy=False)
+            yield ids_arr, base_arr
+        else:
+            col = temp_store.get_column_batch(
+                view_row_ids_path, b_idx, col0_name, use_cache=use_cache
+            )
+            ids_arr = col.to_numpy(zero_copy_only=False)
+            if ids_arr.dtype != np.uint32:
+                ids_arr = ids_arr.astype(np.uint32, copy=False)
+            yield ids_arr, ids_arr
+
+
+def write_view_row_id_chunks_with_base_idx(
+    chunks: Iterable[tuple[np.ndarray, np.ndarray]],
+    temp_store: TempStore,
+    prefix: str = "view_row_ids",
+    cancel: CancelToken | None = None,
+) -> tuple[Path, int]:
+    """Stream `(row_id, base_row_idx)` UInt32 chunks into `BATCH_SIZE` Arrow IPC batches."""
+    out_path = temp_store.next_path(prefix=prefix, suffix=".arrow")
+    total_written = 0
+    with temp_store.create_writer(out_path, ROW_ID_WITH_BASE_IDX_SCHEMA) as writer:
+        pending_ids: list[np.ndarray] = []
+        pending_base: list[np.ndarray] = []
+        pending_len = 0
+
+        for ids_chunk, base_chunk in chunks:
+            if cancel is not None:
+                cancel.raise_if_cancelled()
+            if ids_chunk.size == 0:
+                continue
+            id_arr = (
+                ids_chunk
+                if ids_chunk.dtype == np.uint32
+                else ids_chunk.astype(np.uint32, copy=False)
+            )
+            base_arr = (
+                base_chunk
+                if base_chunk.dtype == np.uint32
+                else base_chunk.astype(np.uint32, copy=False)
+            )
+            offset = 0
+            while offset < id_arr.size:
+                need = BATCH_SIZE - pending_len
+                take = min(need, id_arr.size - offset)
+                pending_ids.append(id_arr[offset : offset + take])
+                pending_base.append(base_arr[offset : offset + take])
+                pending_len += take
+                offset += take
+                if pending_len == BATCH_SIZE:
+                    m_ids = (
+                        pending_ids[0] if len(pending_ids) == 1 else np.concatenate(pending_ids)
+                    )
+                    m_base = (
+                        pending_base[0]
+                        if len(pending_base) == 1
+                        else np.concatenate(pending_base)
+                    )
+                    writer.write_batch(
+                        pa.RecordBatch.from_arrays(
+                            [pa.array(m_ids, type=pa.uint32()), pa.array(m_base, type=pa.uint32())],
+                            schema=ROW_ID_WITH_BASE_IDX_SCHEMA,
+                        )
+                    )
+                    total_written += BATCH_SIZE
+                    pending_ids.clear()
+                    pending_base.clear()
+                    pending_len = 0
+
+        if pending_len > 0:
+            m_ids = pending_ids[0] if len(pending_ids) == 1 else np.concatenate(pending_ids)
+            m_base = pending_base[0] if len(pending_base) == 1 else np.concatenate(pending_base)
+            writer.write_batch(
+                pa.RecordBatch.from_arrays(
+                    [pa.array(m_ids, type=pa.uint32()), pa.array(m_base, type=pa.uint32())],
+                    schema=ROW_ID_WITH_BASE_IDX_SCHEMA,
+                )
+            )
+            total_written += pending_len
+    return out_path, total_written
+
+
+def insert_into_view_row_ids_with_base_idx(
+    view_row_ids_path: Path,
+    visible_rows: int,
+    insert_pos: int,
+    new_ids: np.ndarray,
+    new_base_indices: np.ndarray,
+    temp_store: TempStore,
+    cancel: CancelToken | None = None,
+    progress: ProgressCallback | None = None,
+) -> Path:
+    """Return a new 2-column `view_row_ids` IPC file with `(new_ids, new_base_indices)` inserted."""
+    expected_total = max(1, visible_rows + int(new_ids.size))
+
+    def _gen() -> Iterator[tuple[np.ndarray, np.ndarray]]:
+        pos = 0
+        inserted = False
+        for ids_chunk, base_chunk in iter_view_row_id_and_base_idx_chunks(
+            view_row_ids_path, temp_store
+        ):
+            n = int(ids_chunk.size)
+            if not inserted and pos <= insert_pos <= pos + n:
+                local = insert_pos - pos
+                if local > 0:
+                    yield ids_chunk[:local], base_chunk[:local]
+                yield new_ids, new_base_indices
+                inserted = True
+                if local < n:
+                    yield ids_chunk[local:], base_chunk[local:]
+            else:
+                yield ids_chunk, base_chunk
+            pos += n
+            if progress is not None and visible_rows > BATCH_SIZE:
+                pct = min(95, int((pos * 95) // expected_total))
+                progress(pct, t("engine.csv_engine.extending_row_index", pct=pct))
+        if not inserted:
+            yield new_ids, new_base_indices
+
+    out_path, _written = write_view_row_id_chunks_with_base_idx(
+        _gen(), temp_store, prefix="view_row_ids", cancel=cancel
+    )
+    return out_path
+
+
 def iter_row_id_chunks(
     row_ids_path: Path | None,
     total_rows: int,
@@ -401,15 +565,32 @@ def materialize_extra_rows(
             created_paths.append(new_base_path)
             new_view_path: Path | None = None
         else:
-            new_view_path = insert_into_row_ids(
-                snapshot.view_row_ids_path,
-                snapshot.visible_rows,
-                snapshot.visible_rows,
-                new_ids,
-                temp_store,
-                cancel=cancel,
-                progress=progress,
-            )
+            if is_filtered_unsorted(snapshot):
+                new_base_indices = np.arange(
+                    snapshot.total_rows,
+                    snapshot.total_rows + extra_rows,
+                    dtype=np.uint32,
+                )
+                new_view_path = insert_into_view_row_ids_with_base_idx(
+                    snapshot.view_row_ids_path,
+                    snapshot.visible_rows,
+                    snapshot.visible_rows,
+                    new_ids,
+                    new_base_indices,
+                    temp_store,
+                    cancel=cancel,
+                    progress=progress,
+                )
+            else:
+                new_view_path = insert_into_row_ids(
+                    snapshot.view_row_ids_path,
+                    snapshot.visible_rows,
+                    snapshot.visible_rows,
+                    new_ids,
+                    temp_store,
+                    cancel=cancel,
+                    progress=progress,
+                )
             created_paths.append(new_view_path)
             new_base_path = insert_into_row_ids(
                 snapshot.base_row_ids_path,
@@ -637,6 +818,153 @@ def fetch_page_formulas_from_snapshot(
                 if f_str is not None:
                     out[(start + off, cid)] = f_str
     return out
+
+
+def fetch_page_bundle_from_snapshot(
+    snapshot: TableSnapshot,
+    overlay: Mapping[str, Mapping[int, Any]],
+    formulas: Mapping[str, Mapping[int, str]],
+    temp_store: TempStore,
+    start_visual_row: int,
+    count: int,
+    col_ids: list[str] | None = None,
+) -> tuple[dict[str, list[Any]], dict[tuple[int, str], str], list[int] | None]:
+    """Fetch `(data, formulas, unfiltered_row_numbers_1based_or_None)` with a single row-ID read."""
+    if col_ids is None:
+        target_cols = snapshot.columns
+    else:
+        col_map = {c.col_id: c for c in snapshot.columns}
+        target_cols = tuple(col_map[cid] for cid in col_ids if cid in col_map)
+    filtered_only = is_filtered_unsorted(snapshot)
+    if count <= 0 or snapshot.visible_rows <= 0:
+        return {c.col_id: [] for c in target_cols}, {}, ([] if filtered_only else None)
+    start = max(0, start_visual_row)
+    if start >= snapshot.visible_rows:
+        return {c.col_id: [] for c in target_cols}, {}, ([] if filtered_only else None)
+    actual_count = min(count, snapshot.visible_rows - start)
+    row_ids_path = active_row_ids_path(snapshot)
+
+    row_numbers: list[int] | None = None
+    if filtered_only and snapshot.view_row_ids_path is not None:
+        phys_ids_list, base_indices = read_row_ids_and_base_indices_slice(
+            snapshot.view_row_ids_path, start, actual_count, temp_store
+        )
+        phys_ids: Sequence[int] = phys_ids_list
+        if base_indices is not None:
+            row_numbers = [idx + 1 for idx in base_indices]
+        else:
+            row_numbers = [pid + 1 for pid in phys_ids_list]
+    else:
+        phys_ids = (
+            read_row_ids_slice(row_ids_path, start, actual_count, temp_store)
+            if row_ids_path is not None
+            else range(start, start + actual_count)
+        )
+        if filtered_only:
+            row_numbers = list(range(start + 1, start + actual_count + 1))
+
+    data = read_columns_for_physical_ids(target_cols, phys_ids, temp_store, overlay=overlay)
+    out_formulas: dict[tuple[int, str], str] = {}
+    if formulas:
+        allowed_cols = (
+            [c.col_id for c in snapshot.columns if c.col_id in formulas]
+            if col_ids is None
+            else [cid for cid in col_ids if cid in formulas]
+        )
+        for cid in allowed_cols:
+            col_fmap = formulas.get(cid)
+            if col_fmap:
+                for off, pid in enumerate(phys_ids):
+                    f_str = col_fmap.get(pid)
+                    if f_str is not None:
+                        out_formulas[(start + off, cid)] = f_str
+    return data, out_formulas, row_numbers
+
+
+def find_visual_row_for_unfiltered_row_from_snapshot(
+    snapshot: TableSnapshot,
+    temp_store: TempStore,
+    unfiltered_row_1based: int,
+) -> tuple[int, bool, int]:
+    """Map 1-based unfiltered row to `(visual_row, exact_match, actual_1based)` in O(log N).
+
+    When `visible_rows == 0`, returns `(-1, False, 0)`.
+    When no filter is active or sorting is active, clamps in O(1) to `[1, visible_rows]`.
+    """
+    n_vis = snapshot.visible_rows
+    if n_vis <= 0:
+        return (-1, False, 0)
+
+    if not is_filtered_unsorted(snapshot) or snapshot.view_row_ids_path is None:
+        clamped = max(1, min(int(unfiltered_row_1based), n_vis))
+        return (clamped - 1, clamped == unfiltered_row_1based, clamped)
+
+    view_path = snapshot.view_row_ids_path
+    reader = temp_store.open_reader(view_path)
+    num_batches = reader.num_record_batches
+    if num_batches == 0:
+        return (-1, False, 0)
+
+    has_base_idx = reader.schema.get_field_index(BASE_ROW_IDX_COL) >= 0
+    idx_col = BASE_ROW_IDX_COL if has_base_idx else reader.schema.field(0).name
+    batch0_rows = reader.batch0_rows
+    uniform = num_batches <= 1 or batch0_rows == BATCH_SIZE
+
+    target_0 = max(0, int(unfiltered_row_1based) - 1)
+
+    # Step 1: O(log(N / BATCH_SIZE)) binary search over strictly increasing batches
+    lo = 0
+    hi = num_batches - 1
+    while lo < hi:
+        mid = (lo + hi) // 2
+        col_mid = temp_store.get_column_batch(view_path, mid, idx_col, use_cache=True)
+        arr_mid = col_mid.to_numpy(zero_copy_only=False)
+        if arr_mid.size == 0 or int(arr_mid[-1]) < target_0:
+            lo = mid + 1
+        else:
+            hi = mid
+
+    # Step 2: O(log(BATCH_SIZE)) binary search within batch `lo`
+    col_lo = temp_store.get_column_batch(view_path, lo, idx_col, use_cache=True)
+    arr_lo = col_lo.to_numpy(zero_copy_only=False)
+    if arr_lo.size == 0:
+        return (-1, False, 0)
+
+    if uniform:
+        batch_start_vis = lo * BATCH_SIZE
+    else:
+        batch_start_vis = sum(
+            len(temp_store.get_column_batch(view_path, b_i, idx_col, use_cache=True))
+            for b_i in range(lo)
+        )
+
+    local_pos = int(np.searchsorted(arr_lo, target_0, side="left"))
+    if local_pos < arr_lo.size:
+        right_val = int(arr_lo[local_pos])
+        if right_val == target_0 and unfiltered_row_1based >= 1:
+            return (batch_start_vis + local_pos, True, unfiltered_row_1based)
+        right_cand: tuple[int, int] | None = (batch_start_vis + local_pos, right_val)
+    else:
+        right_cand = None
+
+    left_cand: tuple[int, int] | None = None
+    if local_pos > 0:
+        left_cand = (batch_start_vis + local_pos - 1, int(arr_lo[local_pos - 1]))
+    elif lo > 0:
+        col_prev = temp_store.get_column_batch(view_path, lo - 1, idx_col, use_cache=True)
+        arr_prev = col_prev.to_numpy(zero_copy_only=False)
+        if arr_prev.size > 0:
+            left_cand = (batch_start_vis - 1, int(arr_prev[-1]))
+
+    if left_cand is not None and right_cand is not None:
+        left_dist = abs(target_0 - left_cand[1])
+        right_dist = abs(right_cand[1] - target_0)
+        best_vis, best_base_0 = left_cand if left_dist <= right_dist else right_cand
+        return (best_vis, False, best_base_0 + 1)
+    if right_cand is not None:
+        return (right_cand[0], False, right_cand[1] + 1)
+    assert left_cand is not None
+    return (left_cand[0], False, left_cand[1] + 1)
 
 
 def fetch_page_with_formulas_from_snapshot(

@@ -173,6 +173,7 @@ class _PageFetchRunnable(QRunnable):
         signals: _PageFetchSignals,
         col_ids: tuple[str, ...] | None = None,
         is_stale: Callable[[], bool] | None = None,
+        include_row_numbers: bool = False,
     ) -> None:
         super().__init__()
         self.setAutoDelete(True)
@@ -183,6 +184,7 @@ class _PageFetchRunnable(QRunnable):
         self._signals = signals
         self._col_ids = col_ids
         self._is_stale = is_stale
+        self._include_row_numbers = bool(include_row_numbers)
 
     def run(self) -> None:
         if self._is_stale is not None and self._is_stale():
@@ -193,9 +195,14 @@ class _PageFetchRunnable(QRunnable):
         try:
             start_row = self._page_idx * self._page_size
             col_list = list(self._col_ids) if self._col_ids is not None else None
-            payload: object = self._engine.fetch_page_with_formulas(
-                start_row, self._page_size, col_ids=col_list
-            )
+            if self._include_row_numbers:
+                payload: object = self._engine.fetch_page_bundle(
+                    start_row, self._page_size, col_ids=col_list
+                )
+            else:
+                payload = self._engine.fetch_page_with_formulas(
+                    start_row, self._page_size, col_ids=col_list
+                )
         except Exception as exc:  # noqa: BLE001
             self._signals.failed.emit(self._generation, self._page_idx, str(exc))
         else:
@@ -243,6 +250,7 @@ class DebouncedPageFetcher(QObject):
         self._debounce_ms = debounce_ms
 
         self._generation = 0
+        self._include_row_numbers: bool = False
         self._pending_pages: OrderedDict[int, tuple[str, ...] | None] = OrderedDict()
         self._pending_max_page: int = 0
         self._cached_hint: Collection[int] | None = None
@@ -286,9 +294,10 @@ class DebouncedPageFetcher(QObject):
             out.append((p_idx, cols_t))
         return out
 
-    def set_generation(self, generation: int) -> None:
+    def set_generation(self, generation: int, *, include_row_numbers: bool = False) -> None:
         """Invalidate any pending or in-flight fetches from older model snapshots."""
         self._generation = generation
+        self._include_row_numbers = bool(include_row_numbers)
         self._pending_pages.clear()
         self._cached_hint = None
         self._last_target_page = None
@@ -398,6 +407,7 @@ class DebouncedPageFetcher(QObject):
                 signals=sig,
                 col_ids=req_cols,
                 is_stale=functools.partial(self._is_generation_stale, generation),
+                include_row_numbers=self._include_row_numbers,
             )
             self._pool.start(runnable)
 

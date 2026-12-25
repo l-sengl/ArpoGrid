@@ -243,7 +243,11 @@ class _FastVerticalHeaderView(QHeaderView):
     def _compute_width(self) -> int:
         model = self.model()
         rows = model.rowCount() if model is not None else 0
-        digits = max(2, len(str(max(1, rows))))
+        if isinstance(model, VirtualCsvTableModel):
+            max_num = max(rows, model.total_row_count + model.phantom_row_count)
+        else:
+            max_num = rows
+        digits = max(2, len(str(max(1, max_num))))
         if digits != self._cached_digits:
             self._cached_digits = digits
             self._cached_width = max(32, self.fontMetrics().horizontalAdvance("9" * digits) + 16)
@@ -1176,6 +1180,9 @@ class SpreadsheetTableView(QTableView):
             self._frozen_column_count = data_cols
         # Disable expensive per-row selection highlight scanning in vertical header on wide tables
         self._fast_vheader.setHighlightSections(data_cols <= 64)
+        self._fast_vheader.updateGeometry()
+        self.updateGeometries()
+        self._fast_vheader.viewport().update()
         self._sync_frozen_columns()
         self._sync_model_viewport_window()
         self._main_header.viewport().update()
@@ -3169,14 +3176,19 @@ class SpreadsheetTableView(QTableView):
             ),
         )
 
-    def goto_cell_or_row(self, spec: str) -> bool:
-        """Jump to a 1-based row number ('500000'), cell ref ('C500', '$AA$10'), or column ('C')."""
+    def goto_cell_or_row_detailed(self, spec: str) -> tuple[bool, str | None]:
+        """Jump to a 1-based row number, cell ref, or column; return `(ok, status_hint)`.
+
+        In filter-only mode (active filter without active sort), row numbers resolve against
+        unfiltered 1-based row numbers in O(log N). When the target row is hidden by the filter,
+        navigates to the nearest visible row and returns a localized statusbar message.
+        """
         model = self.model()
         if model is None or model.rowCount() <= 0 or model.columnCount() <= 0:
-            return False
+            return False, None
         text = spec.strip().replace("$", "")
         if not text:
-            return False
+            return False, None
 
         cur = self.currentIndex()
         cur_row = cur.row() if cur.isValid() else 0
@@ -3184,10 +3196,10 @@ class SpreadsheetTableView(QTableView):
 
         m = re.fullmatch(r"([A-Za-z]*)(\d*)", text)
         if not m:
-            return False
+            return False, None
         col_part, row_part = m.group(1), m.group(2)
         if not col_part and not row_part:
-            return False
+            return False, None
 
         target_col = cur_col
         if col_part:
@@ -3197,11 +3209,39 @@ class SpreadsheetTableView(QTableView):
             target_col = max(0, min(col_num - 1, model.columnCount() - 1))
 
         target_row = cur_row
+        status_hint: str | None = None
         if row_part:
-            target_row = max(0, min(int(row_part) - 1, model.rowCount() - 1))
+            requested_row_1based = int(row_part)
+            vmodel = self._get_virtual_model()
+            if vmodel is not None and vmodel.is_filtered_unsorted:
+                if vmodel.data_row_count <= 0:
+                    target_row = 0
+                    status_hint = t("goto.row_filtered_empty", target=requested_row_1based)
+                else:
+                    vis_row, exact, actual_1based = (
+                        vmodel.engine.find_visual_row_for_unfiltered_row(requested_row_1based)
+                    )
+                    if vis_row < 0:
+                        target_row = 0
+                        status_hint = t("goto.row_filtered_empty", target=requested_row_1based)
+                    else:
+                        target_row = vis_row
+                        if not exact:
+                            status_hint = t(
+                                "goto.row_filtered_nearest",
+                                target=requested_row_1based,
+                                actual=actual_1based,
+                            )
+            else:
+                target_row = max(0, min(requested_row_1based - 1, model.rowCount() - 1))
 
         self._navigate_to_cell(target_row, target_col, extend_selection=False)
-        return True
+        return True, status_hint
+
+    def goto_cell_or_row(self, spec: str) -> bool:
+        """Jump to a 1-based row number ('500000'), cell ref ('C500', '$AA$10'), or column ('C')."""
+        ok, _status_hint = self.goto_cell_or_row_detailed(spec)
+        return ok
 
     def delete_selected_rows(self, fallback_row: int | None = None) -> None:
         if self._is_read_only():

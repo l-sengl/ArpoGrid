@@ -124,6 +124,96 @@ def read_row_ids_slice(
     return out
 
 
+def read_row_ids_and_base_indices_slice(
+    row_ids_path: Path,
+    start: int,
+    count: int,
+    temp_store: TempStore,
+    *,
+    use_cache: bool = True,
+) -> tuple[list[int], list[int] | None]:
+    """Read `(row_ids, base_row_indices_or_None)` for `[start, start + count)` in one batch read.
+
+    When `row_ids_path` contains the optional `base_row_idx` UInt32 column (written for filtered,
+    unsorted views when `base_row_ids_path` is set), both columns are fetched together via
+    `TempStore.get_columns_batch` (0 extra disk reads). Otherwise returns `(row_ids, None)`.
+    """
+    if count <= 0:
+        return [], None
+
+    reader = temp_store.open_reader(row_ids_path)
+    num_batches = reader.num_record_batches
+    if num_batches == 0:
+        has_base = reader.schema.get_field_index("base_row_idx") >= 0
+        return [], ([] if has_base else None)
+
+    has_base_idx = reader.schema.get_field_index("base_row_idx") >= 0
+    if not has_base_idx:
+        return read_row_ids_slice(row_ids_path, start, count, temp_store, use_cache=use_cache), None
+
+    col0_name = reader.schema.field(0).name
+    col_names = (col0_name, "base_row_idx")
+
+    out_ids: list[int] = []
+    out_base: list[int] = []
+    remaining = count
+    pos = start
+
+    batch_idx = pos // BATCH_SIZE
+    offset = pos % BATCH_SIZE
+
+    if batch_idx < num_batches:
+        prefetched_b0: list[pa.Array] | None = None
+        if batch_idx == 0:
+            prefetched_b0 = temp_store.get_columns_batch(
+                row_ids_path, 0, col_names, use_cache=use_cache
+            )
+            batch0_rows = len(prefetched_b0[0])
+        else:
+            batch0_rows = reader.batch0_rows
+        if num_batches == 1 or batch0_rows == BATCH_SIZE:
+            cur_idx = batch_idx
+            cur_off = offset
+            while remaining > 0 and cur_idx < num_batches:
+                cols = (
+                    prefetched_b0
+                    if (cur_idx == 0 and prefetched_b0 is not None)
+                    else temp_store.get_columns_batch(
+                        row_ids_path, cur_idx, col_names, use_cache=use_cache
+                    )
+                )
+                col_id, col_base = cols[0], cols[1]
+                avail = len(col_id) - cur_off
+                if avail <= 0:
+                    break
+                take = min(remaining, avail)
+                out_ids.extend(col_id.slice(cur_off, take).to_pylist())
+                out_base.extend(col_base.slice(cur_off, take).to_pylist())
+                remaining -= take
+                cur_idx += 1
+                cur_off = 0
+            return out_ids, out_base
+
+    skipped = 0
+    for idx in range(num_batches):
+        cols = temp_store.get_columns_batch(row_ids_path, idx, col_names, use_cache=use_cache)
+        col_id, col_base = cols[0], cols[1]
+        n = len(col_id)
+        if skipped + n <= start:
+            skipped += n
+            continue
+        cur_off = max(0, start - skipped)
+        take = min(remaining, n - cur_off)
+        out_ids.extend(col_id.slice(cur_off, take).to_pylist())
+        out_base.extend(col_base.slice(cur_off, take).to_pylist())
+        remaining -= take
+        skipped += n
+        if remaining <= 0:
+            break
+
+    return out_ids, out_base
+
+
 def read_row_ids_slice_numpy(
     row_ids_path: Path,
     start: int,

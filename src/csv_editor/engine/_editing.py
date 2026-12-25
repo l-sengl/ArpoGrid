@@ -26,12 +26,16 @@ from csv_editor.engine._arrow_utils import (
     drop_formulas_for_columns,
     drop_formulas_for_edits,
     insert_into_row_ids,
+    insert_into_view_row_ids_with_base_idx,
+    is_filtered_unsorted,
     iter_row_id_chunks,
+    iter_view_row_id_and_base_idx_chunks,
     materialize_extra_rows,
     polars_to_arrow_type,
     resolve_target_arrow_type,
     resolve_visual_rows,
     write_row_id_chunks,
+    write_view_row_id_chunks_with_base_idx,
 )
 from csv_editor.engine._autofill import (
     build_selection_mask,
@@ -816,13 +820,26 @@ def insert_rows_op(
         )
         new_view_path: Path | None = None
     else:
-        new_view_path = insert_into_row_ids(
-            snapshot.view_row_ids_path,
-            snapshot.visible_rows,
-            pos,
-            new_ids,
-            temp_store,
-        )
+        if is_filtered_unsorted(snapshot):
+            new_base_indices = np.arange(
+                snapshot.total_rows, snapshot.total_rows + count, dtype=np.uint32
+            )
+            new_view_path = insert_into_view_row_ids_with_base_idx(
+                snapshot.view_row_ids_path,
+                snapshot.visible_rows,
+                pos,
+                new_ids,
+                new_base_indices,
+                temp_store,
+            )
+        else:
+            new_view_path = insert_into_row_ids(
+                snapshot.view_row_ids_path,
+                snapshot.visible_rows,
+                pos,
+                new_ids,
+                temp_store,
+            )
         try:
             new_base_path = insert_into_row_ids(
                 snapshot.base_row_ids_path,
@@ -961,39 +978,84 @@ def delete_visual_rows_op(
         deleted_inserted_ids: set[int] = set()
         ins_bit = np.uint32(INSERTED_ROW_BIT)
 
-        def _gen_view() -> Iterator[np.ndarray]:
-            nonlocal deleted_count
-            pos = 0
-            for chunk in iter_row_id_chunks(
-                snapshot.view_row_ids_path, snapshot.visible_rows, temp_store
-            ):
-                if cancel is not None:
-                    cancel.raise_if_cancelled()
-                n = int(chunk.size)
-                del_mask = _deleted_mask_for_chunk(pos, n)
-                d_here = int(np.count_nonzero(del_mask))
-                if d_here > 0:
-                    deleted_count += d_here
-                    del_ids = chunk[del_mask]
-                    phys_del = del_ids[del_ids < ins_bit]
-                    if phys_del.size > 0:
-                        in_range = phys_del[phys_del < np.uint32(phys_count)]
-                        if in_range.size > 0:
-                            deleted_phys_mask[in_range] = True
-                    ins_del = del_ids[del_ids >= ins_bit]
-                    if ins_del.size > 0:
-                        deleted_inserted_ids.update(int(x) for x in ins_del.tolist())
-                if d_here == 0:
-                    yield chunk
-                elif d_here < n:
-                    yield chunk[~del_mask]
-                pos += n
-                pct = min(50, int((pos * 50) // max(n_visible, 1)))
-                progress(pct, t("engine.csv_engine.updating_view_pct", pct=pct))
+        if is_filtered_unsorted(snapshot):
+            view_src_path = snapshot.view_row_ids_path
 
-        new_view_path, _view_written = write_row_id_chunks(
-            _gen_view(), temp_store, prefix="rows", cancel=cancel
-        )
+            def _gen_view_with_base() -> Iterator[tuple[np.ndarray, np.ndarray]]:
+                nonlocal deleted_count
+                pos = 0
+                for chunk, base_chunk in iter_view_row_id_and_base_idx_chunks(
+                    view_src_path, temp_store
+                ):
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    n = int(chunk.size)
+                    del_mask = _deleted_mask_for_chunk(pos, n)
+                    d_here = int(np.count_nonzero(del_mask))
+                    deleted_before = deleted_count
+                    if d_here > 0:
+                        deleted_count += d_here
+                        del_ids = chunk[del_mask]
+                        phys_del = del_ids[del_ids < ins_bit]
+                        if phys_del.size > 0:
+                            in_range = phys_del[phys_del < np.uint32(phys_count)]
+                            if in_range.size > 0:
+                                deleted_phys_mask[in_range] = True
+                        ins_del = del_ids[del_ids >= ins_bit]
+                        if ins_del.size > 0:
+                            deleted_inserted_ids.update(int(x) for x in ins_del.tolist())
+                    if d_here < n:
+                        keep_m = ~del_mask
+                        del_prefix = np.cumsum(del_mask, dtype=np.uint32) + np.uint32(
+                            deleted_before
+                        )
+                        kept_b = base_chunk[keep_m]
+                        shift = del_prefix[keep_m]
+                        adj_b = np.where(kept_b >= shift, kept_b - shift, np.uint32(0)).astype(
+                            np.uint32, copy=False
+                        )
+                        yield chunk[keep_m], adj_b
+                    pos += n
+                    pct = min(50, int((pos * 50) // max(n_visible, 1)))
+                    progress(pct, t("engine.csv_engine.updating_view_pct", pct=pct))
+
+            new_view_path, _view_written = write_view_row_id_chunks_with_base_idx(
+                _gen_view_with_base(), temp_store, prefix="view_row_ids", cancel=cancel
+            )
+        else:
+            def _gen_view() -> Iterator[np.ndarray]:
+                nonlocal deleted_count
+                pos = 0
+                for chunk in iter_row_id_chunks(
+                    snapshot.view_row_ids_path, snapshot.visible_rows, temp_store
+                ):
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    n = int(chunk.size)
+                    del_mask = _deleted_mask_for_chunk(pos, n)
+                    d_here = int(np.count_nonzero(del_mask))
+                    if d_here > 0:
+                        deleted_count += d_here
+                        del_ids = chunk[del_mask]
+                        phys_del = del_ids[del_ids < ins_bit]
+                        if phys_del.size > 0:
+                            in_range = phys_del[phys_del < np.uint32(phys_count)]
+                            if in_range.size > 0:
+                                deleted_phys_mask[in_range] = True
+                        ins_del = del_ids[del_ids >= ins_bit]
+                        if ins_del.size > 0:
+                            deleted_inserted_ids.update(int(x) for x in ins_del.tolist())
+                    if d_here == 0:
+                        yield chunk
+                    elif d_here < n:
+                        yield chunk[~del_mask]
+                    pos += n
+                    pct = min(50, int((pos * 50) // max(n_visible, 1)))
+                    progress(pct, t("engine.csv_engine.updating_view_pct", pct=pct))
+
+            new_view_path, _view_written = write_row_id_chunks(
+                _gen_view(), temp_store, prefix="rows", cancel=cancel
+            )
         if deleted_count == 0:
             temp_store.remove_file(new_view_path)
             return None

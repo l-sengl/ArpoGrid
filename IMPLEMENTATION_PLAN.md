@@ -3025,4 +3025,49 @@ Aufgabe – Implementiere Teilpaket 39c (UI-, Clipboard-, OOC- & CI/Packaging-H�
   * `tests/test_phase38_macos.py`
 * **Abschluss-Check (am Ende von Phase 41):** `uv run ruff check .`, `uv run mypy`, volle Suite `uv run pytest`, danach Status von Phase 41 auf `abgeschlossen` setzen.
 
+---
+
+### Phase 42 (LibreOffice-konforme Original-Zeilennummern im Filter-Modus & `Strg+G`, ~0,5–1 Tag)
+
+> **Status:** `abgeschlossen`
+> **Relevante Dateien:** `src/csv_editor/engine/operations.py` *(nur Filter-/Sort-Erzeugung von `view_row_ids_path` gezielt per Symbolsuche)*, `src/csv_editor/engine/_arrow_utils.py`, `src/csv_editor/engine/exporter.py` *(nur `read_row_ids_slice*`)*, `src/csv_editor/engine/csv_engine.py`, `src/csv_editor/engine/formulas.py` *(gezielt prüfen, ob Zellbezüge/Adressierung konsistent bleiben)*, `src/csv_editor/ui/workers.py`, `src/csv_editor/ui/table_model.py`, `src/csv_editor/ui/table_view.py`, `src/csv_editor/ui/main_window.py` *(nur `Ctrl+G`/Go-To & Status-/Formelleisten-Zelladresse per Symbolsuche)*, `src/csv_editor/locales/de.json`, `src/csv_editor/locales/en.json`. *(Andere Dateien nur bei konkretem Bedarf z. B. Pflicht-Caller-Grep lesen; große Dateien >500 Zeilen gezielt per Symbolsuche; bestehende öffentliche Signaturen in `types.py`/`csv_engine.py` nicht brechen!)*
+
+* **Verhaltens-Ziel (LibreOffice Calc / Excel-Parität):**
+  * **Nur bei aktivem Filter (ohne aktive Sortierung):** Der linke Zeilenkopf zeigt die **ungefilterte 1-basierte Zeilennummer** (z. B. `1, 5, 42, 108`) in leicht hervorgehobener Farbe (wie blau in Calc/Excel), damit sofort sichtbar ist, dass Zeilen dazwischen ausgeblendet sind.
+  * **Bei aktiver Sortierung (mit oder ohne Filter):** Zeilenköpfe bleiben `1, 2, 3, ...` (wie nach „Sortieren“ in Calc/Excel).
+  * **`Strg+G` („Gehe zu Zeile / Zelle“):** Bezieht sich bei aktivem Filter (ohne Sortierung) auf die **ungefilterte Zeilennummer**. Ist die Zielzeile sichtbar, wird direkt dorthin gesprungen; ist sie durch den Filter ausgeblendet, wird zur nächstgelegenen sichtbaren Zeile gesprungen mit lokalisiertem Statusbar-Hinweis.
+
+* **Aufgaben:**
+  1. **Engine: Ungefilterte Zeilennummern ohne Extra-I/O bereitstellen (`operations.py`, `_arrow_utils.py`, `exporter.py`, `csv_engine.py`):**
+     * Wenn `active_filters` aktiv und `not active_sorts`:
+       * Bei `base_row_ids_path is None` ergibt sich die 1-basierte ungefilterte Zeilennummer direkt als `physical_row_id + 1` (0 Extra-Bytes).
+       * Bei `base_row_ids_path is not None` (vorher gelöschte oder eingefügte Zeilen mit `INSERTED_ROW_BIT = 0x8000_0000`) in `apply_filter_and_sort_op()` eine optionale `UInt32`-Spalte `base_row_idx` (0-basierter Index in der ungefilterten Tabelle) direkt mit in `view_row_ids_path` schreiben (fällt beim sequenziellen Scan gratis mit an und bleibt 100 % abwärtskompatibel für alle Leser der `"row_id"`-Spalte).
+     * Neue additive Fassaden-Methode (oder optionaler Parameter ohne Signaturbruch an bestehenden `fetch_page*`-Methoden) bereitstellen, die für eine Page (`1_024` Zeilen) die zugehörigen 1-basierten Zeilennummern (`list[int] | None`) direkt beim Page-Fetch mitliefert (0 zusätzliche Disk-Reads).
+     * `O(log N)`-Lookup-Helfer auf `CsvEngine` ergänzen (z. B. `find_visual_row_for_unfiltered_row(unfiltered_row_1based: int) -> tuple[int, bool, int]` → `(visual_row, exact_match, actual_unfiltered_row_1based)`), der via Binärsuche auf den streng monoton steigenden Batches von `view_row_ids_path` auch bei 10M Zeilen in `< 5 ms` antwortet (ohne alle Batches zu scannen).
+  2. **UI: Zeilenköpfe, Header-Breite, Adressanzeige & `Strg+G` (`workers.py`, `table_model.py`, `table_view.py`, `main_window.py`, `locales/*.json`):**
+     * `DebouncedPageFetcher` & `VirtualCsvTableModel`: Gecachte `row_numbers` pro Page neben `_page_cache` (unter Einbezug ins bestehende Byte-Cap!) ablegen; bei Page-Ankunft `headerDataChanged.emit(Qt.Orientation.Vertical, first_row, last_row)` senden.
+     * `VirtualCsvTableModel.headerData()`:
+       * Bei aktivem Filter ohne Sortierung im `DisplayRole` die gecachte ungefilterte Zeilennummer anzeigen (bei noch nicht geladener Page sauberer Fallback ohne Blockieren / ohne I/O auf dem Main-Thread; Ziel `< 1 µs`!), und im `ForegroundRole` eine dezente Filter-Highlight-Farbe (Theme-kompatibel) zurückgeben.
+       * Phantom-Zeilen am Tabellenende zeigen konsistent `total_rows + 1 + offset` bzw. bleiben klar erkennbar.
+     * Vertikale Header-Breite in `SpreadsheetTableView` / `_FastVerticalHeaderView` anhand `max(total_rows, visible_rows)` bemessen, damit mehrstellige Nummern (z. B. `9876543`) bei wenigen Filtertreffern nicht abgeschnitten werden.
+     * `Strg+G` (`main_window.py`) & Zell-Adressanzeige (Namensfeld/Statusleiste): Im Filter-Modus (ohne Sortierung) gegen ungefilterte Zeilennummern auflösen; bei ausgeblendeter Zielzeile zur nächstgelegenen sichtbaren Zeile springen und lokalisierten Hinweis (`t("goto.row_filtered_nearest", ...)`) anzeigen.
+     * Konsistenz-Check mit `formulas.py`: Sicherstellen, dass Status-/Formelleiste und ggf. Zellbezugs-Anzeige bei aktivem Filter nicht widersprüchlich wirken (dokumentieren bzw. konsistent halten).
+     * Alle neuen sichtbaren Strings 1:1 synchron in `de.json` und `en.json` pflegen.
+
+* **Akzeptanzkriterien:**
+  1. Bei aktivem Filter (ohne Sortierung) zeigt der vertikale Zeilenkopf die exakten ungefilterten 1-basierten Zeilennummern (z. B. `1, 5, 42`), inkl. nach vorherigem Zeilen-Löschen und Zeilen-Einfügen (`INSERTED_ROW_BIT` erscheint niemals als `2147483649`!).
+  2. Bei aktiver Sortierung (mit oder ohne Filter) zeigt der vertikale Zeilenkopf `1, 2, 3, ...`.
+  3. `VirtualCsvTableModel.headerData()` bleibt strikt O(1) / `< 1 µs` ohne Disk-I/O oder Locks auf dem Main-Thread; die vertikale Header-Breite schneidet auch 8-stellige Zeilennummern (`10000000`) bei kleinen Filterergebnissen nicht ab.
+  4. `Strg+G` springt im Filter-Modus (ohne Sortierung) in `O(log N)` exakt zur gesuchten ungefilterten Zeile — oder bei ausgeblendeter Zeile zur nächstgelegenen sichtbaren Zeile inkl. Statusbar-Meldung.
+  5. Bestehende öffentliche Signaturen in `types.py`/`csv_engine.py` bleiben unverändert; `engine/` `PySide6`-frei, `ui/` `pyarrow`-frei, `de.json`/`en.json` 1:1 synchron; `uv run ruff check .`, `uv run mypy` und `uv run pytest` komplett grün.
+
+* **Ziel-Tests (während Entwicklung):**
+  * `tests/test_phase42_filtered_row_numbers.py` *(neu anlegen: Filter-only Originalnummern mit/ohne `base_row_ids_path` & eingefügten Zeilen, Sort-Modus zeigt `1..N`, `O(log N)`-`Strg+G` exakt & ausgeblendet → nächste sichtbare Zeile + Hinweis, `headerData` DisplayRole/ForegroundRole & Header-Breite bei großen Zeilennummern)*
+  * `tests/test_filter_sort_mass_ops.py`
+  * `tests/test_ui_table_and_clipboard.py`
+  * `tests/test_phase34c_viewport_optimizations.py`
+  * `tests/test_phase40e_ui_and_responsiveness.py`
+  * `tests/test_i18n.py`
+* **Abschluss-Check (am Ende von Phase 42):** `uv run ruff check .`, `uv run mypy`, volle Suite `uv run pytest`, danach Status von Phase 42 auf `abgeschlossen` setzen.
+
 

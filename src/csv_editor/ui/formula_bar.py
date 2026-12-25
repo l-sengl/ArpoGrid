@@ -37,7 +37,7 @@ class FormulaBar(QWidget):
         layout.setSpacing(6)
 
         self.address_label = QLabel("—", self)
-        self.address_label.setFixedWidth(72)
+        self.address_label.setMinimumWidth(84)
         self.address_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.address_label.setStyleSheet(
             "QLabel { border: 1px solid palette(mid); border-radius: 3px; "
@@ -75,15 +75,30 @@ class FormulaBar(QWidget):
     def current_mode(self) -> str:
         return str(self.mode_combo.currentData())
 
-    def set_cell_context(self, row: int, col: int, display_or_formula: str) -> None:
+    def set_cell_context(
+        self,
+        row: int,
+        col: int,
+        display_or_formula: str,
+        *,
+        display_row_1based: int | None = None,
+        address_text: str | None = None,
+        address_tooltip: str = "",
+    ) -> None:
         """Update the cell address badge and input field when the active cell changes."""
         if row < 0 or col < 0:
             self.address_label.setText("—")
+            self.address_label.setToolTip("")
             self._original_text = ""
             self.input_edit.setText("")
             self.set_error_hint(None)
             return
-        self.address_label.setText(f"{excel_col_name(col)}{row + 1}")
+        if address_text is not None:
+            self.address_label.setText(address_text)
+        else:
+            row_num = display_row_1based if display_row_1based is not None else (row + 1)
+            self.address_label.setText(f"{excel_col_name(col)}{row_num}")
+        self.address_label.setToolTip(safe_tooltip(address_tooltip) if address_tooltip else "")
         self._original_text = display_or_formula
         self.input_edit.setText(display_or_formula)
 

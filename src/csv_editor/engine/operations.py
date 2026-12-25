@@ -23,10 +23,13 @@ import pyarrow.compute as pc
 from csv_editor.engine._arrow_utils import (
     ROW_ID_SCHEMA,
     build_pid_membership,
+    is_filtered_unsorted,
     iter_row_id_chunks,
+    iter_view_row_id_and_base_idx_chunks,
     resolve_visual_rows,
     try_parse_float,
     write_row_id_chunks,
+    write_view_row_id_chunks_with_base_idx,
 )
 from csv_editor.engine._out_of_core import (
     deduplicate_key_batches_hybrid,
@@ -364,44 +367,100 @@ def apply_filters_and_sort_op(
     progress(0, t("engine.operations.filter_sort_start"))
 
     if not sorts:
-        # Pure filter path: zero-copy Arrow -> Polars batches, stream surviving UInt32 IDs
-        def _filtered_id_chunks() -> Iterator[np.ndarray]:
-            processed = 0
-            for chunk in _iter_row_id_chunks(snapshot.base_row_ids_path, total_rows, temp_store):
-                if cancel is not None:
-                    cancel.raise_if_cancelled()
-                n = int(chunk.size)
-                df = read_columns_as_polars_frame(
-                    ref_cols,
-                    chunk,
-                    temp_store,
-                    overlay=overlay,
-                    use_cache=use_batch_cache,
-                    row_id_col="__row_id__",
-                )
-                filtered_ids = _apply_filter_plan(
-                    df, polars_filters, py_regex_filters, cancel=cancel
-                )["__row_id__"].to_numpy()
-                if filtered_ids.size > 0:
-                    yield filtered_ids.astype(np.uint32, copy=False)
+        # Pure filter path: zero-copy Arrow -> Polars batches, stream surviving UInt32 IDs.
+        # When `base_row_ids_path` is set (deleted/inserted rows), also record the exact 0-based
+        # unfiltered `base_row_idx` alongside `row_id` so headers & Ctrl+G stay 100% accurate.
+        if snapshot.base_row_ids_path is None:
+            def _filtered_id_chunks() -> Iterator[np.ndarray]:
+                processed = 0
+                for chunk in _iter_row_id_chunks(
+                    snapshot.base_row_ids_path, total_rows, temp_store
+                ):
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    n = int(chunk.size)
+                    df = read_columns_as_polars_frame(
+                        ref_cols,
+                        chunk,
+                        temp_store,
+                        overlay=overlay,
+                        use_cache=use_batch_cache,
+                        row_id_col="__row_id__",
+                    )
+                    filtered_ids = _apply_filter_plan(
+                        df, polars_filters, py_regex_filters, cancel=cancel
+                    )["__row_id__"].to_numpy()
+                    if filtered_ids.size > 0:
+                        yield filtered_ids.astype(np.uint32, copy=False)
 
-                processed += n
-                pct = min(99, int((processed * 100) // max(total_rows, 1)))
-                progress(
-                    pct,
-                    t(
-                        "engine.operations.filtering_progress",
-                        processed=processed,
-                        total=total_rows,
-                    ),
-                )
+                    processed += n
+                    pct = min(99, int((processed * 100) // max(total_rows, 1)))
+                    progress(
+                        pct,
+                        t(
+                            "engine.operations.filtering_progress",
+                            processed=processed,
+                            total=total_rows,
+                        ),
+                    )
 
-        view_path, visible_count = _write_row_id_chunks(
-            _filtered_id_chunks(),
-            temp_store=temp_store,
-            prefix="view_row_ids",
-            cancel=cancel,
-        )
+            view_path, visible_count = _write_row_id_chunks(
+                _filtered_id_chunks(),
+                temp_store=temp_store,
+                prefix="view_row_ids",
+                cancel=cancel,
+            )
+        else:
+            def _filtered_id_and_base_idx_chunks() -> Iterator[tuple[np.ndarray, np.ndarray]]:
+                processed = 0
+                for chunk in _iter_row_id_chunks(
+                    snapshot.base_row_ids_path, total_rows, temp_store
+                ):
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    n = int(chunk.size)
+                    df = read_columns_as_polars_frame(
+                        ref_cols,
+                        chunk,
+                        temp_store,
+                        overlay=overlay,
+                        use_cache=use_batch_cache,
+                        row_id_col="__row_id__",
+                    ).with_columns(
+                        pl.Series(
+                            "__base_row_idx__",
+                            np.arange(processed, processed + n, dtype=np.uint32),
+                        )
+                    )
+                    filtered_df = _apply_filter_plan(
+                        df, polars_filters, py_regex_filters, cancel=cancel
+                    )
+                    if filtered_df.height > 0:
+                        f_ids = filtered_df["__row_id__"].to_numpy().astype(np.uint32, copy=False)
+                        f_base = (
+                            filtered_df["__base_row_idx__"]
+                            .to_numpy()
+                            .astype(np.uint32, copy=False)
+                        )
+                        yield f_ids, f_base
+
+                    processed += n
+                    pct = min(99, int((processed * 100) // max(total_rows, 1)))
+                    progress(
+                        pct,
+                        t(
+                            "engine.operations.filtering_progress",
+                            processed=processed,
+                            total=total_rows,
+                        ),
+                    )
+
+            view_path, visible_count = write_view_row_id_chunks_with_base_idx(
+                _filtered_id_and_base_idx_chunks(),
+                temp_store=temp_store,
+                prefix="view_row_ids",
+                cancel=cancel,
+            )
     else:
         # Hybrid RAM-First / Polars-2.2-Out-of-Core Sort (with optional filter)
         def _stream_sort_key_batches() -> Iterator[pl.DataFrame]:
@@ -2515,34 +2574,78 @@ def delete_every_nth_row_op(
         del_phys_mask = np.zeros(max(snapshot.physical_row_count, 0), dtype=np.bool_)
         del_inserted: set[int] = set()
         n_vis = snapshot.visible_rows
+        track_base_idx = is_filtered_unsorted(snapshot)
 
-        def _new_view_chunks() -> Iterator[np.ndarray]:
-            pos = 0
-            for chunk in _iter_row_id_chunks(snapshot.view_row_ids_path, n_vis, temp_store):
-                if cancel is not None:
-                    cancel.raise_if_cancelled()
-                sz = int(chunk.size)
-                keep = _keep_mask_for_range(pos, sz)
-                if not np.all(keep):
-                    removed_ids = chunk[~keep]
-                    base_m = removed_ids < INSERTED_ROW_BIT
-                    if np.any(base_m) and del_phys_mask.size > 0:
-                        b_ids = removed_ids[base_m]
-                        del_phys_mask[b_ids[b_ids < del_phys_mask.size]] = True
-                    if not np.all(base_m):
-                        del_inserted.update(int(x) for x in removed_ids[~base_m].tolist())
-                if np.any(keep):
-                    yield chunk[keep]
-                pos += sz
-                pct = min(50, int((pos * 50) // max(n_vis, 1)))
-                progress(pct, t("engine.operations.update_view_progress", pct=pct))
+        if track_base_idx:
+            view_src_path = snapshot.view_row_ids_path
 
-        new_view_path, new_visible = _write_row_id_chunks(
-            _new_view_chunks(),
-            temp_store=temp_store,
-            prefix="view_row_ids",
-            cancel=cancel,
-        )
+            def _new_view_chunks_with_base() -> Iterator[tuple[np.ndarray, np.ndarray]]:
+                pos = 0
+                deleted_so_far = 0
+                for chunk, base_chunk in iter_view_row_id_and_base_idx_chunks(
+                    view_src_path, temp_store
+                ):
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    sz = int(chunk.size)
+                    keep = _keep_mask_for_range(pos, sz)
+                    del_m = ~keep
+                    d_here = int(np.count_nonzero(del_m))
+                    if d_here > 0:
+                        removed_ids = chunk[del_m]
+                        base_m = removed_ids < INSERTED_ROW_BIT
+                        if np.any(base_m) and del_phys_mask.size > 0:
+                            b_ids = removed_ids[base_m]
+                            del_phys_mask[b_ids[b_ids < del_phys_mask.size]] = True
+                        if not np.all(base_m):
+                            del_inserted.update(int(x) for x in removed_ids[~base_m].tolist())
+                    if np.any(keep):
+                        del_prefix = np.cumsum(del_m, dtype=np.uint32) + np.uint32(deleted_so_far)
+                        kept_b = base_chunk[keep]
+                        shift = del_prefix[keep]
+                        adj_b = np.where(kept_b >= shift, kept_b - shift, np.uint32(0)).astype(
+                            np.uint32, copy=False
+                        )
+                        yield chunk[keep], adj_b
+                    deleted_so_far += d_here
+                    pos += sz
+                    pct = min(50, int((pos * 50) // max(n_vis, 1)))
+                    progress(pct, t("engine.operations.update_view_progress", pct=pct))
+
+            new_view_path, new_visible = write_view_row_id_chunks_with_base_idx(
+                _new_view_chunks_with_base(),
+                temp_store=temp_store,
+                prefix="view_row_ids",
+                cancel=cancel,
+            )
+        else:
+            def _new_view_chunks() -> Iterator[np.ndarray]:
+                pos = 0
+                for chunk in _iter_row_id_chunks(snapshot.view_row_ids_path, n_vis, temp_store):
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    sz = int(chunk.size)
+                    keep = _keep_mask_for_range(pos, sz)
+                    if not np.all(keep):
+                        removed_ids = chunk[~keep]
+                        base_m = removed_ids < INSERTED_ROW_BIT
+                        if np.any(base_m) and del_phys_mask.size > 0:
+                            b_ids = removed_ids[base_m]
+                            del_phys_mask[b_ids[b_ids < del_phys_mask.size]] = True
+                        if not np.all(base_m):
+                            del_inserted.update(int(x) for x in removed_ids[~base_m].tolist())
+                    if np.any(keep):
+                        yield chunk[keep]
+                    pos += sz
+                    pct = min(50, int((pos * 50) // max(n_vis, 1)))
+                    progress(pct, t("engine.operations.update_view_progress", pct=pct))
+
+            new_view_path, new_visible = _write_row_id_chunks(
+                _new_view_chunks(),
+                temp_store=temp_store,
+                prefix="view_row_ids",
+                cancel=cancel,
+            )
         if new_visible == n_vis:
             temp_store.remove_file(new_view_path)
             return snapshot
@@ -2627,28 +2730,73 @@ def delete_every_nth_row_op(
     synced_view_path: Path | None = None
     new_visible = new_total
     if has_view and snapshot.view_row_ids_path is not None:
-        def _sync_view_chunks() -> Iterator[np.ndarray]:
-            for chunk in _iter_row_id_chunks(
-                snapshot.view_row_ids_path, snapshot.visible_rows, temp_store
-            ):
-                if cancel is not None:
-                    cancel.raise_if_cancelled()
-                kept = _filter_chunk_by_membership(
-                    chunk, del_phys_mask, del_inserted, keep_matches=False
-                )
-                if kept.size > 0:
-                    yield kept
+        if is_filtered_unsorted(snapshot):
+            view_src_path_all = snapshot.view_row_ids_path
 
-        try:
-            synced_view_path, new_visible = _write_row_id_chunks(
-                _sync_view_chunks(),
-                temp_store=temp_store,
-                prefix="view_row_ids",
-                cancel=cancel,
-            )
-        except BaseException:
-            temp_store.remove_file(new_base_path)
-            raise
+            def _sync_view_chunks_with_base() -> Iterator[tuple[np.ndarray, np.ndarray]]:
+                for chunk, base_chunk in iter_view_row_id_and_base_idx_chunks(
+                    view_src_path_all, temp_store
+                ):
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    # Membership check for deleted rows
+                    keep_m = np.ones(chunk.size, dtype=np.bool_)
+                    base_ids_m = chunk < INSERTED_ROW_BIT
+                    if np.any(base_ids_m) and del_phys_mask.size > 0:
+                        b_vals = chunk[base_ids_m]
+                        in_b = b_vals < del_phys_mask.size
+                        del_hits = np.zeros(b_vals.size, dtype=np.bool_)
+                        if np.any(in_b):
+                            del_hits[in_b] = del_phys_mask[b_vals[in_b]]
+                        keep_m[base_ids_m] = ~del_hits
+                    if del_inserted and not np.all(base_ids_m):
+                        ins_vals = chunk[~base_ids_m]
+                        ins_arr = np.fromiter(
+                            del_inserted, dtype=np.uint32, count=len(del_inserted)
+                        )
+                        keep_m[~base_ids_m] = ~np.isin(ins_vals, ins_arr)
+                    if np.any(keep_m):
+                        kept_ids = chunk[keep_m]
+                        kept_b = base_chunk[keep_m].astype(np.int64, copy=False)
+                        deleted_before = np.where(
+                            kept_b >= offset, ((kept_b - offset) // n) + 1, 0
+                        )
+                        new_b = np.maximum(0, kept_b - deleted_before).astype(np.uint32)
+                        yield kept_ids, new_b
+
+            try:
+                synced_view_path, new_visible = write_view_row_id_chunks_with_base_idx(
+                    _sync_view_chunks_with_base(),
+                    temp_store=temp_store,
+                    prefix="view_row_ids",
+                    cancel=cancel,
+                )
+            except BaseException:
+                temp_store.remove_file(new_base_path)
+                raise
+        else:
+            def _sync_view_chunks() -> Iterator[np.ndarray]:
+                for chunk in _iter_row_id_chunks(
+                    snapshot.view_row_ids_path, snapshot.visible_rows, temp_store
+                ):
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    kept = _filter_chunk_by_membership(
+                        chunk, del_phys_mask, del_inserted, keep_matches=False
+                    )
+                    if kept.size > 0:
+                        yield kept
+
+            try:
+                synced_view_path, new_visible = _write_row_id_chunks(
+                    _sync_view_chunks(),
+                    temp_store=temp_store,
+                    prefix="view_row_ids",
+                    cancel=cancel,
+                )
+            except BaseException:
+                temp_store.remove_file(new_base_path)
+                raise
 
     removed_cnt = total_base - new_total
     progress(100, t("engine.operations.rows_deleted_done", count=removed_cnt))
@@ -2734,32 +2882,78 @@ def deduplicate_op(
     new_view_path: Path | None = None
     new_visible = written_base
     if snapshot.view_row_ids_path is not None:
-        surv_mask, surv_inserted = _build_pid_membership(
-            new_base_path, written_base, snapshot.physical_row_count, temp_store, cancel=cancel
-        )
-
-        def _sync_view() -> Iterator[np.ndarray]:
-            for chunk in _iter_row_id_chunks(
-                snapshot.view_row_ids_path, snapshot.visible_rows, temp_store
-            ):
-                if cancel is not None:
-                    cancel.raise_if_cancelled()
-                kept = _filter_chunk_by_membership(
-                    chunk, surv_mask, surv_inserted, keep_matches=True
-                )
-                if kept.size > 0:
-                    yield kept
-
-        try:
-            new_view_path, new_visible = _write_row_id_chunks(
-                _sync_view(),
-                temp_store=temp_store,
-                prefix="view_row_ids",
+        if is_filtered_unsorted(snapshot):
+            view_mask, view_inserted = _build_pid_membership(
+                snapshot.view_row_ids_path,
+                snapshot.visible_rows,
+                snapshot.physical_row_count,
+                temp_store,
                 cancel=cancel,
             )
-        except BaseException:
-            temp_store.remove_file(new_base_path)
-            raise
+
+            def _sync_view_with_base() -> Iterator[tuple[np.ndarray, np.ndarray]]:
+                base_pos = 0
+                for chunk in _iter_row_id_chunks(new_base_path, written_base, temp_store):
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    sz = int(chunk.size)
+                    keep_m = np.zeros(sz, dtype=np.bool_)
+                    base_ids_m = chunk < INSERTED_ROW_BIT
+                    if np.any(base_ids_m) and view_mask.size > 0:
+                        b_vals = chunk[base_ids_m]
+                        in_b = b_vals < view_mask.size
+                        hits = np.zeros(b_vals.size, dtype=np.bool_)
+                        if np.any(in_b):
+                            hits[in_b] = view_mask[b_vals[in_b]]
+                        keep_m[base_ids_m] = hits
+                    if view_inserted and not np.all(base_ids_m):
+                        ins_vals = chunk[~base_ids_m]
+                        ins_arr = np.fromiter(
+                            view_inserted, dtype=np.uint32, count=len(view_inserted)
+                        )
+                        keep_m[~base_ids_m] = np.isin(ins_vals, ins_arr)
+                    if np.any(keep_m):
+                        b_indices = np.arange(base_pos, base_pos + sz, dtype=np.uint32)[keep_m]
+                        yield chunk[keep_m], b_indices
+                    base_pos += sz
+
+            try:
+                new_view_path, new_visible = write_view_row_id_chunks_with_base_idx(
+                    _sync_view_with_base(),
+                    temp_store=temp_store,
+                    prefix="view_row_ids",
+                    cancel=cancel,
+                )
+            except BaseException:
+                temp_store.remove_file(new_base_path)
+                raise
+        else:
+            surv_mask, surv_inserted = _build_pid_membership(
+                new_base_path, written_base, snapshot.physical_row_count, temp_store, cancel=cancel
+            )
+
+            def _sync_view() -> Iterator[np.ndarray]:
+                for chunk in _iter_row_id_chunks(
+                    snapshot.view_row_ids_path, snapshot.visible_rows, temp_store
+                ):
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    kept = _filter_chunk_by_membership(
+                        chunk, surv_mask, surv_inserted, keep_matches=True
+                    )
+                    if kept.size > 0:
+                        yield kept
+
+            try:
+                new_view_path, new_visible = _write_row_id_chunks(
+                    _sync_view(),
+                    temp_store=temp_store,
+                    prefix="view_row_ids",
+                    cancel=cancel,
+                )
+            except BaseException:
+                temp_store.remove_file(new_base_path)
+                raise
 
     progress(100, t("engine.operations.dedup_done", count=removed_count))
     new_snap = replace(

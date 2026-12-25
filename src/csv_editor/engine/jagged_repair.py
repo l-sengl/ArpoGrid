@@ -30,10 +30,13 @@ from csv_editor.engine._arrow_utils import (
     coerce_for_arrow,
     drop_formulas_for_columns,
     drop_formulas_for_edits,
+    is_filtered_unsorted,
     iter_row_id_chunks,
+    iter_view_row_id_and_base_idx_chunks,
     polars_to_arrow_type,
     resolve_visual_rows,
     write_row_id_chunks,
+    write_view_row_id_chunks_with_base_idx,
 )
 from csv_editor.engine._columns import materialize_extra_columns
 from csv_editor.engine.dates import get_date_format_presets
@@ -2497,20 +2500,29 @@ def _remove_single_pid_from_index(
     temp_store: TempStore,
     prefix: str,
     cancel: CancelToken | None = None,
-) -> tuple[Path, int]:
+) -> tuple[Path, int, int]:
     target = np.uint32(remove_pid)
+    removed_pos = -1
 
     def _chunks() -> Iterator[np.ndarray]:
+        nonlocal removed_pos
+        pos = 0
         for chunk in iter_row_id_chunks(row_ids_path, total_rows, temp_store):
             mask = chunk != target
             if np.all(mask):
                 yield chunk
             else:
+                if removed_pos < 0:
+                    hit_indices = np.flatnonzero(~mask)
+                    if hit_indices.size > 0:
+                        removed_pos = pos + int(hit_indices[0])
                 kept = chunk[mask]
                 if kept.size > 0:
                     yield kept
+            pos += int(chunk.size)
 
-    return write_row_id_chunks(_chunks(), temp_store, prefix=prefix, cancel=cancel)
+    out_path, written = write_row_id_chunks(_chunks(), temp_store, prefix=prefix, cancel=cancel)
+    return out_path, written, removed_pos
 
 
 def merge_next_unfiltered_row_op(
@@ -2574,7 +2586,7 @@ def merge_next_unfiltered_row_op(
 
     created_paths: list[Path] = []
     try:
-        new_base_path, new_total = _remove_single_pid_from_index(
+        new_base_path, new_total, removed_base_idx = _remove_single_pid_from_index(
             snapshot.base_row_ids_path,
             snapshot.total_rows,
             next_pid,
@@ -2587,12 +2599,40 @@ def merge_next_unfiltered_row_op(
         if snapshot.view_row_ids_path is None:
             new_view_path: Path | None = None
             new_visible = new_total
+        elif is_filtered_unsorted(snapshot) and removed_base_idx >= 0:
+            view_src_path = snapshot.view_row_ids_path
+            target_u32 = np.uint32(next_pid)
+            rem_u32 = np.uint32(removed_base_idx)
+
+            def _adjusted_view_chunks() -> Iterator[tuple[np.ndarray, np.ndarray]]:
+                for ids_chunk, base_chunk in iter_view_row_id_and_base_idx_chunks(
+                    view_src_path, temp_store
+                ):
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    keep_m = ids_chunk != target_u32
+                    if not np.any(keep_m):
+                        continue
+                    k_ids = ids_chunk if np.all(keep_m) else ids_chunk[keep_m]
+                    k_base = base_chunk if np.all(keep_m) else base_chunk[keep_m]
+                    adj_base = np.where(k_base > rem_u32, k_base - np.uint32(1), k_base).astype(
+                        np.uint32, copy=False
+                    )
+                    yield k_ids, adj_base
+
+            new_view_path, new_visible = write_view_row_id_chunks_with_base_idx(
+                _adjusted_view_chunks(),
+                temp_store,
+                prefix="view_row_ids",
+                cancel=cancel,
+            )
+            created_paths.append(new_view_path)
         elif preview.next_is_hidden_by_filter:
-            # Next row wasn't visible under active filter -> keep existing view_row_ids unchanged!
+            # Next row wasn't visible under active filter (sorted mode) -> keep view unchanged!
             new_view_path = snapshot.view_row_ids_path
             new_visible = snapshot.visible_rows
         else:
-            new_view_path, new_visible = _remove_single_pid_from_index(
+            new_view_path, new_visible, _ = _remove_single_pid_from_index(
                 snapshot.view_row_ids_path,
                 snapshot.visible_rows,
                 next_pid,

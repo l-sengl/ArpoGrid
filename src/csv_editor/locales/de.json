@@ -273,7 +273,8 @@
     "calc_column_btn": "Spalte berechnen...",
     "calc_column_tooltip": "Berechnete Spalte / Python-Transformation (Ctrl+E)",
     "placeholder_py": "Python-Spaltenausdruck (z.B. f\"{row['A']}_{row['B']}\" oder Ctrl+E)...",
-    "placeholder_fx": "Wert oder Calc-Formel eingeben (z.B. =WENN(B1>100; RUNDEN(B1*1.19; 2); 0))..."
+    "placeholder_fx": "Wert oder Calc-Formel eingeben (z.B. =WENN(B1>100; RUNDEN(B1*1.19; 2); 0))...",
+    "filtered_address_tooltip": "Originalzeile {original_row} (sichtbare Position {visible_row} im Filter; Formel-Zellbezüge nutzen sichtbare Zeilennummern)"
   },
   "table": {
     "header_filter_active": "Filter aktiv:\n{items}",
@@ -1178,5 +1179,9 @@
     "loading_engine": "Daten-Engine wird initialisiert...",
     "initializing_window": "Hauptfenster wird vorbereitet...",
     "opening_file": "Öffne Datei {name}..."
+  },
+  "goto": {
+    "row_filtered_nearest": "Zeile {target} ist durch den Filter ausgeblendet — gesprungen zu nächstgelegener sichtbarer Zeile {actual}.",
+    "row_filtered_empty": "Zeile {target} ist ausgeblendet (aktueller Filter liefert 0 sichtbare Zeilen)."
   }
 }
