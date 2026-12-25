@@ -31,6 +31,7 @@ class FormulaBar(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._original_text: str = ""
+        self._last_error_hint: str | None = None
         layout = QHBoxLayout(self)
         layout.setContentsMargins(4, 3, 4, 3)
         layout.setSpacing(6)
@@ -88,9 +89,13 @@ class FormulaBar(QWidget):
 
     def set_error_hint(self, message: str | None) -> None:
         """Highlight the formula input and show a clear tooltip when a formula has an error."""
-        if message:
+        norm = message if message else None
+        if norm == self._last_error_hint:
+            return
+        self._last_error_hint = norm
+        if norm:
             self.input_edit.setStyleSheet("QLineEdit { border: 1px solid #C62828; }")
-            self.input_edit.setToolTip(safe_tooltip(message))
+            self.input_edit.setToolTip(safe_tooltip(norm))
         else:
             self.input_edit.setStyleSheet("")
             self.input_edit.setToolTip("")

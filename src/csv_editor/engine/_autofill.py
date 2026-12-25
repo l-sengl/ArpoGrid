@@ -1017,6 +1017,79 @@ def fill_selection_on_snapshot(
     return final_cols, cur_overlay, new_formulas
 
 
+def fill_selection_blocks_on_snapshot(
+    snapshot: TableSnapshot,
+    blocks: Sequence[tuple[slice, list[str]]],
+    value_or_formula: str,
+    cur_overlay: EditOverlay,
+    cur_formulas: dict[str, dict[int, str]],
+    temp_store: TempStore,
+    cancel: CancelToken | None = None,
+    progress: ProgressCallback = noop_progress,
+) -> tuple[tuple[ColumnRef, ...], EditOverlay, dict[str, dict[int, str]]] | None:
+    """Stream-fill multiple disjoint `(row_slice, col_ids)` blocks in a single Undo step."""
+    valid_blocks = [(sl, list(cids)) for sl, cids in blocks if cids]
+    if not valid_blocks:
+        return None
+
+    cur_snap = snapshot
+    working_overlay = cur_overlay
+    working_formulas = cur_formulas
+    orig_paths = {c.ipc_path for c in snapshot.columns if c.ipc_path is not None}
+    created_paths: list[Path] = []
+    any_changed = False
+    n_blocks = len(valid_blocks)
+
+    try:
+        for b_idx, (row_slice, col_ids) in enumerate(valid_blocks):
+            if cancel is not None:
+                cancel.raise_if_cancelled()
+
+            def _sub_progress(pct: int, msg: str, _bi: int = b_idx) -> None:
+                overall = int(((_bi * 100) + max(0, min(100, pct))) // n_blocks)
+                progress(overall, msg)
+
+            res = fill_selection_on_snapshot(
+                cur_snap,
+                row_slice,
+                col_ids,
+                value_or_formula,
+                working_overlay,
+                working_formulas,
+                temp_store,
+                cancel=cancel,
+                progress=_sub_progress,
+            )
+            if res is None:
+                continue
+            any_changed = True
+            new_cols, working_overlay, working_formulas = res
+            for c in new_cols:
+                if (
+                    c.ipc_path is not None
+                    and c.ipc_path not in orig_paths
+                    and c.ipc_path not in created_paths
+                ):
+                    created_paths.append(c.ipc_path)
+            cur_snap = replace(cur_snap, columns=new_cols)
+    except BaseException:
+        for p in created_paths:
+            temp_store.remove_file(p)
+        raise
+
+    if not any_changed:
+        return None
+
+    # Clean up intermediate sidecar files superseded by later blocks on the same column
+    final_paths = {c.ipc_path for c in cur_snap.columns if c.ipc_path is not None}
+    for p in created_paths:
+        if p not in final_paths:
+            temp_store.remove_file(p)
+
+    progress(100, t("engine.csv_engine.selection_filled"))
+    return cur_snap.columns, working_overlay, working_formulas
+
+
 def auto_fill_op(
     orig_snapshot: TableSnapshot,
     source_rows: slice,

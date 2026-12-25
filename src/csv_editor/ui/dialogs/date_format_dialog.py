@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal
 
-from PySide6.QtCore import QPointF, Qt
+from PySide6.QtCore import QPointF, Qt, QTimer
 from PySide6.QtGui import QFont, QMouseEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -93,6 +93,12 @@ class DateFormatDialog(QDialog):
         if not self._initial_col_ids and columns:
             self._initial_col_ids = [columns[0].col_id]
         self._syncing_preset = False
+        self._samples_cache: dict[str, list[object]] = {}
+
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(150)
+        self._preview_timer.timeout.connect(self._refresh_preview)
 
         self.setWindowTitle(t("dialogs.date_format.title"))
         self.resize(820, 560)
@@ -274,12 +280,18 @@ class DateFormatDialog(QDialog):
         # Signals
         self.column_combo.currentIndexChanged.connect(self._refresh_preview)
         self.source_mode_combo.currentIndexChanged.connect(self._on_source_mode_changed)
-        self.custom_source_edit.textChanged.connect(self._refresh_preview)
+        self.custom_source_edit.textChanged.connect(self._schedule_preview)
         self.preset_list.currentItemChanged.connect(self._on_preset_selected)
         self.target_format_edit.textChanged.connect(self._on_target_format_changed)
         self.locale_combo.currentIndexChanged.connect(self._refresh_preview)
         self.keep_unparsed_check.toggled.connect(self._refresh_preview)
         self.new_col_radio.toggled.connect(self.new_col_name_edit.setEnabled)
+
+    def _schedule_preview(self, *_args: object) -> None:
+        if self.isVisible():
+            self._preview_timer.start()
+        else:
+            self._refresh_preview()
 
     def _on_source_mode_changed(self) -> None:
         is_custom = self.source_mode_combo.currentData() == "custom"
@@ -291,7 +303,7 @@ class DateFormatDialog(QDialog):
     def _on_target_format_changed(self) -> None:
         if self._syncing_preset:
             return
-        self._refresh_preview()
+        self._schedule_preview()
 
     def _on_preset_selected(
         self, current: QListWidgetItem | None, _previous: QListWidgetItem | None
@@ -334,13 +346,16 @@ class DateFormatDialog(QDialog):
         )
 
     def _refresh_preview(self) -> None:
+        self._preview_timer.stop()
         cfg = self.get_config()
         if not cfg.col_ids:
             self.preview_table.setRowCount(0)
             return
 
         try:
-            pairs = self._engine.preview_date_conversion(cfg, max_samples=20)
+            pairs = self._engine.preview_date_conversion(
+                cfg, max_samples=20, samples_cache=self._samples_cache
+            )
         except Exception as exc:  # noqa: BLE001
             self.preview_info_label.setTextFormat(Qt.TextFormat.RichText)
             self.preview_info_label.setText(

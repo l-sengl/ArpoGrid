@@ -134,7 +134,11 @@ from csv_editor.ui.dialogs.settings_dialog import SettingsDialog
 from csv_editor.ui.dialogs.sort_dialog import SortDialog
 from csv_editor.ui.dialogs.text_to_cols import TextToColumnsDialog
 from csv_editor.ui.formula_bar import FormulaBar
-from csv_editor.ui.table_model import VirtualCsvTableModel
+from csv_editor.ui.table_model import (
+    PAGE_CACHE_BYTE_CAP_DEFAULT,
+    PAGE_CACHE_BYTE_CAP_ECO,
+    VirtualCsvTableModel,
+)
 from csv_editor.ui.table_view import ROW_HEIGHT_PX as ROW_HEIGHT_PX
 from csv_editor.ui.table_view import SpreadsheetTableView
 from csv_editor.ui.workers import ProgressDialog, TaskCallable, TaskWorker
@@ -422,6 +426,10 @@ class MainWindow(QMainWindow):
         self._working_copy_source_name: str | None = None
         self._file_fingerprint: FileFingerprint | None = None
         self._last_lock_heartbeat: float = 0.0
+        self._lock_io_pool = QThreadPool(self)
+        self._lock_io_pool.setMaxThreadCount(1)
+        self._heartbeat_in_flight: bool = False
+        self._lock_workers: set[TaskWorker] = set()
         self._confirm_unsaved_on_close: bool = (
             confirm_unsaved_on_close
             if confirm_unsaved_on_close is not None
@@ -960,6 +968,7 @@ class MainWindow(QMainWindow):
             self._find_dialog.close()
         for worker, _dialog in list(self._active_tasks):
             worker.cancel_token.cancel()
+        self._lock_io_pool.waitForDone(2000)
         QThreadPool.globalInstance().waitForDone(2000)
         self._lock_manager.release()
         self._engine.close()
@@ -1116,17 +1125,39 @@ class MainWindow(QMainWindow):
         self.action_mem_eco.setChecked(mode == "eco")
         self.action_mem_turbo.setChecked(mode == "turbo")
 
-    def apply_memory_mode(
+    def _dispatch_lock_heartbeat_async(self) -> None:
+        """Run `DocumentLockManager.refresh_heartbeat()` off the Qt main thread (SMB-safe)."""
+        if self._heartbeat_in_flight or not self._lock_manager.is_holding_lock:
+            return
+        self._heartbeat_in_flight = True
+        self._last_lock_heartbeat = time.monotonic()
+        lock_mgr = self._lock_manager
+        worker = TaskWorker(lambda _cancel, _prog: lock_mgr.refresh_heartbeat())
+        self._lock_workers.add(worker)
+
+        def _done(_res: Any = None) -> None:
+            self._heartbeat_in_flight = False
+            self._lock_workers.discard(worker)
+
+        worker.signals.finished.connect(_done, Qt.ConnectionType.QueuedConnection)
+        worker.signals.failed.connect(_done, Qt.ConnectionType.QueuedConnection)
+        worker.signals.cancelled.connect(_done, Qt.ConnectionType.QueuedConnection)
+        self._lock_io_pool.start(worker)
+
+    def _finalize_memory_mode_switch(
         self,
-        mode: MemoryMode,
-        custom_budget_mb: int | None = None,
-        persist: bool = True,
+        status: Any,
+        custom_budget_mb: int | None,
+        persist: bool,
     ) -> None:
-        status = self._engine.set_memory_mode(mode, custom_budget_mb=custom_budget_mb)
         self._sync_memory_mode_actions(status.mode)
-        # Dynamically scale PageCache (64 pages when >= 2 GB budget, else 8 pages)
+        # Dynamically scale PageCache (64 pages when >= 2 GB budget, else 8 pages) & hard Byte-Cap
         page_cap = 64 if (status.mode != "eco" and status.cache_budget_bytes >= 2 * 1024**3) else 8
+        byte_cap = (
+            PAGE_CACHE_BYTE_CAP_ECO if status.mode == "eco" else PAGE_CACHE_BYTE_CAP_DEFAULT
+        )
         self._model.set_max_cached_pages(page_cap)
+        self._model.set_max_cached_bytes(byte_cap)
         self._user_config.memory_mode = status.mode
         self._user_config.memory_custom_budget_mb = (
             custom_budget_mb if status.mode == "turbo" else None
@@ -1140,6 +1171,29 @@ class MainWindow(QMainWindow):
             else:
                 settings.remove("memory_custom_budget_mb")
         self._update_ram_label(force=True)
+
+    def apply_memory_mode(
+        self,
+        mode: MemoryMode,
+        custom_budget_mb: int | None = None,
+        persist: bool = True,
+    ) -> None:
+        cur_status = self._engine.get_memory_status()
+        # Switching to "eco" spills active RAM files with LZ4: offload off main thread!
+        if mode == "eco" and cur_status.in_memory_files > 0 and cur_status.cache_used_bytes > 0:
+            self._run_background_task(
+                title=t("tasks.memory_mode_title"),
+                initial_message=t("tasks.memory_mode_eco_init"),
+                fn=lambda _cancel, _prog: self._engine.set_memory_mode(
+                    mode, custom_budget_mb=custom_budget_mb
+                ),
+                on_finished=lambda st: self._finalize_memory_mode_switch(
+                    st, custom_budget_mb, persist
+                ),
+            )
+            return
+        status = self._engine.set_memory_mode(mode, custom_budget_mb=custom_budget_mb)
+        self._finalize_memory_mode_switch(status, custom_budget_mb, persist)
 
     @property
     def number_display_format(self) -> NumberDisplayFormat:
@@ -1173,8 +1227,7 @@ class MainWindow(QMainWindow):
         if self._lock_manager.is_holding_lock and (
             time.monotonic() - self._last_lock_heartbeat >= 60.0
         ):
-            self._lock_manager.refresh_heartbeat()
-            self._last_lock_heartbeat = time.monotonic()
+            self._dispatch_lock_heartbeat_async()
         if not force and (not self.isVisible() or self.isMinimized() or not self.isActiveWindow()):
             return
         st = self._engine.get_memory_status()
@@ -1621,8 +1674,7 @@ class MainWindow(QMainWindow):
                 self._lock_manager.is_holding_lock
                 and self._lock_manager.locked_target_path == resolved_prev
             ):
-                self._lock_manager.refresh_heartbeat()
-                self._last_lock_heartbeat = time.monotonic()
+                self._dispatch_lock_heartbeat_async()
             else:
                 reacq = self._lock_manager.acquire(prev_file)
                 if reacq.acquired:
@@ -2106,7 +2158,10 @@ class MainWindow(QMainWindow):
             if opts.mode == "selection" or opts.scope == "selected"
             else (snap.visible_rows if opts.scope == "visible" else snap.total_rows)
         )
-        if est_rows * max(1, n_cols - min_c) > 20_000:
+        if (
+            (opts.drop_empty_overhang_cols and snap.total_rows >= 50_000)
+            or est_rows * max(1, n_cols - min_c) > 20_000
+        ):
             self._run_background_task(
                 title=t("tasks.collapse_title"),
                 initial_message=t("tasks.collapse_init"),
@@ -2184,7 +2239,7 @@ class MainWindow(QMainWindow):
             self._model.apply_snapshot(new_snap)
             self.statusBar().showMessage(t("status.merge_row_done"), 4000)
 
-        if snap.total_rows > 100_000:
+        if snap.total_rows >= 50_000:
             self._run_background_task(
                 title=t("tasks.merge_row_title"),
                 initial_message=t("tasks.merge_row_init"),
@@ -2404,35 +2459,11 @@ class MainWindow(QMainWindow):
         *,
         expected_fingerprint: FileFingerprint | None = None,
     ) -> None:
-        """Stream-export the current snapshot asynchronously with progress & cancellation."""
+        """Stream-export the current snapshot asynchronously with off-main-thread lock check."""
         target_path = Path(cfg.path)
         exported_snapshot = self._model.snapshot
-        foreign = self._lock_manager.check_foreign_lock(target_path)
-        if foreign is not None:
-            pid_part = t("dialogs.lock.pid_part", pid=foreign.pid) if foreign.pid > 0 else ""
-            box = QMessageBox(self)
-            box.setTextFormat(Qt.TextFormat.PlainText)
-            box.setIcon(QMessageBox.Icon.Warning)
-            box.setWindowTitle(t("dialogs.lock.target_locked_title"))
-            box.setText(
-                t(
-                    "dialogs.lock.target_locked_msg",
-                    name=target_path.name,
-                    owner=foreign.owner_user,
-                    host=foreign.hostname,
-                    pid_part=pid_part,
-                )
-            )
-            btn_overwrite = box.addButton(
-                t("dialogs.lock.overwrite_anyway"), QMessageBox.ButtonRole.DestructiveRole
-            )
-            btn_cancel = box.addButton(t("common.cancel"), QMessageBox.ButtonRole.RejectRole)
-            box.setDefaultButton(btn_cancel)
-            box.exec()
-            if box.clickedButton() is not btn_overwrite:
-                return
 
-        def _on_exported(_: Any) -> None:
+        def _on_exported() -> None:
             new_target = Path(cfg.path)
             is_partial_export = bool(
                 only_visible
@@ -2449,8 +2480,7 @@ class MainWindow(QMainWindow):
 
                 resolved_target = new_target.resolve()
                 if self._lock_manager.locked_target_path == resolved_target:
-                    self._lock_manager.refresh_heartbeat()
-                    self._last_lock_heartbeat = time.monotonic()
+                    self._dispatch_lock_heartbeat_async()
                     self._doc_open_mode = "normal"
                 else:
                     acq = self._lock_manager.acquire(new_target)
@@ -2482,18 +2512,64 @@ class MainWindow(QMainWindow):
                     self._force_closing = True
                     self.close()
 
-        self._run_background_task(
-            title=t("tasks.save_title"),
-            initial_message=t("tasks.save_init", name=Path(cfg.path).name),
-            fn=lambda cancel, progress: self._engine.export_csv(
-                cfg,
-                only_visible=only_visible,
-                cancel=cancel,
-                progress=progress,
-                expected_fingerprint=expected_fingerprint,
-            ),
-            on_finished=_on_exported,
-        )
+        def _start_export_task(skip_lock_check: bool) -> None:
+            def _worker_fn(
+                cancel: CancelToken, progress: Callable[[int, str], None]
+            ) -> tuple[str, Any]:
+                if not skip_lock_check:
+                    foreign = self._lock_manager.check_foreign_lock(target_path)
+                    if foreign is not None:
+                        return ("foreign_lock", foreign)
+                self._engine.export_csv(
+                    cfg,
+                    only_visible=only_visible,
+                    cancel=cancel,
+                    progress=progress,
+                    expected_fingerprint=expected_fingerprint,
+                )
+                return ("ok", None)
+
+            def _on_task_finished(result: Any) -> None:
+                if isinstance(result, tuple) and result[0] == "foreign_lock":
+                    foreign = result[1]
+                    pid_part = (
+                        t("dialogs.lock.pid_part", pid=foreign.pid) if foreign.pid > 0 else ""
+                    )
+                    box = QMessageBox(self)
+                    box.setTextFormat(Qt.TextFormat.PlainText)
+                    box.setIcon(QMessageBox.Icon.Warning)
+                    box.setWindowTitle(t("dialogs.lock.target_locked_title"))
+                    box.setText(
+                        t(
+                            "dialogs.lock.target_locked_msg",
+                            name=target_path.name,
+                            owner=foreign.owner_user,
+                            host=foreign.hostname,
+                            pid_part=pid_part,
+                        )
+                    )
+                    btn_overwrite = box.addButton(
+                        t("dialogs.lock.overwrite_anyway"),
+                        QMessageBox.ButtonRole.DestructiveRole,
+                    )
+                    btn_cancel = box.addButton(
+                        t("common.cancel"), QMessageBox.ButtonRole.RejectRole
+                    )
+                    box.setDefaultButton(btn_cancel)
+                    box.exec()
+                    if box.clickedButton() is btn_overwrite:
+                        _start_export_task(skip_lock_check=True)
+                    return
+                _on_exported()
+
+            self._run_background_task(
+                title=t("tasks.save_title"),
+                initial_message=t("tasks.save_init", name=Path(cfg.path).name),
+                fn=_worker_fn,
+                on_finished=_on_task_finished,
+            )
+
+        _start_export_task(skip_lock_check=False)
 
     # ------------------------------------------------------------------
     # Autofilter, Multi-Sort, Find & Replace, Live Selection Stats (Phase 4)
@@ -2735,7 +2811,8 @@ class MainWindow(QMainWindow):
                     t("dialogs.find_replace.found_at", row=hit_row + 1, col=col_idx + 1)
                 )
 
-        if snap.visible_rows >= 50_000:
+        target_cols = len(col_list) if col_list is not None else len(snap.columns)
+        if snap.visible_rows * max(1, target_cols) >= 50_000:
             self._run_background_task(
                 title=t("tasks.find_title"),
                 initial_message=t("tasks.find_init", query=query),
@@ -3622,6 +3699,7 @@ class MainWindow(QMainWindow):
             self._find_dialog.close()
         for worker, _dialog in list(self._active_tasks):
             worker.cancel_token.cancel()
+        self._lock_io_pool.waitForDone(2000)
         QThreadPool.globalInstance().waitForDone(2000)
         self._lock_manager.release()
         self._engine.close()

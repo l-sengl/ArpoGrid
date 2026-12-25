@@ -13,6 +13,7 @@ import json
 import os
 import socket
 import stat
+import threading
 import time
 import uuid
 import weakref
@@ -236,6 +237,7 @@ class DocumentLockManager:
     """Manages a single cooperative document lockfile for one editor window/session."""
 
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self._lock_path: Path | None = None
         self._target_path: Path | None = None
         self._token: str = ""
@@ -247,15 +249,18 @@ class DocumentLockManager:
 
     @property
     def active_lock_path(self) -> Path | None:
-        return self._lock_path
+        with self._lock:
+            return self._lock_path
 
     @property
     def locked_target_path(self) -> Path | None:
-        return self._target_path
+        with self._lock:
+            return self._target_path
 
     @property
     def is_holding_lock(self) -> bool:
-        return self._lock_path is not None
+        with self._lock:
+            return self._lock_path is not None
 
     def _invalidate_local_state(self) -> None:
         self._lock_path = None
@@ -280,38 +285,39 @@ class DocumentLockManager:
         stale_heartbeat_seconds: float = DEFAULT_STALE_HEARTBEAT_SECONDS,
     ) -> FileLockInfo | None:
         """Return active `FileLockInfo` if `csv_path` is locked by another session, else None."""
-        target = Path(csv_path).resolve()
-        lpath = lock_path_for(target)
-        if not lpath.exists() and not lpath.is_symlink():
+        with self._lock:
+            target = Path(csv_path).resolve()
+            lpath = lock_path_for(target)
+            if not lpath.exists() and not lpath.is_symlink():
+                if self._lock_path == lpath:
+                    self._invalidate_local_state()
+                return None
+            existing = _read_lock_info(lpath)
+            if (
+                existing is not None
+                and existing.token
+                and existing.token == self._token
+                and existing.pid == self._pid
+            ):
+                return None
+            # Disk lock does not belong to us anymore — drop stale in-memory state if it matched.
             if self._lock_path == lpath:
                 self._invalidate_local_state()
-            return None
-        existing = _read_lock_info(lpath)
-        if (
-            existing is not None
-            and existing.token
-            and existing.token == self._token
-            and existing.pid == self._pid
-        ):
-            return None
-        # Disk lock does not belong to us anymore — drop stale in-memory state if it matched.
-        if self._lock_path == lpath:
-            self._invalidate_local_state()
-        if _is_lock_stale(
-            existing,
-            lpath,
-            local_hostname=self._hostname,
-            stale_heartbeat_seconds=stale_heartbeat_seconds,
-        ):
-            return None
-        return existing or FileLockInfo(
-            owner_user="unbekannt",
-            hostname="unbekannt",
-            pid=-1,
-            acquired_at="",
-            heartbeat_at=0.0,
-            lock_path=lpath,
-        )
+            if _is_lock_stale(
+                existing,
+                lpath,
+                local_hostname=self._hostname,
+                stale_heartbeat_seconds=stale_heartbeat_seconds,
+            ):
+                return None
+            return existing or FileLockInfo(
+                owner_user="unbekannt",
+                hostname="unbekannt",
+                pid=-1,
+                acquired_at="",
+                heartbeat_at=0.0,
+                lock_path=lpath,
+            )
 
     def _serialize_payload(self, now_ts: float) -> bytes:
         payload = {
@@ -358,6 +364,17 @@ class DocumentLockManager:
         - Stale lock takeover uses atomic `.part` replacement + post-replace token verification
           to prevent deleting a concurrently acquired fresh lock.
         """
+        with self._lock:
+            return self._acquire_locked(
+                csv_path, stale_heartbeat_seconds=stale_heartbeat_seconds
+            )
+
+    def _acquire_locked(
+        self,
+        csv_path: Path,
+        *,
+        stale_heartbeat_seconds: float = DEFAULT_STALE_HEARTBEAT_SECONDS,
+    ) -> LockAcquireResult:
         target = Path(csv_path).resolve()
         lpath = lock_path_for(target)
 
@@ -461,30 +478,37 @@ class DocumentLockManager:
 
     def refresh_heartbeat(self) -> None:
         """Atomically update `heartbeat_at` if we still own the lockfile, else invalidate."""
-        lpath = self._lock_path
-        if lpath is None:
-            return
-        info = _read_lock_info(lpath)
-        if info is None or not info.token or info.token != self._token or info.pid != self._pid:
-            self._invalidate_local_state()
-            return
-        try:
-            _write_lock_file_atomic(lpath, self._serialize_payload(time.time()))
-        except OSError:
-            pass
+        with self._lock:
+            lpath = self._lock_path
+            if lpath is None:
+                return
+            info = _read_lock_info(lpath)
+            if (
+                info is None
+                or not info.token
+                or info.token != self._token
+                or info.pid != self._pid
+            ):
+                self._invalidate_local_state()
+                return
+            try:
+                _write_lock_file_atomic(lpath, self._serialize_payload(time.time()))
+            except OSError:
+                pass
 
     def release(self) -> None:
         """Release the currently held lockfile, verifying ownership token/PID first."""
-        lpath = self._lock_path
-        token = self._token
-        self._lock_path = None
-        self._target_path = None
-        self._token = ""
-        if lpath is None:
-            return
-        try:
-            info = _read_lock_info(lpath)
-            if info is None or (info.token == token and info.pid == self._pid):
-                lpath.unlink(missing_ok=True)
-        except OSError:
-            pass
+        with self._lock:
+            lpath = self._lock_path
+            token = self._token
+            self._lock_path = None
+            self._target_path = None
+            self._token = ""
+            if lpath is None:
+                return
+            try:
+                info = _read_lock_info(lpath)
+                if info is None or (info.token == token and info.pid == self._pid):
+                    lpath.unlink(missing_ok=True)
+            except OSError:
+                pass

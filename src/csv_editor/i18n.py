@@ -30,6 +30,10 @@ _CURRENT_LANGUAGE: str = DEFAULT_LANGUAGE
 _CUSTOM_LOCALES_DIR: Path | None = None
 _DEFAULT_LOCALES_DIR: Path | None = None
 _CATALOG_CACHE: dict[tuple[Path, str], dict[str, str]] = {}
+_AVAILABLE_LANGUAGES_CACHE: dict[Path, list[tuple[str, str]]] = {}
+# Lock-free hot-path catalog pointers for `t()`; atomically swapped under `_LOCK`.
+_ACTIVE_CATALOG: dict[str, str] | None = None
+_DEFAULT_CATALOG: dict[str, str] | None = None
 
 _PREFERRED_ORDER: dict[str, int] = {"de": 0, "en": 1}
 
@@ -64,16 +68,23 @@ def get_locales_dir() -> Path:
 
 def set_locales_dir(path: Path | None) -> None:
     """Override the locales directory (mainly for testing dynamic language discovery)."""
-    global _CUSTOM_LOCALES_DIR
+    global _CUSTOM_LOCALES_DIR, _ACTIVE_CATALOG, _DEFAULT_CATALOG
     with _LOCK:
         _CUSTOM_LOCALES_DIR = Path(path) if path is not None else None
         _CATALOG_CACHE.clear()
+        _AVAILABLE_LANGUAGES_CACHE.clear()
+        _ACTIVE_CATALOG = None
+        _DEFAULT_CATALOG = None
 
 
 def reload_translations() -> None:
     """Clear the in-memory translation catalog cache so locale files are re-read from disk."""
+    global _ACTIVE_CATALOG, _DEFAULT_CATALOG
     with _LOCK:
         _CATALOG_CACHE.clear()
+        _AVAILABLE_LANGUAGES_CACHE.clear()
+        _ACTIVE_CATALOG = None
+        _DEFAULT_CATALOG = None
 
 
 def _flatten_catalog(data: Mapping[str, Any], prefix: str = "") -> dict[str, str]:
@@ -132,6 +143,11 @@ def available_languages(locales_dir: Path | None = None) -> list[tuple[str, str]
     exposes it in the UI language menu without code changes.
     """
     base_dir = Path(locales_dir) if locales_dir is not None else get_locales_dir()
+    with _LOCK:
+        cached = _AVAILABLE_LANGUAGES_CACHE.get(base_dir)
+        if cached is not None:
+            return list(cached)
+
     if not base_dir.is_dir():
         return [(DEFAULT_LANGUAGE, "Deutsch")]
 
@@ -163,12 +179,16 @@ def available_languages(locales_dir: Path | None = None) -> list[tuple[str, str]
             found[code] = name
 
     if not found:
-        return [(DEFAULT_LANGUAGE, "Deutsch")]
+        result = [(DEFAULT_LANGUAGE, "Deutsch")]
+    else:
+        result = sorted(
+            found.items(),
+            key=lambda item: (_PREFERRED_ORDER.get(item[0], 100), item[0]),
+        )
 
-    return sorted(
-        found.items(),
-        key=lambda item: (_PREFERRED_ORDER.get(item[0], 100), item[0]),
-    )
+    with _LOCK:
+        _AVAILABLE_LANGUAGES_CACHE[base_dir] = result
+    return list(result)
 
 
 def get_language() -> str:
@@ -179,7 +199,7 @@ def get_language() -> str:
 
 def set_language(lang_code: str) -> None:
     """Activate `lang_code` (falling back to base language or `DEFAULT_LANGUAGE` if unknown)."""
-    global _CURRENT_LANGUAGE
+    global _CURRENT_LANGUAGE, _ACTIVE_CATALOG, _DEFAULT_CATALOG
     norm = _normalize_code(lang_code) if isinstance(lang_code, str) else ""
     langs = {code for code, _name in available_languages()}
 
@@ -189,13 +209,32 @@ def set_language(lang_code: str) -> None:
     elif "_" in norm and norm.split("_", 1)[0] in langs:
         resolved = norm.split("_", 1)[0]
 
+    # Pre-warm caches for active language and fallback default language
+    active_cat = load_locale_catalog(resolved)
+    default_cat = (
+        active_cat if resolved == DEFAULT_LANGUAGE else load_locale_catalog(DEFAULT_LANGUAGE)
+    )
     with _LOCK:
         _CURRENT_LANGUAGE = resolved
+        _ACTIVE_CATALOG = active_cat
+        _DEFAULT_CATALOG = default_cat
 
-    # Pre-warm caches for active language and fallback default language
-    load_locale_catalog(resolved)
-    if resolved != DEFAULT_LANGUAGE:
-        load_locale_catalog(DEFAULT_LANGUAGE)
+
+def _ensure_hot_catalogs() -> tuple[dict[str, str], dict[str, str]]:
+    global _ACTIVE_CATALOG, _DEFAULT_CATALOG
+    active = _ACTIVE_CATALOG
+    default = _DEFAULT_CATALOG
+    if active is not None and default is not None:
+        return active, default
+    lang = get_language()
+    active_cat = load_locale_catalog(lang)
+    default_cat = (
+        active_cat if lang == DEFAULT_LANGUAGE else load_locale_catalog(DEFAULT_LANGUAGE)
+    )
+    with _LOCK:
+        _ACTIVE_CATALOG = active_cat
+        _DEFAULT_CATALOG = default_cat
+    return active_cat, default_cat
 
 
 def _format_safe(template: str, kwargs: dict[str, Any]) -> str | None:
@@ -207,38 +246,40 @@ def _format_safe(template: str, kwargs: dict[str, Any]) -> str | None:
 
 def t(key: str, **kwargs: Any) -> str:
     """Translate `key` using the active language with safe fallback to `'de'` and then `key`."""
-    lang = get_language()
-    template: str | None = None
+    active = _ACTIVE_CATALOG
+    default: dict[str, str] | None
+    if active is None:
+        active, default = _ensure_hot_catalogs()
+    else:
+        default = _DEFAULT_CATALOG
 
-    active_catalog = load_locale_catalog(lang)
-    if key in active_catalog:
-        template = active_catalog[key]
-
-    fallback_template: str | None = None
-    if template is None and lang != DEFAULT_LANGUAGE:
-        fallback_catalog = load_locale_catalog(DEFAULT_LANGUAGE)
-        if key in fallback_catalog:
-            template = fallback_catalog[key]
-    elif lang != DEFAULT_LANGUAGE:
-        fallback_catalog = load_locale_catalog(DEFAULT_LANGUAGE)
-        fallback_template = fallback_catalog.get(key)
-
-    if template is None:
-        return key
-
-    if not kwargs:
+    template = active.get(key)
+    if template is not None:
+        if not kwargs:
+            return template
+        formatted = _format_safe(template, kwargs)
+        if formatted is not None:
+            return formatted
+        # Only consult default fallback on format error
+        if default is not None and default is not active:
+            fallback_template = default.get(key)
+            if fallback_template is not None and fallback_template != template:
+                fallback_formatted = _format_safe(fallback_template, kwargs)
+                if fallback_formatted is not None:
+                    return fallback_formatted
         return template
 
-    formatted = _format_safe(template, kwargs)
-    if formatted is not None:
-        return formatted
+    if default is None:
+        _, default = _ensure_hot_catalogs()
+    if default is not active:
+        fallback_template = default.get(key)
+        if fallback_template is not None:
+            if not kwargs:
+                return fallback_template
+            formatted = _format_safe(fallback_template, kwargs)
+            return formatted if formatted is not None else fallback_template
 
-    if fallback_template is not None and fallback_template != template:
-        fallback_formatted = _format_safe(fallback_template, kwargs)
-        if fallback_formatted is not None:
-            return fallback_formatted
-
-    return template
+    return key
 
 
 def extract_placeholders(template: str) -> set[str]:

@@ -241,12 +241,17 @@ class JaggedRepairDialog(QDialog):
         rv_hdr.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
         rv_hdr.setDefaultSectionSize(30)
         rh_hdr = self.rules_table.horizontalHeader()
-        rh_hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        rh_hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        rh_hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        rh_hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        rh_hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        rh_hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
         rh_hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        rh_hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        rh_hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        rh_hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
+        rh_hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Interactive)
+        self.rules_table.setColumnWidth(0, 160)
+        self.rules_table.setColumnWidth(1, 72)
+        self.rules_table.setColumnWidth(2, 160)
+        self.rules_table.setColumnWidth(4, 80)
+        self.rules_table.setColumnWidth(5, 130)
         rules_layout.addWidget(self.rules_table)
         root.addWidget(rules_group, 2)
 
@@ -346,89 +351,95 @@ class JaggedRepairDialog(QDialog):
         kind_options = get_anchor_rule_kind_options()
         date_presets = get_anchor_date_format_presets()
 
-        self.rules_table.setRowCount(len(self._headers))
-        self._freetext_checks.clear()
-        self._anchor_combos.clear()
-        self._param_stacks.clear()
-        self._date_combos.clear()
-        self._text_param_edits.clear()
-        self._allow_empty_checks.clear()
-        self._validation_labels.clear()
+        self.rules_table.setUpdatesEnabled(False)
+        try:
+            self.rules_table.setRowCount(len(self._headers))
+            self._freetext_checks.clear()
+            self._anchor_combos.clear()
+            self._param_stacks.clear()
+            self._date_combos.clear()
+            self._text_param_edits.clear()
+            self._allow_empty_checks.clear()
+            self._validation_labels.clear()
+            self._row_val_states: list[str] = ["empty"] * len(self._headers)
+            self._row_errors: list[str | None] = [None] * len(self._headers)
 
-        for col_idx, name in enumerate(self._headers):
-            rule = rule_by_idx.get(col_idx, ColumnRepairRule(col_idx=col_idx))
+            for col_idx, name in enumerate(self._headers):
+                rule = rule_by_idx.get(col_idx, ColumnRepairRule(col_idx=col_idx))
 
-            # Col 0: Column letter + header name
-            col_item = QTableWidgetItem(f"{excel_col_name(col_idx)}: {name}")
-            self.rules_table.setItem(col_idx, 0, col_item)
+                # Col 0: Column letter + header name
+                col_item = QTableWidgetItem(f"{excel_col_name(col_idx)}: {name}")
+                self.rules_table.setItem(col_idx, 0, col_item)
 
-            # Col 1: Free-Text checkbox
-            ft_wrap, ft_cb = _centered_checkbox(self.rules_table)
-            ft_cb.setChecked(rule.is_freetext)
-            ft_cb.toggled.connect(self._on_freetext_toggled)
-            self.rules_table.setCellWidget(col_idx, 1, ft_wrap)
-            self._freetext_checks.append(ft_cb)
+                # Col 1: Free-Text checkbox
+                ft_wrap, ft_cb = _centered_checkbox(self.rules_table)
+                ft_cb.setChecked(rule.is_freetext)
+                ft_cb.toggled.connect(self._on_freetext_toggled)
+                self.rules_table.setCellWidget(col_idx, 1, ft_wrap)
+                self._freetext_checks.append(ft_cb)
 
-            # Col 2: Stage-1 Anchor Rule ComboBox
-            anchor_combo = QComboBox(self.rules_table)
-            for lbl, val in kind_options:
-                anchor_combo.addItem(lbl, val)
-            k_idx = anchor_combo.findData(rule.anchor_kind)
-            if k_idx >= 0:
-                anchor_combo.setCurrentIndex(k_idx)
-            anchor_combo.currentIndexChanged.connect(
-                lambda _i, c=col_idx: self._on_anchor_kind_changed(c)
-            )
-            self.rules_table.setCellWidget(col_idx, 2, anchor_combo)
-            self._anchor_combos.append(anchor_combo)
+                # Col 2: Stage-1 Anchor Rule ComboBox
+                anchor_combo = QComboBox(self.rules_table)
+                for lbl, val in kind_options:
+                    anchor_combo.addItem(lbl, val)
+                k_idx = anchor_combo.findData(rule.anchor_kind)
+                if k_idx >= 0:
+                    anchor_combo.setCurrentIndex(k_idx)
+                anchor_combo.currentIndexChanged.connect(
+                    lambda _i, c=col_idx: self._on_anchor_kind_changed(c)
+                )
+                self.rules_table.setCellWidget(col_idx, 2, anchor_combo)
+                self._anchor_combos.append(anchor_combo)
 
-            # Col 3: Stage-2 Parameter QStackedWidget (0=empty, 1=date_combo, 2=text_edit)
-            stack = QStackedWidget(self.rules_table)
-            empty_edit = QLineEdit(stack)
-            empty_edit.setEnabled(False)
-            stack.addWidget(empty_edit)
+                # Col 3: Stage-2 Parameter QStackedWidget (0=empty, 1=date_combo, 2=text_edit)
+                stack = QStackedWidget(self.rules_table)
+                empty_edit = QLineEdit(stack)
+                empty_edit.setEnabled(False)
+                stack.addWidget(empty_edit)
 
-            date_combo = QComboBox(stack)
-            date_combo.setEditable(True)
-            for lbl, pat in date_presets:
-                date_combo.addItem(lbl, pat)
-            if rule.anchor_kind == "date_time" and rule.anchor_param:
-                d_idx = date_combo.findData(rule.anchor_param)
-                if d_idx >= 0:
-                    date_combo.setCurrentIndex(d_idx)
-                else:
-                    date_combo.setCurrentText(rule.anchor_param)
-            date_combo.currentIndexChanged.connect(
-                lambda _i, c=col_idx: self._on_param_changed(c)
-            )
-            date_combo.editTextChanged.connect(lambda _t, c=col_idx: self._on_param_changed(c))
-            stack.addWidget(date_combo)
+                date_combo = QComboBox(stack)
+                date_combo.setEditable(True)
+                for lbl, pat in date_presets:
+                    date_combo.addItem(lbl, pat)
+                if rule.anchor_kind == "date_time" and rule.anchor_param:
+                    d_idx = date_combo.findData(rule.anchor_param)
+                    if d_idx >= 0:
+                        date_combo.setCurrentIndex(d_idx)
+                    else:
+                        date_combo.setCurrentText(rule.anchor_param)
+                date_combo.currentIndexChanged.connect(
+                    lambda _i, c=col_idx: self._on_param_changed(c)
+                )
+                date_combo.editTextChanged.connect(lambda _t, c=col_idx: self._on_param_changed(c))
+                stack.addWidget(date_combo)
 
-            text_edit = QLineEdit(stack)
-            if rule.anchor_kind in ("value_list", "regex"):
-                text_edit.setText(rule.anchor_param)
-            text_edit.textChanged.connect(lambda _t, c=col_idx: self._on_param_changed(c))
-            stack.addWidget(text_edit)
+                text_edit = QLineEdit(stack)
+                if rule.anchor_kind in ("value_list", "regex"):
+                    text_edit.setText(rule.anchor_param)
+                text_edit.textChanged.connect(lambda _t, c=col_idx: self._on_param_changed(c))
+                stack.addWidget(text_edit)
 
-            self.rules_table.setCellWidget(col_idx, 3, stack)
-            self._param_stacks.append(stack)
-            self._date_combos.append(date_combo)
-            self._text_param_edits.append(text_edit)
+                self.rules_table.setCellWidget(col_idx, 3, stack)
+                self._param_stacks.append(stack)
+                self._date_combos.append(date_combo)
+                self._text_param_edits.append(text_edit)
 
-            # Col 4: Allow empty checkbox
-            ae_wrap, ae_cb = _centered_checkbox(self.rules_table)
-            ae_cb.setChecked(rule.allow_empty)
-            ae_cb.toggled.connect(self._schedule_refresh)
-            self.rules_table.setCellWidget(col_idx, 4, ae_wrap)
-            self._allow_empty_checks.append(ae_cb)
+                # Col 4: Allow empty checkbox
+                ae_wrap, ae_cb = _centered_checkbox(self.rules_table)
+                ae_cb.setChecked(rule.allow_empty)
+                ae_cb.toggled.connect(self._schedule_refresh)
+                self.rules_table.setCellWidget(col_idx, 4, ae_wrap)
+                self._allow_empty_checks.append(ae_cb)
 
-            # Col 5: Validation status label
-            val_lbl = QLabel("", self.rules_table)
-            val_lbl.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
-            self.rules_table.setCellWidget(col_idx, 5, val_lbl)
-            self._validation_labels.append(val_lbl)
+                # Col 5: Validation status label
+                val_lbl = QLabel("", self.rules_table)
+                val_lbl.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
+                self.rules_table.setCellWidget(col_idx, 5, val_lbl)
+                self._validation_labels.append(val_lbl)
 
-            self._sync_param_widget_for_row(col_idx)
+                self._sync_param_widget_for_row(col_idx)
+        finally:
+            self.rules_table.setUpdatesEnabled(True)
 
     def _selected_date_pattern(self, col_idx: int) -> str:
         combo = self._date_combos[col_idx]
@@ -465,23 +476,45 @@ class JaggedRepairDialog(QDialog):
         _compiled, err = compile_anchor_rule(rule)
         lbl = self._validation_labels[col_idx]
         text_edit = self._text_param_edits[col_idx]
+        prev_state = self._row_val_states[col_idx] if col_idx < len(self._row_val_states) else ""
 
         if err is not None:
+            new_state = "err"
             lbl.setText(err)
-            lbl.setStyleSheet("QLabel { color: #b3261e; font-weight: bold; }")
             lbl.setToolTip(err)
-            text_edit.setStyleSheet("QLineEdit { border: 1px solid #b3261e; }")
+            if prev_state != new_state:
+                lbl.setStyleSheet("QLabel { color: #b3261e; font-weight: bold; }")
+                text_edit.setStyleSheet("QLineEdit { border: 1px solid #b3261e; }")
+                if col_idx < len(self._row_val_states):
+                    self._row_val_states[col_idx] = new_state
+            if col_idx < len(self._row_errors):
+                self._row_errors[col_idx] = err
             return err
 
-        text_edit.setStyleSheet("")
         if pat_src is not None:
+            new_state = "ok"
             lbl.setText(t("dialogs.jagged_repair.valid_ok"))
-            lbl.setStyleSheet("QLabel { color: #137333; }")
             lbl.setToolTip(t("dialogs.jagged_repair.regex_tooltip", pattern=pat_src))
+            if prev_state != new_state:
+                if prev_state == "err":
+                    text_edit.setStyleSheet("")
+                lbl.setStyleSheet("QLabel { color: #137333; }")
+                if col_idx < len(self._row_val_states):
+                    self._row_val_states[col_idx] = new_state
         else:
-            lbl.setText("")
-            lbl.setStyleSheet("")
-            lbl.setToolTip("")
+            new_state = "empty"
+            if lbl.text():
+                lbl.setText("")
+            if lbl.toolTip():
+                lbl.setToolTip("")
+            if prev_state != new_state:
+                if prev_state == "err":
+                    text_edit.setStyleSheet("")
+                lbl.setStyleSheet("")
+                if col_idx < len(self._row_val_states):
+                    self._row_val_states[col_idx] = new_state
+        if col_idx < len(self._row_errors):
+            self._row_errors[col_idx] = None
         return None
 
     def _has_prefix_anchor_before_freetext(self) -> bool:
@@ -537,6 +570,12 @@ class JaggedRepairDialog(QDialog):
         elif not self._updating_ui:
             self.start_async_preview()
 
+    def _sync_import_button_enabled(self) -> int:
+        error_count = sum(1 for e in self._row_errors if e is not None)
+        if self.import_button is not None:
+            self.import_button.setEnabled(error_count == 0 and len(self._headers) > 0)
+        return error_count
+
     def _validate_all_rows(self) -> int:
         error_count = 0
         for col_idx in range(len(self._headers)):
@@ -556,7 +595,7 @@ class JaggedRepairDialog(QDialog):
     def _schedule_refresh(self) -> None:
         if self._updating_ui:
             return
-        self._validate_all_rows()
+        self._sync_import_button_enabled()
         if not self.live_preview_check.isChecked():
             return
         if self._active_cancel_token is not None:

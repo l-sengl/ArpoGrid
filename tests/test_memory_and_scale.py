@@ -207,16 +207,20 @@ def test_calc_navigation_shortcuts_and_drag_drop_enabled(
         qtbot.keyClick(view, Qt.Key.Key_Home, Qt.KeyboardModifier.ControlModifier)
         assert view.currentIndex() == model.index(0, 0)
 
-        # Ctrl+Space selects entire column 0
+        # Ctrl+Space selects entire real data column 0 (clamped to data rows, excluding phantom)
         qtbot.keyClick(view, Qt.Key.Key_Space, Qt.KeyboardModifier.ControlModifier)
-        assert len(view.selectionModel().selectedColumns()) == 1
-        assert view.selectionModel().selectedColumns()[0].column() == 0
+        col_ranges = view._selected_ranges()
+        assert len(col_ranges) == 1
+        assert col_ranges[0].left() == 0 and col_ranges[0].right() == 0
+        assert col_ranges[0].top() == 0 and col_ranges[0].bottom() == 9
 
-        # Shift+Space selects entire row 0
+        # Shift+Space selects entire real data row 2 (clamped to data cols, excluding phantom)
         view.setCurrentIndex(model.index(2, 1))
         qtbot.keyClick(view, Qt.Key.Key_Space, Qt.KeyboardModifier.ShiftModifier)
-        assert len(view.selectionModel().selectedRows()) == 1
-        assert view.selectionModel().selectedRows()[0].row() == 2
+        row_ranges = view._selected_ranges()
+        assert len(row_ranges) == 1
+        assert row_ranges[0].top() == 2 and row_ranges[0].bottom() == 2
+        assert row_ranges[0].left() == 0 and row_ranges[0].right() == 2
 
         win.close()
         QThreadPool.globalInstance().waitForDone(2000)

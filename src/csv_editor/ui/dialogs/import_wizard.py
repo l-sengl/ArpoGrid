@@ -35,6 +35,7 @@ from csv_editor.engine.importers import (
     detect_source_format,
 )
 from csv_editor.engine.jagged_repair import JaggedRepairConfig
+from csv_editor.engine.sniffer import SNIFF_SAMPLE_BYTES
 from csv_editor.engine.types import (
     CsvImportConfig,
     ImportColumnType,
@@ -126,6 +127,7 @@ class ImportWizardDialog(QDialog):
         self._column_types: dict[int, ImportColumnType] = {}
         self._last_headers: list[str] = []
         self._repair_config: JaggedRepairConfig | None = None
+        self._cached_raw_sample: tuple[bytes, int] | None = None
         self.column_type_combos: list[QComboBox] = []
         _kind = detect_source_format(self._file_path)
         self._is_spreadsheet = _kind == SOURCE_FORMAT_SPREADSHEET
@@ -144,10 +146,24 @@ class ImportWizardDialog(QDialog):
         self.setWindowTitle(window_title)
         self.resize(900, 620)
 
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(120)
+        self._preview_timer.timeout.connect(self.refresh_preview)
+
         self._build_ui()
 
+        # Cache the 256 KB CSV sample once so option tweaks never re-read from disk
+        if self._is_csv:
+            try:
+                with open(self._file_path, "rb") as fh:
+                    raw = fh.read(SNIFF_SAMPLE_BYTES)
+                self._cached_raw_sample = (raw, self._file_path.stat().st_size)
+            except OSError:
+                self._cached_raw_sample = None
+
         # Run initial auto-detection (dialect stays 100% file-specific)
-        initial = self._engine.sniff(self._file_path)
+        initial = self._engine.sniff(self._file_path, raw_sample=self._cached_raw_sample)
         self._apply_sniff_result(initial, populate_controls=True)
         self._apply_user_import_preferences(initial.detected_config)
 
@@ -385,13 +401,13 @@ class ImportWizardDialog(QDialog):
         bottom_row.addWidget(buttons)
         root.addLayout(bottom_row)
 
-        # Wire live preview updates
-        self.encoding_combo.currentTextChanged.connect(self._on_option_changed)
+        # Wire live preview updates (debounced for free-text edits, immediate for clicks)
+        self.encoding_combo.currentTextChanged.connect(self._on_text_option_changed)
         self.delimiter_combo.currentIndexChanged.connect(self._on_delimiter_combo_changed)
-        self.custom_delimiter_edit.textChanged.connect(self._on_option_changed)
+        self.custom_delimiter_edit.textChanged.connect(self._on_text_option_changed)
         self.quote_combo.currentIndexChanged.connect(self._on_option_changed)
         self.eol_combo.currentIndexChanged.connect(self._on_option_changed)
-        self.skip_rows_spin.valueChanged.connect(self._on_option_changed)
+        self.skip_rows_spin.valueChanged.connect(self._on_text_option_changed)
         self.has_header_check.toggled.connect(self._on_option_changed)
         self.all_as_text_check.toggled.connect(self._on_all_as_text_toggled)
         self.trim_whitespace_check.toggled.connect(self._on_option_changed)
@@ -460,10 +476,12 @@ class ImportWizardDialog(QDialog):
     def _apply_user_import_preferences(self, detected_cfg: CsvImportConfig) -> None:
         """Apply file-independent user import defaults without touching sniffed dialect."""
         ucfg = self._user_config
-        needs_refresh = (
+        needs_resniff = (
             ucfg.import_has_header != detected_cfg.has_header
-            or ucfg.import_all_as_text != detected_cfg.all_as_text
             or ucfg.import_trim_whitespace != detected_cfg.trim_whitespace
+        )
+        badges_changed = (
+            ucfg.import_all_as_text != detected_cfg.all_as_text
             or ucfg.import_date_target_format != detected_cfg.import_date_target_format
         )
         self._updating_controls = True
@@ -485,9 +503,17 @@ class ImportWizardDialog(QDialog):
         finally:
             self._updating_controls = False
 
-        if needs_refresh:
+        if needs_resniff:
             self.refresh_preview()
         else:
+            if badges_changed and self._last_headers:
+                self.preview_table.setHorizontalHeaderLabels(
+                    [
+                        f"{excel_col_name(i)}: {name}"
+                        f"{_get_col_type_badge(self._effective_column_type(i))}"
+                        for i, name in enumerate(self._last_headers)
+                    ]
+                )
             self._sync_column_dropdown_values()
 
     def save_as_default(self) -> UserConfig:
@@ -604,12 +630,33 @@ class ImportWizardDialog(QDialog):
         self._type_corner_label.setGeometry(0, 0, max(0, left_x - 3), bar_h)
         self._type_clip_widget.setGeometry(left_x, 0, max(0, vp_width), bar_h)
 
+        # Position only visible column dropdowns on wide (>32 col) tables to avoid 200x setGeometry
+        # per scroll pixel, while keeping all combos positioned on narrow (<=32 col) tables.
+        cull_offscreen = len(self.column_type_combos) > 32
+        eff_vp_w = vp_width if vp_width > 0 else max(800, self.width() - left_x)
         pad_y = 2
         combo_h = max(20, bar_h - 2 * pad_y)
         for col_idx, combo in enumerate(self.column_type_combos):
             sec_x = hheader.sectionViewportPosition(col_idx)
             sec_w = hheader.sectionSize(col_idx)
-            combo.setGeometry(sec_x + 1, pad_y, max(0, sec_w - 2), combo_h)
+            in_view = (not cull_offscreen) or (
+                sec_w > 0 and (sec_x + sec_w) > 0 and sec_x < eff_vp_w
+            )
+            if in_view:
+                if not combo.isVisible():
+                    combo.show()
+                target_x = sec_x + 1
+                target_w = max(0, sec_w - 2)
+                g = combo.geometry()
+                if (
+                    g.x() != target_x
+                    or g.y() != pad_y
+                    or g.width() != target_w
+                    or g.height() != combo_h
+                ):
+                    combo.setGeometry(target_x, pad_y, target_w, combo_h)
+            elif combo.isVisible():
+                combo.hide()
 
     def _on_all_as_text_toggled(self, checked: bool) -> None:
         if self._updating_controls:
@@ -681,6 +728,14 @@ class ImportWizardDialog(QDialog):
         if is_custom and not self.custom_delimiter_edit.text():
             self.custom_delimiter_edit.setFocus()
         self._on_option_changed()
+
+    def _on_text_option_changed(self, *_args: object) -> None:
+        if self._updating_controls:
+            return
+        if self.isVisible():
+            self._preview_timer.start()
+        else:
+            self.refresh_preview()
 
     def _on_option_changed(self) -> None:
         if self._updating_controls:
@@ -771,9 +826,12 @@ class ImportWizardDialog(QDialog):
         )
 
     def refresh_preview(self) -> None:
-        """Re-sniff the 256 KB prefix with current overrides and update the preview table."""
+        """Re-sniff the cached 256 KB prefix with current overrides and update the preview table."""
+        self._preview_timer.stop()
         cfg = self.get_config()
-        result = self._engine.sniff(self._file_path, override=cfg)
+        result = self._engine.sniff(
+            self._file_path, override=cfg, raw_sample=self._cached_raw_sample
+        )
         self._apply_sniff_result(result, populate_controls=False)
 
     def _populate_json_controls(self, result: SniffResult) -> None:
@@ -903,22 +961,26 @@ class ImportWizardDialog(QDialog):
         col_count_changed = len(headers) != self.preview_table.columnCount()
         self._last_headers = list(headers)
 
-        if col_count_changed:
-            self.preview_table.clear()
-            self.preview_table.setColumnCount(len(headers))
-        else:
-            self.preview_table.clearContents()
+        self.preview_table.setUpdatesEnabled(False)
+        try:
+            if col_count_changed:
+                self.preview_table.clear()
+                self.preview_table.setColumnCount(len(headers))
+            else:
+                self.preview_table.clearContents()
 
-        self.preview_table.setRowCount(len(rows))
-        self.preview_table.setHorizontalHeaderLabels(
-            [
-                f"{excel_col_name(i)}: {name}"
-                f"{_get_col_type_badge(self._effective_column_type(i))}"
-                for i, name in enumerate(headers)
-            ]
-        )
-        for r_idx, row in enumerate(rows):
-            for c_idx, cell in enumerate(row):
-                self.preview_table.setItem(r_idx, c_idx, QTableWidgetItem(cell))
+            self.preview_table.setRowCount(len(rows))
+            self.preview_table.setHorizontalHeaderLabels(
+                [
+                    f"{excel_col_name(i)}: {name}"
+                    f"{_get_col_type_badge(self._effective_column_type(i))}"
+                    for i, name in enumerate(headers)
+                ]
+            )
+            for r_idx, row in enumerate(rows):
+                for c_idx, cell in enumerate(row):
+                    self.preview_table.setItem(r_idx, c_idx, QTableWidgetItem(cell))
+        finally:
+            self.preview_table.setUpdatesEnabled(True)
 
         self._rebuild_column_dropdowns(headers)

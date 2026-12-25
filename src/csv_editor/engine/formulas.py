@@ -41,6 +41,7 @@ from csv_editor.engine._arrow_utils import (
 from csv_editor.engine._formula_agg import (
     CondAggKind,
     ConditionalAggLookup,
+    build_canonical_match_key_expr,
     build_conditional_agg_lookup,
     eval_conditional_agg_streaming,
     has_unescaped_wildcards,
@@ -1521,6 +1522,7 @@ class FormulaCompiler:
         allow_string_coercion: bool = False,
         cancel: CancelToken | None = None,
         max_cond_agg_ram_bytes: int | None = None,
+        preview_pids: Sequence[int] | None = None,
     ) -> CompiledFormula | None:
         """Compile `formula` into a Polars `pl.Expr`, or return `None` if not vectorizable.
 
@@ -3007,6 +3009,37 @@ class FormulaCompiler:
                     lk_uid = uuid.uuid4().hex[:10]
                     val_alias = f"__fpc_cagg_val_{lk_uid}"
                     err_alias = f"__fpc_cagg_err_{lk_uid}"
+                    sample_filter_keys: frozenset[str] | None = None
+                    if preview_pids is not None and len(preview_pids) <= 64:
+                        if not preview_pids:
+                            sample_filter_keys = frozenset()
+                        else:
+                            col_map_local = {c.col_id: c for c in self._snapshot.columns}
+                            sample_ref_cols = tuple(
+                                col_map_local[cid] for cid in referenced if cid in col_map_local
+                            )
+                            key_expr = build_canonical_match_key_expr(
+                                crit_compiled.val, crit_compiled.kind
+                            )
+                            sample_keys_s = eval_batch_polars_series(
+                                key_expr,
+                                sample_ref_cols,
+                                preview_pids,
+                                self._overlay,
+                                self._temp_store,
+                                precompute=tuple(precompute_exprs),
+                                date_precompute=tuple(date_precompute_specs),
+                                cond_agg_lookups=tuple(cond_agg_lookups),
+                                cancel=cancel,
+                            )
+                            key_list = (
+                                sample_keys_s.to_list()
+                                if isinstance(sample_keys_s, pl.Series)
+                                else list(sample_keys_s)
+                            )
+                            sample_filter_keys = frozenset(
+                                str(k) for k in key_list if k is not None
+                            )
                     lookup = build_conditional_agg_lookup(
                         val_alias=val_alias,
                         err_alias=err_alias,
@@ -3023,6 +3056,7 @@ class FormulaCompiler:
                         temp_store=self._temp_store,
                         cancel=cancel,
                         max_ram_bytes=max_cond_agg_ram_bytes,
+                        filter_keys=sample_filter_keys,
                     )
                     cond_agg_lookups.append(lookup)
                     return _CompiledNode(
@@ -3908,7 +3942,7 @@ def preview_expression_op(
         if syntax_err is not None:
             raise ValueError(syntax_err)
         compiler = FormulaCompiler(snapshot, overlay, temp_store)
-        compiled = compiler.try_compile(expr_text, source_row=None)
+        compiled = compiler.try_compile(expr_text, source_row=None, preview_pids=pids)
         if compiled is not None:
             try:
                 col_map = {c.col_id: c for c in snapshot.columns}

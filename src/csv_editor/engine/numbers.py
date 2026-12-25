@@ -735,6 +735,8 @@ def preview_column_type_conversion_from_snapshot(
     overlay: Mapping[str, Mapping[int, Any]],
     config: ColumnTypeConversionConfig,
     max_samples: int = 20,
+    *,
+    samples_cache: dict[str, list[Any]] | None = None,
 ) -> list[tuple[Any, Any]]:
     """Return up to `max_samples` non-empty `(original, converted)` pairs for live preview."""
     if not config.col_ids or snapshot.visible_rows <= 0:
@@ -745,36 +747,44 @@ def preview_column_type_conversion_from_snapshot(
     if target_col is None:
         return []
 
-    samples: list[Any] = []
-    seen: set[str] = set()
-    row_ids_path = (
-        snapshot.view_row_ids_path
-        if snapshot.view_row_ids_path is not None
-        else snapshot.base_row_ids_path
-    )
-
-    scan_limit = min(snapshot.visible_rows, 2_000)
-    offset = 0
-    chunk = 256
-    while offset < scan_limit and len(samples) < max_samples:
-        take = min(chunk, scan_limit - offset)
-        phys_ids: Sequence[int] = (
-            read_row_ids_slice(row_ids_path, offset, take, temp_store)
-            if row_ids_path is not None
-            else range(offset, offset + take)
+    cached = samples_cache.get(target_col.col_id) if samples_cache is not None else None
+    if cached is not None:
+        samples = cached[:max_samples]
+    else:
+        samples = []
+        seen: set[str] = set()
+        row_ids_path = (
+            snapshot.view_row_ids_path
+            if snapshot.view_row_ids_path is not None
+            else snapshot.base_row_ids_path
         )
-        data = read_columns_for_physical_ids([target_col], phys_ids, temp_store, overlay=overlay)
-        for val in data.get(target_col.col_id, []):
-            if val is None:
-                continue
-            s_val = str(val).strip()
-            if not s_val or s_val in seen:
-                continue
-            seen.add(s_val)
-            samples.append(val)
-            if len(samples) >= max_samples:
-                break
-        offset += take
+
+        scan_limit = min(snapshot.visible_rows, 2_000)
+        offset = 0
+        chunk = 256
+        while offset < scan_limit and len(samples) < max_samples:
+            take = min(chunk, scan_limit - offset)
+            phys_ids: Sequence[int] = (
+                read_row_ids_slice(row_ids_path, offset, take, temp_store)
+                if row_ids_path is not None
+                else range(offset, offset + take)
+            )
+            data = read_columns_for_physical_ids(
+                [target_col], phys_ids, temp_store, overlay=overlay
+            )
+            for val in data.get(target_col.col_id, []):
+                if val is None:
+                    continue
+                s_val = str(val).strip()
+                if not s_val or s_val in seen:
+                    continue
+                seen.add(s_val)
+                samples.append(val)
+                if len(samples) >= max_samples:
+                    break
+            offset += take
+        if samples_cache is not None:
+            samples_cache[target_col.col_id] = list(samples)
 
     eff_sep = detect_column_decimal_separator(samples, config.decimal_separator)
     pairs: list[tuple[Any, Any]] = []

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -88,6 +88,12 @@ class ColumnTypeDialog(QDialog):
         ]
         if not self._initial_col_ids and columns:
             self._initial_col_ids = [columns[0].col_id]
+        self._samples_cache: dict[str, list[object]] = {}
+
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(150)
+        self._preview_timer.timeout.connect(self._refresh_preview)
 
         self.setWindowTitle(t("dialogs.column_type.title"))
         self.resize(820, 520)
@@ -228,9 +234,15 @@ class ColumnTypeDialog(QDialog):
 
         self.column_combo.currentIndexChanged.connect(self._on_column_changed)
         self.target_type_combo.currentIndexChanged.connect(self._on_target_type_changed)
-        self.decimal_combo.currentIndexChanged.connect(self._refresh_preview)
-        self.unparsable_combo.currentIndexChanged.connect(self._refresh_preview)
+        self.decimal_combo.currentIndexChanged.connect(self._schedule_preview)
+        self.unparsable_combo.currentIndexChanged.connect(self._schedule_preview)
         self.new_col_radio.toggled.connect(self.new_col_name_edit.setEnabled)
+
+    def _schedule_preview(self, *_args: object) -> None:
+        if self.isVisible():
+            self._preview_timer.start()
+        else:
+            self._refresh_preview()
 
     def _sync_default_target_for_selection(self) -> None:
         cids = self._selected_col_ids()
@@ -251,11 +263,11 @@ class ColumnTypeDialog(QDialog):
     def _on_column_changed(self) -> None:
         self._sync_default_target_for_selection()
         self._update_numeric_controls_enabled()
-        self._refresh_preview()
+        self._schedule_preview()
 
     def _on_target_type_changed(self) -> None:
         self._update_numeric_controls_enabled()
-        self._refresh_preview()
+        self._schedule_preview()
 
     def _update_numeric_controls_enabled(self) -> None:
         is_num = self.target_type_combo.currentData() != "text"
@@ -287,13 +299,16 @@ class ColumnTypeDialog(QDialog):
         )
 
     def _refresh_preview(self) -> None:
+        self._preview_timer.stop()
         cfg = self.get_config()
         if not cfg.col_ids:
             self.preview_table.setRowCount(0)
             return
 
         try:
-            pairs = self._engine.preview_column_type_conversion(cfg, max_samples=20)
+            pairs = self._engine.preview_column_type_conversion(
+                cfg, max_samples=20, samples_cache=self._samples_cache
+            )
         except Exception as exc:  # noqa: BLE001
             self.preview_info_label.setTextFormat(Qt.TextFormat.RichText)
             self.preview_info_label.setText(

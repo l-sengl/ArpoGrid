@@ -684,6 +684,24 @@ def fetch_page_with_formulas_from_snapshot(
     return data, out_formulas
 
 
+def resolve_cell_formula_pid_and_str(
+    snapshot: TableSnapshot,
+    formulas: Mapping[str, Mapping[int, str]],
+    temp_store: TempStore,
+    visual_row: int,
+    col_id: str,
+) -> tuple[int, str] | None:
+    """Resolve `(physical_row_id, formula_str)` for `(visual_row, col_id)`, or None."""
+    if visual_row < 0 or visual_row >= snapshot.visible_rows:
+        return None
+    col_fmap = formulas.get(col_id)
+    if not col_fmap:
+        return None
+    pid = resolve_visual_rows(snapshot, [visual_row], temp_store)[0]
+    formula = col_fmap.get(pid)
+    return (pid, formula) if formula else None
+
+
 def get_cell_formula_from_snapshot(
     snapshot: TableSnapshot,
     formulas: Mapping[str, Mapping[int, str]],

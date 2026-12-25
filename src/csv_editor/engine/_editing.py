@@ -33,7 +33,11 @@ from csv_editor.engine._arrow_utils import (
     resolve_visual_rows,
     write_row_id_chunks,
 )
-from csv_editor.engine._autofill import build_selection_mask, fill_selection_on_snapshot
+from csv_editor.engine._autofill import (
+    build_selection_mask,
+    fill_selection_blocks_on_snapshot,
+    fill_selection_on_snapshot,
+)
 from csv_editor.engine._columns import materialize_extra_columns
 from csv_editor.engine.exporter import (
     read_columns_as_polars_frame,
@@ -41,7 +45,7 @@ from csv_editor.engine.exporter import (
     read_row_ids_slice,
     read_row_ids_slice_numpy,
 )
-from csv_editor.engine.formulas import evaluate_calc_formula
+from csv_editor.engine.formulas import diagnose_calc_formula
 from csv_editor.engine.numbers import (
     coerce_value_for_column_dtype,
     infer_arrow_type_from_series,
@@ -83,6 +87,8 @@ def set_cells_op(
     cur_formulas: dict[str, dict[int, str]],
     temp_store: TempStore,
     description: str = "Zellen bearbeiten",
+    *,
+    formula_errors_out: dict[str, dict[int, str | None]] | None = None,
 ) -> tuple[tuple[ColumnRef, ...], EditOverlay, dict[str, dict[int, str]], str] | None:
     """Apply cell edits given as `(visual_row, col_id, value_or_formula)` tuples."""
     if not edits:
@@ -106,10 +112,14 @@ def set_cells_op(
     edits_by_col: dict[str, dict[int, Any]] = {}
     for (_vrow, col_id, raw_val), pid in zip(edits, phys_ids, strict=True):
         if isinstance(raw_val, str) and raw_val.startswith("="):
-            computed_val = evaluate_calc_formula(raw_val, snapshot, cur_overlay, temp_store)
+            computed_val, err_detail = diagnose_calc_formula(
+                raw_val, snapshot, cur_overlay, temp_store
+            )
             if new_formulas is None:
                 new_formulas = {k: dict(v) for k, v in cur_formulas.items()}
             new_formulas.setdefault(col_id, {})[pid] = raw_val
+            if formula_errors_out is not None:
+                formula_errors_out.setdefault(col_id, {})[pid] = err_detail
             val = computed_val
         else:
             val = coerce_value_for_column_dtype(raw_val, col_dtype_map[col_id])
@@ -117,6 +127,8 @@ def set_cells_op(
                 if new_formulas is None:
                     new_formulas = {k: dict(v) for k, v in cur_formulas.items()}
                 new_formulas.get(col_id, {}).pop(pid, None)
+            if formula_errors_out is not None:
+                formula_errors_out.setdefault(col_id, {})[pid] = None
 
         col_map = edits_by_col.get(col_id)
         if col_map is None:
@@ -157,6 +169,7 @@ def materialize_and_set_cells_op(
     description: str = "Zellen bearbeiten",
     cancel: CancelToken | None = None,
     progress: ProgressCallback = noop_progress,
+    formula_errors_out: dict[str, dict[int, str | None]] | None = None,
 ) -> (
     tuple[TableSnapshot, EditOverlay | None, dict[str, dict[int, str]], list[RecipeStep], bool]
     | None
@@ -240,12 +253,14 @@ def materialize_and_set_cells_op(
             col_id = col_ref.col_id
 
             if isinstance(raw_val, str) and raw_val.startswith("="):
-                computed_val = evaluate_calc_formula(
+                computed_val, err_detail = diagnose_calc_formula(
                     raw_val, expanded_snap, cur_overlay, temp_store
                 )
                 if new_formulas is None:
                     new_formulas = {k: dict(v) for k, v in cur_formulas.items()}
                 new_formulas.setdefault(col_id, {})[pid] = raw_val
+                if formula_errors_out is not None:
+                    formula_errors_out.setdefault(col_id, {})[pid] = err_detail
                 val = computed_val
             else:
                 val = coerce_value_for_column_dtype(raw_val, col_ref.dtype)
@@ -253,6 +268,8 @@ def materialize_and_set_cells_op(
                     if new_formulas is None:
                         new_formulas = {k: dict(v) for k, v in cur_formulas.items()}
                     new_formulas.get(col_id, {}).pop(pid, None)
+                if formula_errors_out is not None:
+                    formula_errors_out.setdefault(col_id, {})[pid] = None
 
             col_map = edits_by_col.get(col_id)
             if col_map is None:
@@ -460,6 +477,153 @@ def materialize_and_fill_selection_op(
         for p in created_row_paths:
             temp_store.remove_file(p)
         raise
+
+
+def materialize_and_fill_selection_blocks_op(
+    snapshot: TableSnapshot,
+    blocks: Sequence[tuple[slice, Sequence[int]]],
+    value_or_formula: str,
+    cur_overlay: EditOverlay,
+    cur_formulas: dict[str, dict[int, str]],
+    temp_store: TempStore,
+    reserve_inserted_row_ids: Callable[[int], np.ndarray],
+    cancel: CancelToken | None = None,
+    progress: ProgressCallback = noop_progress,
+) -> (
+    tuple[TableSnapshot, EditOverlay | None, dict[str, dict[int, str]], list[RecipeStep], bool]
+    | None
+):
+    """Atomically materialize phantom cells (if non-empty) and stream-fill disjoint blocks."""
+    norm_blocks: list[tuple[int, int, int, list[int]]] = []
+    for row_slice, col_indices in blocks:
+        u_cols = sorted({c for c in col_indices if c >= 0})
+        if not u_cols:
+            continue
+        raw_start = 0 if row_slice.start is None else max(0, row_slice.start)
+        raw_stop = snapshot.visible_rows if row_slice.stop is None else max(0, row_slice.stop)
+        raw_step = 1 if row_slice.step is None else row_slice.step
+        if raw_step <= 0 or raw_stop <= raw_start:
+            continue
+        norm_blocks.append((raw_start, raw_stop, raw_step, u_cols))
+    if not norm_blocks:
+        return None
+
+    # Clearing ("") never materializes unused phantom rows/columns
+    if value_or_formula == "":
+        real_blocks: list[tuple[slice, list[str]]] = []
+        for rs, re_, rst, u_cols in norm_blocks:
+            cids = [snapshot.columns[c].col_id for c in u_cols if c < len(snapshot.columns)]
+            clipped_stop = min(re_, snapshot.visible_rows)
+            if cids and clipped_stop > rs:
+                real_blocks.append((slice(rs, clipped_stop, rst), cids))
+        if not real_blocks:
+            return None
+        fill_res = fill_selection_blocks_on_snapshot(
+            snapshot=snapshot,
+            blocks=real_blocks,
+            value_or_formula="",
+            cur_overlay=cur_overlay,
+            cur_formulas=cur_formulas,
+            temp_store=temp_store,
+            cancel=cancel,
+            progress=progress,
+        )
+        if fill_res is None:
+            return None
+        final_cols, new_overlay, new_formulas = fill_res
+        tpl = replace(
+            snapshot,
+            description=t("engine.csv_engine.fill_selection"),
+            columns=final_cols,
+        )
+        return tpl, new_overlay, new_formulas, [], True
+
+    needed_cols = max(len(snapshot.columns), max(u_cols[-1] for _, _, _, u_cols in norm_blocks) + 1)
+    needed_rows = max(snapshot.visible_rows, max(re_ for _, re_, _, _ in norm_blocks))
+    extra_cols = needed_cols - len(snapshot.columns)
+    extra_rows = needed_rows - snapshot.visible_rows
+
+    if extra_cols <= 0 and extra_rows <= 0:
+        real_blocks = [
+            (slice(rs, re_, rst), [snapshot.columns[c].col_id for c in u_cols])
+            for rs, re_, rst, u_cols in norm_blocks
+        ]
+        fill_res = fill_selection_blocks_on_snapshot(
+            snapshot=snapshot,
+            blocks=real_blocks,
+            value_or_formula=value_or_formula,
+            cur_overlay=cur_overlay,
+            cur_formulas=cur_formulas,
+            temp_store=temp_store,
+            cancel=cancel,
+            progress=progress,
+        )
+        if fill_res is None:
+            return None
+        final_cols, new_overlay, new_formulas = fill_res
+        tpl = replace(
+            snapshot,
+            description=t("engine.csv_engine.fill_selection"),
+            columns=final_cols,
+        )
+        return tpl, new_overlay, new_formulas, [], True
+
+    progress(0, t("engine.csv_engine.filling_selection"))
+    cols, col_steps = materialize_extra_columns(snapshot, needed_cols)
+    created_row_paths: list[Path] = []
+    new_base_path, new_view_path, _appended_pids = materialize_extra_rows(
+        snapshot,
+        extra_rows,
+        temp_store,
+        reserve_inserted_row_ids,
+        cancel=cancel,
+        progress=progress,
+    )
+    if new_base_path is not snapshot.base_row_ids_path and new_base_path is not None:
+        created_row_paths.append(new_base_path)
+    if new_view_path is not snapshot.view_row_ids_path and new_view_path is not None:
+        created_row_paths.append(new_view_path)
+
+    try:
+        expanded_snap = replace(
+            snapshot,
+            columns=tuple(cols),
+            base_row_ids_path=new_base_path,
+            total_rows=snapshot.total_rows + max(0, extra_rows),
+            view_row_ids_path=new_view_path,
+            visible_rows=snapshot.visible_rows + max(0, extra_rows),
+        )
+        real_blocks = [
+            (slice(rs, re_, rst), [cols[c].col_id for c in u_cols])
+            for rs, re_, rst, u_cols in norm_blocks
+        ]
+        fill_res = fill_selection_blocks_on_snapshot(
+            snapshot=expanded_snap,
+            blocks=real_blocks,
+            value_or_formula=value_or_formula,
+            cur_overlay=cur_overlay,
+            cur_formulas=cur_formulas,
+            temp_store=temp_store,
+            cancel=cancel,
+            progress=progress,
+        )
+        if fill_res is None:
+            final_cols = expanded_snap.columns
+            new_overlay = cur_overlay
+            new_formulas = cur_formulas
+        else:
+            final_cols, new_overlay, new_formulas = fill_res
+    except BaseException:
+        for p in created_row_paths:
+            temp_store.remove_file(p)
+        raise
+
+    tpl = replace(
+        expanded_snap,
+        description=t("engine.csv_engine.fill_selection"),
+        columns=final_cols,
+    )
+    return tpl, new_overlay, new_formulas, col_steps, True
 
 
 # ---------------------------------------------------------------------------

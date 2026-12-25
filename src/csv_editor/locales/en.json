@@ -258,6 +258,8 @@
     "calc_col_init": "Calculating '{name}'...",
     "run_template_title": "Run Template: {name}",
     "run_template_init": "Processing {name}...",
+    "memory_mode_title": "Switch Memory Mode",
+    "memory_mode_eco_init": "Spilling cached data to disk...",
     "append_rows_title": "Append Rows",
     "append_rows_init": "Expanding table..."
   },

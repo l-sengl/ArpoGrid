@@ -258,6 +258,8 @@
     "calc_col_init": "Berechne '{name}'...",
     "run_template_title": "Vorlage ausführen: {name}",
     "run_template_init": "Verarbeite {name}...",
+    "memory_mode_title": "Speichermodus wechseln",
+    "memory_mode_eco_init": "Lagere zwischengespeicherte Daten auf Festplatte aus...",
     "append_rows_title": "Zeilen anfügen",
     "append_rows_init": "Erweitere Tabelle..."
   },

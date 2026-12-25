@@ -874,12 +874,14 @@ def build_conditional_agg_lookup(
     temp_store: TempStore,
     cancel: CancelToken | None = None,
     max_ram_bytes: int | None = None,
+    filter_keys: frozenset[str] | None = None,
 ) -> ConditionalAggLookup:
     """Build a bounded-RAM / OOC `ConditionalAggLookup` in a single streaming O(N) pass."""
     crit_cols = (crit_col,)
     sum_cols = (sum_col,) if sum_col is not None else None
     total_rows = max(0, crit_end - crit_start)
-    if total_rows == 0:
+    filter_key_list: list[str] | None = list(filter_keys) if filter_keys is not None else None
+    if total_rows == 0 or (filter_key_list is not None and not filter_key_list):
         return ConditionalAggLookup(
             val_alias=val_alias,
             err_alias=err_alias,
@@ -964,10 +966,11 @@ def build_conditional_agg_lookup(
                 k_expr = build_canonical_match_key_expr(
                     pl.col(crit_col.col_id), _col_kind_from_dtype(df_c.schema[crit_col.col_id])
                 ).alias("__k")
+                lf_c = df_c.lazy().select(k_expr)
+                if filter_key_list is not None:
+                    lf_c = lf_c.filter(pl.col("__k").is_in(filter_key_list))
                 part = (
-                    df_c.lazy()
-                    .select(k_expr)
-                    .group_by("__k")
+                    lf_c.group_by("__k")
                     .agg(pl.len().cast(pl.Int64).alias("__cnt"))
                     .collect()
                 )
@@ -986,16 +989,17 @@ def build_conditional_agg_lookup(
                 s_num = _sum_col_float_expr(eff_sum_col.col_id, df_b.schema[eff_sum_col.col_id])
                 valid = s_num.is_not_null() & s_num.is_finite()
                 if need_count:
+                    lf_b = df_b.lazy().select(
+                        [
+                            k_expr,
+                            pl.when(valid).then(s_num).otherwise(0.0).alias("__sv"),
+                            valid.cast(pl.Int64).alias("__sn"),
+                        ]
+                    )
+                    if filter_key_list is not None:
+                        lf_b = lf_b.filter(pl.col("__k").is_in(filter_key_list))
                     part = (
-                        df_b.lazy()
-                        .select(
-                            [
-                                k_expr,
-                                pl.when(valid).then(s_num).otherwise(0.0).alias("__sv"),
-                                valid.cast(pl.Int64).alias("__sn"),
-                            ]
-                        )
-                        .group_by("__k")
+                        lf_b.group_by("__k")
                         .agg(
                             [
                                 pl.col("__sv").sum().alias("__sum"),
@@ -1005,15 +1009,16 @@ def build_conditional_agg_lookup(
                         .collect()
                     )
                 else:
+                    lf_b = df_b.lazy().select(
+                        [
+                            k_expr,
+                            pl.when(valid).then(s_num).otherwise(0.0).alias("__sv"),
+                        ]
+                    )
+                    if filter_key_list is not None:
+                        lf_b = lf_b.filter(pl.col("__k").is_in(filter_key_list))
                     part = (
-                        df_b.lazy()
-                        .select(
-                            [
-                                k_expr,
-                                pl.when(valid).then(s_num).otherwise(0.0).alias("__sv"),
-                            ]
-                        )
-                        .group_by("__k")
+                        lf_b.group_by("__k")
                         .agg(pl.col("__sv").sum().alias("__sum"))
                         .collect()
                     )
@@ -1058,17 +1063,17 @@ def build_conditional_agg_lookup(
                 )
                 valid = pl.col("__v").is_not_null() & pl.col("__v").is_finite()
                 if need_count:
+                    lf_s = pl.DataFrame({"__k": k_s, "__v": v_s}).lazy().select(
+                        [
+                            pl.col("__k"),
+                            pl.when(valid).then(pl.col("__v")).otherwise(0.0).alias("__sv"),
+                            valid.cast(pl.Int64).alias("__sn"),
+                        ]
+                    )
+                    if filter_key_list is not None:
+                        lf_s = lf_s.filter(pl.col("__k").is_in(filter_key_list))
                     part = (
-                        pl.DataFrame({"__k": k_s, "__v": v_s})
-                        .lazy()
-                        .select(
-                            [
-                                pl.col("__k"),
-                                pl.when(valid).then(pl.col("__v")).otherwise(0.0).alias("__sv"),
-                                valid.cast(pl.Int64).alias("__sn"),
-                            ]
-                        )
-                        .group_by("__k")
+                        lf_s.group_by("__k")
                         .agg(
                             [
                                 pl.col("__sv").sum().alias("__sum"),
@@ -1078,16 +1083,16 @@ def build_conditional_agg_lookup(
                         .collect()
                     )
                 else:
+                    lf_s = pl.DataFrame({"__k": k_s, "__v": v_s}).lazy().select(
+                        [
+                            pl.col("__k"),
+                            pl.when(valid).then(pl.col("__v")).otherwise(0.0).alias("__sv"),
+                        ]
+                    )
+                    if filter_key_list is not None:
+                        lf_s = lf_s.filter(pl.col("__k").is_in(filter_key_list))
                     part = (
-                        pl.DataFrame({"__k": k_s, "__v": v_s})
-                        .lazy()
-                        .select(
-                            [
-                                pl.col("__k"),
-                                pl.when(valid).then(pl.col("__v")).otherwise(0.0).alias("__sv"),
-                            ]
-                        )
-                        .group_by("__k")
+                        lf_s.group_by("__k")
                         .agg(pl.col("__sv").sum().alias("__sum"))
                         .collect()
                     )

@@ -6,7 +6,9 @@ No `pyarrow` imports and no blocking file I/O on the Qt main thread are permitte
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection
+import functools
+from collections import OrderedDict
+from collections.abc import Callable, Collection, Sequence
 from typing import Any
 
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
@@ -156,11 +158,11 @@ class _PageFetchSignals(QObject):
 
     loaded = Signal(int, int, object)
     failed = Signal(int, int, str)
-    done = Signal(int, int, object)
+    done = Signal(int, int, object, object)
 
 
 class _PageFetchRunnable(QRunnable):
-    """Background runnable that fetches one viewport page from `CsvEngine`."""
+    """Background runnable that fetches one viewport page (or column slice) from `CsvEngine`."""
 
     def __init__(
         self,
@@ -169,6 +171,8 @@ class _PageFetchRunnable(QRunnable):
         page_idx: int,
         page_size: int,
         signals: _PageFetchSignals,
+        col_ids: tuple[str, ...] | None = None,
+        is_stale: Callable[[], bool] | None = None,
     ) -> None:
         super().__init__()
         self.setAutoDelete(True)
@@ -177,25 +181,54 @@ class _PageFetchRunnable(QRunnable):
         self._page_idx = page_idx
         self._page_size = page_size
         self._signals = signals
+        self._col_ids = col_ids
+        self._is_stale = is_stale
 
     def run(self) -> None:
+        if self._is_stale is not None and self._is_stale():
+            self._signals.done.emit(
+                self._generation, self._page_idx, self._col_ids, self._signals
+            )
+            return
         try:
             start_row = self._page_idx * self._page_size
+            col_list = list(self._col_ids) if self._col_ids is not None else None
             payload: object = self._engine.fetch_page_with_formulas(
-                start_row, self._page_size
+                start_row, self._page_size, col_ids=col_list
             )
         except Exception as exc:  # noqa: BLE001
             self._signals.failed.emit(self._generation, self._page_idx, str(exc))
         else:
-            self._signals.loaded.emit(self._generation, self._page_idx, payload)
-        self._signals.done.emit(self._generation, self._page_idx, self._signals)
+            if self._is_stale is None or not self._is_stale():
+                self._signals.loaded.emit(self._generation, self._page_idx, payload)
+        self._signals.done.emit(
+            self._generation, self._page_idx, self._col_ids, self._signals
+        )
+
+
+def _merge_col_ids(
+    existing: tuple[str, ...] | None, incoming: tuple[str, ...] | None
+) -> tuple[str, ...] | None:
+    if existing is None or incoming is None:
+        return None
+    if existing == incoming:
+        return existing
+    merged = list(existing)
+    seen = set(existing)
+    for cid in incoming:
+        if cid not in seen:
+            seen.add(cid)
+            merged.append(cid)
+    return tuple(merged)
 
 
 class DebouncedPageFetcher(QObject):
-    """Debounced LIFO background page fetcher that loads the target page + adjacent page."""
+    """Debounced page fetcher with dedicated 2-thread pool and multi-page viewport set."""
 
     page_loaded = Signal(int, int, object)
     page_failed = Signal(int, int, str)
+
+    MAX_PENDING_PAGES: int = 8
 
     def __init__(
         self,
@@ -210,21 +243,53 @@ class DebouncedPageFetcher(QObject):
         self._debounce_ms = debounce_ms
 
         self._generation = 0
-        self._pending_page: int | None = None
+        self._pending_pages: OrderedDict[int, tuple[str, ...] | None] = OrderedDict()
         self._pending_max_page: int = 0
         self._cached_hint: Collection[int] | None = None
         self._last_target_page: int | None = None
-        self._in_flight: set[tuple[int, int]] = set()
+        # Maps (generation, page_idx) -> None (all cols) or set of in-flight col_ids
+        self._in_flight: dict[tuple[int, int], set[str] | None] = {}
         self._active_signals: set[_PageFetchSignals] = set()
+
+        self._pool = QThreadPool(self)
+        self._pool.setMaxThreadCount(2)
 
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._dispatch_pending)
 
+    @property
+    def thread_pool(self) -> QThreadPool:
+        """Dedicated bounded thread pool for viewport page fetches."""
+        return self._pool
+
+    @property
+    def _pending_page(self) -> int | None:
+        if not self._pending_pages:
+            return None
+        return next(reversed(self._pending_pages))
+
+    @_pending_page.setter
+    def _pending_page(self, value: int | None) -> None:
+        self._pending_pages.clear()
+        if value is not None:
+            self._pending_pages[value] = None
+
+    def in_flight_pages(self) -> list[tuple[int, tuple[str, ...] | None]]:
+        """Return currently in-flight `(page_idx, col_ids)` pairs for the active generation."""
+        gen = self._generation
+        out: list[tuple[int, tuple[str, ...] | None]] = []
+        for (g, p_idx), cols in self._in_flight.items():
+            if g == gen:
+                out.append((p_idx, tuple(sorted(cols)) if cols is not None else None))
+        for p_idx, cols_t in self._pending_pages.items():
+            out.append((p_idx, cols_t))
+        return out
+
     def set_generation(self, generation: int) -> None:
         """Invalidate any pending or in-flight fetches from older model snapshots."""
         self._generation = generation
-        self._pending_page = None
+        self._pending_pages.clear()
         self._cached_hint = None
         self._last_target_page = None
         self._timer.stop()
@@ -235,50 +300,91 @@ class DebouncedPageFetcher(QObject):
         generation: int,
         max_page: int,
         cached_pages: Collection[int] | None = None,
+        col_ids: Sequence[str] | None = None,
     ) -> None:
-        """Queue a LIFO page fetch (latest requested page wins)."""
+        """Queue viewport page fetches: keep adjacent boundary pages together, LIFO on far jumps."""
         if generation != self._generation or page_idx < 0 or page_idx > max_page:
             return
-        if (
-            self._debounce_ms > 0
-            and self._pending_page == page_idx
-            and self._timer.isActive()
-        ):
+        col_tuple: tuple[str, ...] | None = tuple(col_ids) if col_ids is not None else None
+        if col_tuple is not None and not col_tuple:
             return
-        self._pending_page = page_idx
+
+        if page_idx in self._pending_pages:
+            merged = _merge_col_ids(self._pending_pages[page_idx], col_tuple)
+            if (
+                merged == self._pending_pages[page_idx]
+                and self._debounce_ms > 0
+                and self._timer.isActive()
+            ):
+                self._pending_pages.move_to_end(page_idx)
+                return
+            self._pending_pages[page_idx] = merged
+            self._pending_pages.move_to_end(page_idx)
+            restart_timer = not self._timer.isActive()
+        else:
+            # Drop stale pending pages that are far outside the new viewport (> 1 page away)
+            far_pages = [p for p in self._pending_pages if abs(p - page_idx) > 1]
+            for fp in far_pages:
+                self._pending_pages.pop(fp, None)
+            self._pending_pages[page_idx] = col_tuple
+            while len(self._pending_pages) > self.MAX_PENDING_PAGES:
+                self._pending_pages.popitem(last=False)
+            # Restart debounce timer on far jumps (LIFO coalescing); keep running on boundary pair
+            restart_timer = bool(far_pages) or not self._timer.isActive()
+
         self._pending_max_page = max_page
         self._cached_hint = cached_pages
         if self._debounce_ms <= 0:
             self._dispatch_pending()
-        else:
+        elif restart_timer:
             self._timer.start(self._debounce_ms)
 
+    def _is_generation_stale(self, generation: int) -> bool:
+        return generation != self._generation
+
     def _dispatch_pending(self) -> None:
-        if self._pending_page is None:
+        if not self._pending_pages:
             return
-        target = self._pending_page
+        pending_items = list(self._pending_pages.items())
+        self._pending_pages.clear()
         max_page = self._pending_max_page
         generation = self._generation
         cached_hint: Collection[int] = self._cached_hint if self._cached_hint is not None else ()
-        self._pending_page = None
 
-        # Choose adjacent prefetch page based on scroll direction (default: next page)
+        # Determine scroll direction from the most recently requested page and prefetch its neighbor
+        target, target_cols = pending_items[-1]
         if self._last_target_page is not None and target < self._last_target_page:
             neighbor = target - 1 if target > 0 else target + 1
         else:
             neighbor = target + 1 if target < max_page else target - 1
         self._last_target_page = target
 
-        pages_to_fetch = [target]
-        if 0 <= neighbor <= max_page and neighbor != target and neighbor not in cached_hint:
-            pages_to_fetch.append(neighbor)
+        pending_page_set = {p for p, _ in pending_items}
+        if (
+            0 <= neighbor <= max_page
+            and neighbor not in pending_page_set
+            and neighbor not in cached_hint
+        ):
+            pending_items.append((neighbor, target_cols))
 
-        pool = QThreadPool.globalInstance()
-        for p_idx in pages_to_fetch:
+        for p_idx, req_cols in pending_items:
             key = (generation, p_idx)
-            if key in self._in_flight or p_idx in cached_hint:
-                continue
-            self._in_flight.add(key)
+            in_flight_cols = self._in_flight.get(key)
+            if key in self._in_flight:
+                if in_flight_cols is None:
+                    # Full page already in-flight
+                    continue
+                if req_cols is not None:
+                    missing = tuple(c for c in req_cols if c not in in_flight_cols)
+                    if not missing:
+                        continue
+                    req_cols = missing
+                    in_flight_cols.update(missing)
+                else:
+                    self._in_flight[key] = None
+            else:
+                self._in_flight[key] = set(req_cols) if req_cols is not None else None
+
             sig = _PageFetchSignals(self)
             self._active_signals.add(sig)
             sig.loaded.connect(self._on_loaded, Qt.ConnectionType.QueuedConnection)
@@ -290,8 +396,10 @@ class DebouncedPageFetcher(QObject):
                 page_idx=p_idx,
                 page_size=self._page_size,
                 signals=sig,
+                col_ids=req_cols,
+                is_stale=functools.partial(self._is_generation_stale, generation),
             )
-            pool.start(runnable)
+            self._pool.start(runnable)
 
     def _on_loaded(self, generation: int, page_idx: int, data: object) -> None:
         if generation == self._generation:
@@ -301,8 +409,19 @@ class DebouncedPageFetcher(QObject):
         if generation == self._generation:
             self.page_failed.emit(generation, page_idx, error)
 
-    def _on_done(self, generation: int, page_idx: int, sig: object) -> None:
-        self._in_flight.discard((generation, page_idx))
+    def _on_done(
+        self, generation: int, page_idx: int, col_ids: object, sig: object
+    ) -> None:
+        key = (generation, page_idx)
+        cur = self._in_flight.get(key)
+        if cur is None:
+            self._in_flight.pop(key, None)
+        elif isinstance(col_ids, tuple):
+            cur.difference_update(col_ids)
+            if not cur:
+                self._in_flight.pop(key, None)
+        else:
+            self._in_flight.pop(key, None)
         if isinstance(sig, _PageFetchSignals):
             self._active_signals.discard(sig)
             sig.deleteLater()

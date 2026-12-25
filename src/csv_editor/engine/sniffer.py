@@ -802,6 +802,8 @@ def sniff_csv(
     override: CsvImportConfig | None = None,
     sample_bytes: int = SNIFF_SAMPLE_BYTES,
     preview_limit: int = SNIFF_PREVIEW_ROWS,
+    *,
+    raw_sample: tuple[bytes, int] | None = None,
 ) -> SniffResult:
     """Auto-detect encoding, EOL, delimiter, and quote char on the first 256 KB.
 
@@ -824,10 +826,12 @@ def sniff_csv(
 
         return spreadsheet.sniff_spreadsheet(file_path, override, preview_limit=preview_limit)
 
-    with open(file_path, "rb") as f:
-        raw = f.read(sample_bytes)
-
-    file_size = file_path.stat().st_size
+    if raw_sample is not None:
+        raw, file_size = raw_sample
+    else:
+        with open(file_path, "rb") as f:
+            raw = f.read(sample_bytes)
+        file_size = file_path.stat().st_size
     is_truncated = file_size > len(raw)
 
     # 1. Encoding

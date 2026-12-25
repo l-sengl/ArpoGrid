@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QThreadPool, QTimer
+from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -25,6 +26,7 @@ from PySide6.QtWidgets import (
 from csv_editor.engine.csv_engine import CsvEngine
 from csv_editor.engine.types import ColumnRef, ExpressionMode, excel_col_name
 from csv_editor.i18n import t
+from csv_editor.ui.workers import TaskWorker
 
 PREVIEW_ROWS: int = 20
 
@@ -156,13 +158,18 @@ class PythonCalcDialog(QDialog):
         btn_row.addWidget(self.apply_btn)
         root.addLayout(btn_row)
 
+        self._preview_pool = QThreadPool(self)
+        self._preview_pool.setMaxThreadCount(1)
+        self._preview_generation: int = 0
+        self._preview_workers: set[TaskWorker] = set()
+
         self._preview_timer = QTimer(self)
         self._preview_timer.setSingleShot(True)
         self._preview_timer.setInterval(120)
-        self._preview_timer.timeout.connect(self.refresh_preview)
+        self._preview_timer.timeout.connect(self.start_async_preview)
 
         if initial_expr:
-            self.refresh_preview()
+            self.start_async_preview()
 
     def _on_target_toggled(self, new_checked: bool) -> None:
         self.new_col_name_edit.setEnabled(new_checked)
@@ -176,8 +183,82 @@ class PythonCalcDialog(QDialog):
     def _schedule_preview(self, *_args: object) -> None:
         self._preview_timer.start()
 
+    def _apply_preview_pairs(self, pairs: list[tuple[object, object]]) -> None:
+        self.error_label.setText("")
+        self.preview_table.setUpdatesEnabled(False)
+        try:
+            self.preview_table.setRowCount(len(pairs))
+            for r_idx, (before, after) in enumerate(pairs):
+                b_str = "" if before is None else str(before)
+                a_str = "" if after is None else str(after)
+                self.preview_table.setItem(r_idx, 0, QTableWidgetItem(b_str))
+                self.preview_table.setItem(r_idx, 1, QTableWidgetItem(a_str))
+        finally:
+            self.preview_table.setUpdatesEnabled(True)
+        self._preview_valid = True
+        self.apply_btn.setEnabled(True)
+
+    def _apply_preview_error(self, error_msg: str) -> None:
+        self.error_label.setText(t("dialogs.python_calc.expr_error", error=error_msg))
+        self.preview_table.setRowCount(0)
+        self._preview_valid = False
+        self.apply_btn.setEnabled(False)
+
+    def start_async_preview(self) -> None:
+        """Evaluate the current expression off the main thread in a dedicated 1-thread pool."""
+        self._preview_generation += 1
+        gen = self._preview_generation
+
+        expr = self.expr_edit.text().strip()
+        if not expr:
+            self.error_label.setText("")
+            self.preview_table.setRowCount(0)
+            self._preview_valid = False
+            self.apply_btn.setEnabled(False)
+            return
+
+        mode: ExpressionMode = self.mode_combo.currentData()
+        src_col_id = (
+            str(self.overwrite_combo.currentData())
+            if self.overwrite_radio.isChecked() and self.overwrite_combo.count() > 0
+            else None
+        )
+
+        worker = TaskWorker(
+            lambda _cancel, _prog: self._engine.preview_expression(
+                expr_text=expr,
+                mode=mode,
+                source_col_id=src_col_id,
+                sample_rows=PREVIEW_ROWS,
+            )
+        )
+        self._preview_workers.add(worker)
+
+        def _on_ok(pairs: object) -> None:
+            self._preview_workers.discard(worker)
+            if gen != self._preview_generation:
+                return
+            if isinstance(pairs, list):
+                self._apply_preview_pairs(pairs)
+
+        def _on_fail(err: str) -> None:
+            self._preview_workers.discard(worker)
+            if gen != self._preview_generation:
+                return
+            self._apply_preview_error(err)
+
+        def _on_cancel() -> None:
+            self._preview_workers.discard(worker)
+
+        worker.signals.finished.connect(_on_ok, Qt.ConnectionType.QueuedConnection)
+        worker.signals.failed.connect(_on_fail, Qt.ConnectionType.QueuedConnection)
+        worker.signals.cancelled.connect(_on_cancel, Qt.ConnectionType.QueuedConnection)
+        self._preview_pool.start(worker)
+
     def refresh_preview(self) -> None:
-        """Evaluate the current expression on the first 20 rows and update the preview table."""
+        """Synchronously evaluate the current expression on the first 20 rows (for direct calls)."""
+        self._preview_timer.stop()
+        self._preview_generation += 1
         expr = self.expr_edit.text().strip()
         if not expr:
             self.error_label.setText("")
@@ -201,22 +282,20 @@ class PythonCalcDialog(QDialog):
                 sample_rows=PREVIEW_ROWS,
             )
         except Exception as exc:  # noqa: BLE001
-            self.error_label.setText(t("dialogs.python_calc.expr_error", error=exc))
-            self.preview_table.setRowCount(0)
-            self._preview_valid = False
-            self.apply_btn.setEnabled(False)
+            self._apply_preview_error(str(exc))
             return
 
-        self.error_label.setText("")
-        self.preview_table.setRowCount(len(pairs))
-        for r_idx, (before, after) in enumerate(pairs):
-            b_str = "" if before is None else str(before)
-            a_str = "" if after is None else str(after)
-            self.preview_table.setItem(r_idx, 0, QTableWidgetItem(b_str))
-            self.preview_table.setItem(r_idx, 1, QTableWidgetItem(a_str))
+        self._apply_preview_pairs(pairs)
 
-        self._preview_valid = True
-        self.apply_btn.setEnabled(True)
+    def done(self, result: int) -> None:
+        self._preview_timer.stop()
+        self._preview_generation += 1
+        super().done(result)
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        self._preview_timer.stop()
+        self._preview_generation += 1
+        super().closeEvent(event)
 
     def get_params(self) -> tuple[str, str | None, str, ExpressionMode, bool]:
         """Return `(target_col_name, overwrite_col_id, expr_text, mode, only_visible)`."""
