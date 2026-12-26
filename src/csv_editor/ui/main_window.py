@@ -276,8 +276,13 @@ class MainWindow(QMainWindow):
     action_find: QAction
     action_replace: QAction
     action_sort: QAction
+    action_toggle_autofilter: QAction
     action_standard_filter: QAction
     action_reset_filters: QAction
+    action_promote_row_header_delete_above: QAction
+    action_promote_row_header: QAction
+    action_demote_header_to_row: QAction
+    action_delete_header_row: QAction
     action_delete_visible_filtered: QAction
     action_keep_only_filtered: QAction
     action_delete_every_nth: QAction
@@ -372,6 +377,9 @@ class MainWindow(QMainWindow):
         self._table_view.collapse_overlong_requested.connect(self.open_collapse_overlong_dialog)
         self._table_view.merge_newline_row_requested.connect(self.merge_next_unfiltered_row_at)
         self._table_view.current_cell_changed.connect(self._on_current_cell_changed)
+        self._table_view.header_cell_changed.connect(self._on_header_cell_changed)
+        self._table_view.header_renamed.connect(self._on_header_renamed)
+        self._table_view.autofilter_toggled.connect(self._on_table_autofilter_toggled)
         if self._table_view.selectionModel() is not None:
             self._table_view.selectionModel().selectionChanged.connect(
                 self._schedule_selection_stats
@@ -863,8 +871,15 @@ class MainWindow(QMainWindow):
         self.action_find.setEnabled(has_doc)
         self.action_replace.setEnabled(can_edit)
         self.action_sort.setEnabled(has_doc)
+        self.action_toggle_autofilter.setEnabled(has_doc)
         self.action_standard_filter.setEnabled(has_doc)
         self.action_reset_filters.setEnabled(has_filters)
+        has_rows = snap is not None and snap.visible_rows > 0
+        has_cols = snap is not None and bool(snap.columns)
+        self.action_promote_row_header_delete_above.setEnabled(can_edit and has_rows and has_cols)
+        self.action_promote_row_header.setEnabled(can_edit and has_rows and has_cols)
+        self.action_demote_header_to_row.setEnabled(can_edit and has_cols)
+        self.action_delete_header_row.setEnabled(can_edit and has_cols)
         self.action_delete_visible_filtered.setEnabled(can_delete_filtered)
         self.action_keep_only_filtered.setEnabled(can_delete_filtered)
         self.action_delete_every_nth.setEnabled(can_edit)
@@ -1409,6 +1424,7 @@ class MainWindow(QMainWindow):
             self._lossy_save_confirmed = False
             self._clean_snapshot = snapshot
             self._table_view.show_all_columns()
+            self._table_view.set_has_header_mode(cfg.has_header)
             self._model.set_read_only(resolved_mode == "read_only")
             self._model.set_snapshot(snapshot)
             self._update_ui_state()
@@ -1623,7 +1639,9 @@ class MainWindow(QMainWindow):
                 summary.ambiguous_count > 0 and repair_cfg.ambiguity_policy == "first_match"
             )
             self._clean_snapshot = None if repaired_modified else snapshot
+            self._table_view.set_has_header_mode(cfg.has_header)
             self._table_view.show_all_columns()
+            self._table_view.set_has_header_mode(cfg.has_header)
             self._model.set_read_only(resolved_mode == "read_only")
             self._model.set_snapshot(snapshot)
             self._update_ui_state()
@@ -2257,6 +2275,50 @@ class MainWindow(QMainWindow):
                 merged.append(f)
         return merged
 
+    def toggle_autofilter(self, enabled: bool) -> None:
+        """Toggle clickable Autofilter buttons in the pinned header row (`Ctrl+Shift+L`)."""
+        self._table_view.set_autofilter_enabled(enabled)
+
+    def _on_table_autofilter_toggled(self, enabled: bool) -> None:
+        if self.action_toggle_autofilter.isChecked() != enabled:
+            self.action_toggle_autofilter.blockSignals(True)
+            try:
+                self.action_toggle_autofilter.setChecked(enabled)
+            finally:
+                self.action_toggle_autofilter.blockSignals(False)
+
+    def _on_header_renamed(self) -> None:
+        if (
+            self._active_export_template is not None
+            and not self._active_export_template.include_header
+            and self._table_view.has_header_mode
+        ):
+            self._active_export_template = replace(
+                self._active_export_template, include_header=True
+            )
+        self._update_ui_state()
+
+    def promote_current_row_to_header(self, *, delete_above: bool = False) -> None:
+        """Promote the currently selected data row to column headers."""
+        snap = self._model.snapshot
+        if snap is None or self.is_read_only or snap.visible_rows <= 0:
+            return
+        cur = self._table_view.currentIndex()
+        row_idx = cur.row() if (cur.isValid() and 0 <= cur.row() < snap.visible_rows) else 0
+        self._table_view.promote_row_to_header_at(row_idx, delete_above=delete_above)
+
+    def demote_header_to_row_action(self) -> None:
+        """Insert the current column headers as data row 0 and reset headers to generic names."""
+        if self.is_read_only:
+            return
+        self._table_view.demote_header_to_row()
+
+    def delete_header_row_action(self) -> None:
+        """Delete the current header row and promote the next data row as new headers."""
+        if self.is_read_only:
+            return
+        self._table_view.delete_header_row()
+
     def open_autofilter_dialog(self, col_idx: int) -> None:
         snap = self._model.snapshot
         if snap is None or not (0 <= col_idx < len(snap.columns)):
@@ -2842,6 +2904,7 @@ class MainWindow(QMainWindow):
                 return
             col_id, delimiter, max_splits = dlg.get_params()
             trim_whitespace = dlg.trim_whitespace()
+            quote_char = dlg.quote_char()
         finally:
             _dispose_modal_dialog(dlg)
         if not delimiter:
@@ -2862,6 +2925,7 @@ class MainWindow(QMainWindow):
                 cancel=cancel,
                 progress=progress,
                 trim_whitespace=trim_whitespace,
+                quote_char=quote_char,
             ),
             on_finished=_on_done,
         )
@@ -3085,11 +3149,34 @@ class MainWindow(QMainWindow):
                 self._on_current_cell_changed(cur.row(), cur.column(), report_error=False)
 
     def _sync_formula_bar_from_current_cell(self, report_error: bool = False) -> None:
+        if self._table_view.is_header_focused():
+            self._on_header_cell_changed(self._table_view.header_focus_col)
+            return
         cur = self._table_view.currentIndex()
         if cur.isValid():
             self._on_current_cell_changed(cur.row(), cur.column(), report_error=report_error)
         else:
             self._formula_bar.set_cell_context(-1, -1, "")
+
+    def _on_header_cell_changed(self, col_idx: int) -> None:
+        snap = self._model.snapshot
+        if snap is None or col_idx < 0 or col_idx >= len(snap.columns):
+            if col_idx < 0:
+                cur = self._table_view.currentIndex()
+                if cur.isValid():
+                    self._on_current_cell_changed(cur.row(), cur.column(), report_error=False)
+                else:
+                    self._formula_bar.set_cell_context(-1, -1, "")
+            return
+        col_letter = excel_col_name(col_idx)
+        self._formula_bar.set_error_hint(None)
+        self._formula_bar.set_cell_context(
+            0,
+            col_idx,
+            self._model.column_name(col_idx),
+            address_text=t("formula_bar.header_address", col=col_letter),
+            address_tooltip=t("formula_bar.header_address_tooltip", col=col_letter),
+        )
 
     def _report_formula_error_for_cell(
         self,
@@ -3165,6 +3252,9 @@ class MainWindow(QMainWindow):
 
     def _on_formula_bar_cancel(self) -> None:
         self._table_view.setFocus()
+        if self._table_view.is_header_focused():
+            self._on_header_cell_changed(self._table_view.header_focus_col)
+            return
         cur = self._table_view.currentIndex()
         if cur.isValid():
             self._report_formula_error_for_cell(cur.row(), cur.column(), show_status=False)
@@ -3220,6 +3310,12 @@ class MainWindow(QMainWindow):
         if mode == "py":
             self.open_python_calc_dialog(initial_mode="python", initial_expr=text)
             return
+        if self._table_view.is_header_focused():
+            col_idx = self._table_view.header_focus_col
+            self._table_view.commit_header_rename(col_idx, text)
+            self._on_header_cell_changed(col_idx)
+            self._table_view.setFocus()
+            return
         cur = self._table_view.currentIndex()
         if not cur.isValid():
             return
@@ -3234,6 +3330,13 @@ class MainWindow(QMainWindow):
             return
         if mode == "py":
             self.open_python_calc_dialog(initial_mode="python", initial_expr=text)
+            return
+        if self._table_view.is_header_focused():
+            col_idx = self._table_view.header_focus_col
+            self._table_view.commit_header_rename(col_idx, text)
+            step = 1 if col_delta >= 0 else -1
+            next_col = max(0, min(len(snap.columns) - 1, col_idx + step))
+            self._table_view.focus_header_cell(next_col)
             return
         cur = self._table_view.currentIndex()
         if not cur.isValid():

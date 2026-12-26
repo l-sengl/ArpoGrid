@@ -1249,6 +1249,153 @@ def transform_text_op(
     return tuple(updated_cols), cur_overlay
 
 
+_VALID_SPLIT_QUOTE_CHARS: frozenset[str] = frozenset(("", '"', "'"))
+
+
+def _validate_split_quote_char(quote_char: str) -> str:
+    if quote_char not in _VALID_SPLIT_QUOTE_CHARS:
+        raise ValueError(
+            f"Unsupported quote_char {quote_char!r}; expected '', '\"', or \"'\"."
+        )
+    return quote_char
+
+
+def _try_unquote_single_field(
+    raw: str, quote_char: str, trim_whitespace: bool
+) -> str | None:
+    """If `raw` is a single quoted field (closed at end, or unclosed at EOF), unquote it."""
+    cand = raw.strip() if trim_whitespace else raw
+    if not cand or cand[0] != quote_char:
+        return None
+    n = len(cand)
+    out: list[str] = []
+    i = 1
+    in_q = True
+    while i < n:
+        if cand[i] == quote_char:
+            if i + 1 < n and cand[i + 1] == quote_char:
+                out.append(quote_char)
+                i += 2
+            else:
+                in_q = False
+                i += 1
+                break
+        else:
+            out.append(cand[i])
+            i += 1
+    if in_q or i == n:
+        return "".join(out)
+    return None
+
+
+def _split_cell_text_max_parts(
+    text: str,
+    delimiter: str,
+    *,
+    max_parts: int | None,
+    quote_char: str = "",
+    trim_whitespace: bool = False,
+) -> list[str]:
+    """Split a single cell string without ever treating embedded newlines as row breaks."""
+    if not delimiter:
+        raise ValueError("Delimiter must not be empty.")
+    _validate_split_quote_char(quote_char)
+    if max_parts is not None and max_parts < 1:
+        raise ValueError(f"max_parts must be >= 1, got {max_parts}")
+
+    if not quote_char:
+        parts = (
+            text.split(delimiter)
+            if max_parts is None
+            else text.split(delimiter, max_parts - 1)
+        )
+        return [p.strip() for p in parts] if trim_whitespace else parts
+
+    n = len(text)
+    dlen = len(delimiter)
+    parts = []
+    i = 0
+
+    while True:
+        if max_parts is not None and len(parts) + 1 >= max_parts:
+            rem = text[i:]
+            unq = _try_unquote_single_field(rem, quote_char, trim_whitespace)
+            if unq is not None:
+                val = unq.strip() if trim_whitespace else unq
+            else:
+                val = rem.strip() if trim_whitespace else rem
+            parts.append(val)
+            break
+
+        quoted = False
+        if i < n and text[i] == quote_char:
+            quoted = True
+            i += 1
+        elif trim_whitespace:
+            k = i
+            while k < n and text[k].isspace() and not text.startswith(delimiter, k):
+                k += 1
+            if k < n and text[k] == quote_char:
+                quoted = True
+                i = k + 1
+
+        buf: list[str] = []
+        if quoted:
+            in_q = True
+            while i < n:
+                if in_q:
+                    if text[i] == quote_char:
+                        if i + 1 < n and text[i + 1] == quote_char:
+                            buf.append(quote_char)
+                            i += 2
+                        else:
+                            in_q = False
+                            i += 1
+                    else:
+                        buf.append(text[i])
+                        i += 1
+                else:
+                    if text.startswith(delimiter, i):
+                        break
+                    buf.append(text[i])
+                    i += 1
+        else:
+            while i < n and not text.startswith(delimiter, i):
+                buf.append(text[i])
+                i += 1
+
+        field_val = "".join(buf)
+        parts.append(field_val.strip() if trim_whitespace else field_val)
+
+        if i < n and text.startswith(delimiter, i):
+            i += dlen
+        else:
+            break
+
+    return parts
+
+
+def split_cell_text(
+    text: str,
+    delimiter: str,
+    *,
+    max_splits: int = 0,
+    quote_char: str = "",
+    trim_whitespace: bool = False,
+) -> list[str]:
+    """Cell-local Text-to-Columns splitter shared by engine and live preview."""
+    if max_splits < 0:
+        raise ValueError(f"max_splits must be >= 0, got {max_splits}")
+    max_parts = (max_splits + 1) if max_splits > 0 else None
+    return _split_cell_text_max_parts(
+        text,
+        delimiter,
+        max_parts=max_parts,
+        quote_char=quote_char,
+        trim_whitespace=trim_whitespace,
+    )
+
+
 def split_text_to_columns_op(
     snapshot: TableSnapshot,
     col_id: str,
@@ -1259,10 +1406,12 @@ def split_text_to_columns_op(
     cancel: CancelToken | None = None,
     progress: ProgressCallback = noop_progress,
     trim_whitespace: bool = False,
+    quote_char: str = "",
 ) -> tuple[tuple[ColumnRef, ...], EditOverlay]:
     """Split `col_id` by `delimiter` into sidecar columns inserted right of `col_id`."""
     if not delimiter:
         raise ValueError("Delimiter must not be empty.")
+    _validate_split_quote_char(quote_char)
     col_idx = next((i for i, c in enumerate(snapshot.columns) if c.col_id == col_id), -1)
     if col_idx < 0:
         raise KeyError(f"Unknown column id: {col_id!r}")
@@ -1340,13 +1489,53 @@ def split_text_to_columns_op(
             if cancel is not None:
                 cancel.raise_if_cancelled()
             s = _read_str_batch(b_idx)
-            batch_max = s.str.count_matches(delimiter, literal=True).max()
-            if isinstance(batch_max, (int, float)) and int(batch_max) > max_delims:
-                max_delims = int(batch_max)
+            if not quote_char:
+                batch_max = s.str.count_matches(delimiter, literal=True).max()
+                if isinstance(batch_max, (int, float)) and int(batch_max) > max_delims:
+                    max_delims = int(batch_max)
+            else:
+                q_mask = s.str.contains(quote_char, literal=True).fill_null(False)
+                unquoted = s.filter(~q_mask)
+                if len(unquoted) > 0:
+                    u_max = unquoted.str.count_matches(delimiter, literal=True).max()
+                    if isinstance(u_max, (int, float)) and int(u_max) > max_delims:
+                        max_delims = int(u_max)
+                quoted_s = s.filter(q_mask)
+                if len(quoted_s) > 0:
+                    for txt in quoted_s.to_list():
+                        if isinstance(txt, str):
+                            cnt = (
+                                len(
+                                    _split_cell_text_max_parts(
+                                        txt,
+                                        delimiter,
+                                        max_parts=None,
+                                        quote_char=quote_char,
+                                        trim_whitespace=trim_whitespace,
+                                    )
+                                )
+                                - 1
+                            )
+                            if cnt > max_delims:
+                                max_delims = cnt
             pct = min(30, int(((b_idx + 1) * 30) // max(num_batches, 1)))
             progress(pct, t("engine.operations.split_count_cols", pct=pct))
         for txt in inserted_vals.values():
-            cnt = txt.count(delimiter)
+            if not quote_char:
+                cnt = txt.count(delimiter)
+            else:
+                cnt = (
+                    len(
+                        _split_cell_text_max_parts(
+                            txt,
+                            delimiter,
+                            max_parts=None,
+                            quote_char=quote_char,
+                            trim_whitespace=trim_whitespace,
+                        )
+                    )
+                    - 1
+                )
             if cnt > max_delims:
                 max_delims = cnt
         num_parts = max(1, min(max_delims + 1, 256))
@@ -1363,19 +1552,87 @@ def split_text_to_columns_op(
                 if cancel is not None:
                     cancel.raise_if_cancelled()
                 s = _read_str_batch(b_idx)
-                split_struct = s.str.splitn(delimiter, num_parts)
-                struct_df = split_struct.struct.unnest()
-                arrays: list[pa.Array] = []
-                for part_i in range(num_parts):
-                    field_col = f"field_{part_i}"
-                    if field_col in struct_df.columns:
-                        part_s = struct_df[field_col].cast(pl.String)
-                        if trim_whitespace:
-                            part_s = part_s.str.strip_chars()
-                        arr = part_s.to_arrow().cast(pa.string())
-                    else:
-                        arr = pa.array([None] * len(s), type=pa.string())
-                    arrays.append(arr)
+                batch_q_mask: pl.Series | None = None
+                q_indices: list[int] = []
+                if quote_char:
+                    batch_q_mask = s.str.contains(quote_char, literal=True).fill_null(False)
+                    if bool(batch_q_mask.any()):
+                        q_indices = batch_q_mask.arg_true().to_list()
+
+                if not q_indices:
+                    split_struct = s.str.splitn(delimiter, num_parts)
+                    struct_df = split_struct.struct.unnest()
+                    arrays: list[pa.Array] = []
+                    for part_i in range(num_parts):
+                        field_col = f"field_{part_i}"
+                        if field_col in struct_df.columns:
+                            part_s = struct_df[field_col].cast(pl.String)
+                            if trim_whitespace:
+                                part_s = part_s.str.strip_chars()
+                            arr = part_s.to_arrow().cast(pa.string())
+                        else:
+                            arr = pa.array([None] * len(s), type=pa.string())
+                        arrays.append(arr)
+                else:
+                    assert batch_q_mask is not None
+                    # Hybrid path: Polars Rust for non-quoted rows, cell-local splitter only for
+                    # rows containing `quote_char`.
+                    s_unquoted = pl.DataFrame({"s": s, "q": batch_q_mask}).select(
+                        pl.when(pl.col("q")).then(None).otherwise(pl.col("s")).alias("s")
+                    )["s"]
+                    struct_df = s_unquoted.str.splitn(delimiter, num_parts).struct.unnest()
+                    q_cols: list[list[str | None]] = [
+                        [None] * len(q_indices) for _ in range(num_parts)
+                    ]
+                    for pos_i, raw_txt in enumerate(s.gather(q_indices).to_list()):
+                        if raw_txt is None:
+                            continue
+                        parts = _split_cell_text_max_parts(
+                            raw_txt,
+                            delimiter,
+                            max_parts=num_parts,
+                            quote_char=quote_char,
+                            trim_whitespace=trim_whitespace,
+                        )
+                        for part_i, part_val in enumerate(parts):
+                            if part_i < num_parts:
+                                q_cols[part_i][pos_i] = part_val
+
+                    base_cols: dict[str, pl.Series] = {
+                        "_ri": pl.int_range(0, len(s), dtype=pl.UInt32, eager=True),
+                        "_q": batch_q_mask,
+                    }
+                    q_df_cols: dict[str, pl.Series] = {
+                        "_ri": pl.Series("_ri", q_indices, dtype=pl.UInt32)
+                    }
+                    for part_i in range(num_parts):
+                        field_col = f"field_{part_i}"
+                        if field_col in struct_df.columns:
+                            b_s = struct_df[field_col].cast(pl.String)
+                            if trim_whitespace:
+                                b_s = b_s.str.strip_chars()
+                        else:
+                            b_s = pl.repeat(None, len(s), dtype=pl.String, eager=True)
+                        base_cols[f"_b_{part_i}"] = b_s
+                        q_df_cols[f"_q_{part_i}"] = pl.Series(
+                            f"_q_{part_i}", q_cols[part_i], dtype=pl.String
+                        )
+
+                    merged_df = pl.DataFrame(base_cols).join(
+                        pl.DataFrame(q_df_cols), on="_ri", how="left"
+                    )
+                    arrays = [
+                        merged_df.select(
+                            pl.when(pl.col("_q"))
+                            .then(pl.col(f"_q_{part_i}"))
+                            .otherwise(pl.col(f"_b_{part_i}"))
+                            .alias(f"out_{part_i}")
+                        )[f"out_{part_i}"]
+                        .to_arrow()
+                        .cast(pa.string())
+                        for part_i in range(num_parts)
+                    ]
+
                 writer.write_batch(pa.RecordBatch.from_arrays(arrays, schema=schema))
                 pct = 30 + min(69, int(((b_idx + 1) * 69) // max(num_batches, 1)))
                 progress(
@@ -1387,9 +1644,16 @@ def split_text_to_columns_op(
     if inserted_vals:
         new_ov_edits: dict[str, dict[int, Any]] = {cid: {} for cid in new_col_ids}
         for pid, txt in inserted_vals.items():
-            parts = txt.split(delimiter, num_parts - 1)
+            parts = _split_cell_text_max_parts(
+                txt,
+                delimiter,
+                max_parts=num_parts,
+                quote_char=quote_char,
+                trim_whitespace=trim_whitespace,
+            )
             for i, part in enumerate(parts):
-                new_ov_edits[new_col_ids[i]][pid] = part.strip() if trim_whitespace else part
+                if i < num_parts:
+                    new_ov_edits[new_col_ids[i]][pid] = part
         cur_overlay = cur_overlay.with_edits(new_ov_edits)
 
     new_col_refs = [

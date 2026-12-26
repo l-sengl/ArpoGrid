@@ -61,6 +61,9 @@ from csv_editor.engine._ops_stats_mass import (
     delete_filtered_rows_op as delete_filtered_rows_op,
 )
 from csv_editor.engine._ops_stats_mass import (
+    split_cell_text as split_cell_text,
+)
+from csv_editor.engine._ops_stats_mass import (
     split_text_to_columns_op as split_text_to_columns_op,
 )
 from csv_editor.engine._ops_stats_mass import (
@@ -124,6 +127,7 @@ __all__ = [
     "replace_all_op",
     "replace_in_selection_op",
     "sort_key_batches_hybrid",
+    "split_cell_text",
     "split_text_to_columns_op",
     "transform_text_op",
     "validate_regex_pattern",

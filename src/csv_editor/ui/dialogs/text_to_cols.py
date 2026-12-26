@@ -24,10 +24,14 @@ from PySide6.QtWidgets import (
 )
 
 from csv_editor.engine.csv_engine import CsvEngine
+from csv_editor.engine.operations import split_cell_text
 from csv_editor.engine.types import ColumnRef, excel_col_name
 from csv_editor.engine.user_config import UserConfig, load_user_config
 from csv_editor.i18n import t
-from csv_editor.ui.dialogs._widgets import get_text_to_cols_delimiter_presets
+from csv_editor.ui.dialogs._widgets import (
+    get_export_quote_options,
+    get_text_to_cols_delimiter_presets,
+)
 
 PREVIEW_ROW_LIMIT: int = 20
 
@@ -83,6 +87,15 @@ class TextToColumnsDialog(QDialog):
         delim_row.addWidget(self.delim_combo, 1)
         delim_row.addWidget(self.custom_delim_edit, 1)
 
+        self.quote_combo = QComboBox(self)
+        for label, qchar in get_export_quote_options():
+            self.quote_combo.addItem(label, qchar)
+        none_idx = self.quote_combo.findData("")
+        if none_idx >= 0:
+            self.quote_combo.setCurrentIndex(none_idx)
+        self.quote_combo.setToolTip(t("dialogs.text_to_cols.quote_char_tooltip"))
+        self.quote_combo.currentIndexChanged.connect(self._refresh_preview)
+
         self.max_splits_spin = QSpinBox(self)
         self.max_splits_spin.setRange(0, 255)
         self.max_splits_spin.setValue(0)
@@ -98,6 +111,7 @@ class TextToColumnsDialog(QDialog):
 
         form.addRow(t("dialogs.text_to_cols.source_col"), self.col_combo)
         form.addRow(t("dialogs.text_to_cols.delimiter"), delim_row)
+        form.addRow(t("dialogs.text_to_cols.quote_char"), self.quote_combo)
         form.addRow(t("dialogs.text_to_cols.max_splits"), self.max_splits_spin)
         form.addRow("", self.trim_whitespace_check)
         root.addLayout(form)
@@ -163,13 +177,18 @@ class TextToColumnsDialog(QDialog):
         samples = self._get_sample_values(str(col_id))
         max_splits = self.max_splits_spin.value()
         trim_ws = self.trim_whitespace_check.isChecked()
+        qchar = self.quote_char()
 
         split_rows: list[list[str]] = []
         max_cols = 1
         for txt in samples:
-            parts = txt.split(delim, max_splits) if max_splits > 0 else txt.split(delim)
-            if trim_ws:
-                parts = [part.strip() for part in parts]
+            parts = split_cell_text(
+                txt,
+                delim,
+                max_splits=max_splits,
+                quote_char=qchar,
+                trim_whitespace=trim_ws,
+            )
             split_rows.append(parts)
             if len(parts) > max_cols:
                 max_cols = len(parts)
@@ -202,3 +221,8 @@ class TextToColumnsDialog(QDialog):
     def trim_whitespace(self) -> bool:
         """Return whether leading/trailing whitespace should be stripped from split columns."""
         return self.trim_whitespace_check.isChecked()
+
+    def quote_char(self) -> str:
+        """Return selected text qualifier (`\"`, `'`, or `\"\"` for none)."""
+        data = self.quote_combo.currentData()
+        return "" if data is None else str(data)

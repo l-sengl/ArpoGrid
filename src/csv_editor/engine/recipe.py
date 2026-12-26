@@ -58,6 +58,8 @@ RecipeStepKind = Literal[
     "deduplicate",
     "insert_column",
     "rename_column",
+    "promote_row_to_header",
+    "demote_header_to_row",
     "duplicate_column",
     "drop_column",
     "reorder_columns",
@@ -86,6 +88,7 @@ VALID_COLUMN_TARGET_TYPES: frozenset[str] = frozenset(get_args(ColumnTargetType)
 VALID_DECIMAL_SEPARATORS: frozenset[str] = frozenset(get_args(DecimalSeparatorMode))
 VALID_UNPARSABLE_POLICIES: frozenset[str] = frozenset(get_args(UnparsableNumberPolicy))
 VALID_EXPRESSION_MODES: frozenset[str] = frozenset((*get_args(ExpressionMode), "formula"))
+VALID_SPLIT_QUOTE_CHARS: frozenset[str] = frozenset(("", '"', "'"))
 
 
 def _strict_bool(value: Any, field_name: str) -> bool:
@@ -772,8 +775,25 @@ def _validate_recipe_step(step: RecipeStep, idx: int) -> None:
             raise ValueError(
                 t("engine.recipe.err_missing_field", field=f"{prefix}.params.new_name")
             )
-        _strict_str(p["old_name"], f"{prefix}.params.old_name", allow_empty=False)
+        _strict_str(p["old_name"], f"{prefix}.params.old_name")
         _strict_str(p["new_name"], f"{prefix}.params.new_name")
+
+    elif kind == "promote_row_to_header":
+        if "row_index" in p:
+            row_idx = _strict_int(p["row_index"], f"{prefix}.params.row_index")
+            if row_idx < 0:
+                raise ValueError(
+                    t(
+                        "engine.recipe.err_invalid_field",
+                        field=f"{prefix}.params.row_index",
+                        reason="must be >= 0",
+                    )
+                )
+        if "delete_above" in p:
+            _strict_bool(p["delete_above"], f"{prefix}.params.delete_above")
+
+    elif kind == "demote_header_to_row":
+        pass
 
     elif kind == "duplicate_column":
         if "col" not in p:
@@ -839,6 +859,10 @@ def _validate_recipe_step(step: RecipeStep, idx: int) -> None:
                 )
         if "trim_whitespace" in p:
             _strict_bool(p["trim_whitespace"], f"{prefix}.params.trim_whitespace")
+        if "quote_char" in p and p["quote_char"] is not None:
+            _strict_choice(
+                p["quote_char"], VALID_SPLIT_QUOTE_CHARS, f"{prefix}.params.quote_char"
+            )
 
     elif kind == "mojibake_repair":
         if "cols" in p and p["cols"] is not None:
@@ -1290,6 +1314,19 @@ class RecipeRunner:
             cid = _resolve_col_id(cols, p["old_name"])
             engine.rename_column(cid, str(p["new_name"]))
 
+        elif kind == "promote_row_to_header":
+            row_idx = _strict_int(p.get("row_index", 0), "params.row_index")
+            del_above = _strict_bool(p.get("delete_above", False), "params.delete_above")
+            engine.promote_row_to_header(
+                row_idx,
+                delete_above=del_above,
+                cancel=cancel,
+                progress=progress,
+            )
+
+        elif kind == "demote_header_to_row":
+            engine.demote_header_to_row()
+
         elif kind == "duplicate_column":
             cid = _resolve_col_id(cols, p["col"])
             raw_idx = p.get("target_idx")
@@ -1341,6 +1378,10 @@ class RecipeRunner:
 
         elif kind == "split_text_to_columns":
             cid = _resolve_col_id(cols, p["col"])
+            raw_qc = p.get("quote_char", "")
+            qc = "" if raw_qc is None else _strict_choice(
+                raw_qc, VALID_SPLIT_QUOTE_CHARS, "params.quote_char"
+            )
             engine.split_text_to_columns(
                 col_id=cid,
                 delimiter=str(p["delimiter"]),
@@ -1350,6 +1391,7 @@ class RecipeRunner:
                 trim_whitespace=_strict_bool(
                     p.get("trim_whitespace", False), "params.trim_whitespace"
                 ),
+                quote_char=qc,
             )
 
         elif kind == "mojibake_repair":

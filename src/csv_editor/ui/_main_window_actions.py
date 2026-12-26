@@ -358,6 +358,13 @@ def build_actions_and_menus(window: MainWindow) -> None:
     window.action_sort = QAction(t("menu.actions.sort"), window)
     window.action_sort.triggered.connect(window.open_sort_dialog)
 
+    window.action_toggle_autofilter = QAction(t("menu.actions.autofilter"), window)
+    window.action_toggle_autofilter.setCheckable(True)
+    window.action_toggle_autofilter.setChecked(table_view.autofilter_enabled)
+    window.action_toggle_autofilter.setShortcut(QKeySequence("Ctrl+Shift+L"))
+    window.action_toggle_autofilter.setToolTip(t("menu.actions.autofilter_tooltip"))
+    window.action_toggle_autofilter.toggled.connect(window.toggle_autofilter)
+
     window.action_standard_filter = QAction(t("menu.actions.standard_filter"), window)
     window.action_standard_filter.setIcon(create_standard_filter_icon(window.palette()))
     window.action_standard_filter.setToolTip(t("menu.actions.standard_filter_tooltip"))
@@ -365,6 +372,24 @@ def build_actions_and_menus(window: MainWindow) -> None:
 
     window.action_reset_filters = QAction(t("menu.actions.reset_filters"), window)
     window.action_reset_filters.triggered.connect(window.reset_all_filters)
+
+    window.action_promote_row_header_delete_above = QAction(
+        t("menu.actions.promote_header_delete_above"), window
+    )
+    window.action_promote_row_header_delete_above.triggered.connect(
+        lambda: window.promote_current_row_to_header(delete_above=True)
+    )
+
+    window.action_promote_row_header = QAction(t("menu.actions.promote_header_only"), window)
+    window.action_promote_row_header.triggered.connect(
+        lambda: window.promote_current_row_to_header(delete_above=False)
+    )
+
+    window.action_demote_header_to_row = QAction(t("menu.actions.demote_header_to_row"), window)
+    window.action_demote_header_to_row.triggered.connect(window.demote_header_to_row_action)
+
+    window.action_delete_header_row = QAction(t("menu.actions.delete_header_row"), window)
+    window.action_delete_header_row.triggered.connect(window.delete_header_row_action)
 
     window.action_delete_visible_filtered = QAction(
         t("menu.actions.delete_visible_filtered"), window
@@ -467,8 +492,15 @@ def build_actions_and_menus(window: MainWindow) -> None:
 
     data_menu = menu_bar.addMenu(t("menu.data"))
     data_menu.addAction(window.action_sort)
+    data_menu.addAction(window.action_toggle_autofilter)
     data_menu.addAction(window.action_standard_filter)
     data_menu.addAction(window.action_reset_filters)
+    data_menu.addSeparator()
+    header_menu = data_menu.addMenu(t("menu.header_row"))
+    header_menu.addAction(window.action_promote_row_header_delete_above)
+    header_menu.addAction(window.action_promote_row_header)
+    header_menu.addAction(window.action_demote_header_to_row)
+    header_menu.addAction(window.action_delete_header_row)
     data_menu.addSeparator()
     data_menu.addAction(window.action_delete_visible_filtered)
     data_menu.addAction(window.action_keep_only_filtered)
@@ -601,6 +633,7 @@ def build_actions_and_menus(window: MainWindow) -> None:
             btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
     window.main_toolbar.addSeparator()
     window.main_toolbar.addAction(window.action_sort)
+    window.main_toolbar.addAction(window.action_toggle_autofilter)
     window.main_toolbar.addAction(window.action_standard_filter)
     std_flt_btn = window.main_toolbar.widgetForAction(window.action_standard_filter)
     if isinstance(std_flt_btn, QToolButton):

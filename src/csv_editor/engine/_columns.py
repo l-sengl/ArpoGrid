@@ -12,12 +12,14 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import polars as pl
 import pyarrow as pa
 
 from csv_editor.engine._arrow_utils import (
     build_pid_membership,
     drop_formulas_for_columns,
+    fetch_page_from_snapshot,
     next_default_column_name,
 )
 from csv_editor.engine.mojibake import MojibakeRepairConfig
@@ -114,6 +116,177 @@ def rename_column_op(
         label=t("engine.csv_engine.rename_col_label", old=old_name, new=new_name),
     )
     return new_snap, step
+
+
+def rename_columns_op(
+    snapshot: TableSnapshot,
+    renames: Mapping[str, str],
+) -> tuple[TableSnapshot, list[RecipeStep]] | None:
+    """Atomically rename multiple columns in O(cols) with zero disk I/O."""
+    if not renames:
+        return None
+    known_ids = {c.col_id for c in snapshot.columns}
+    for cid in renames:
+        if cid not in known_ids:
+            raise KeyError(f"Unknown column id: {cid!r}")
+
+    new_cols: list[ColumnRef] = []
+    steps: list[RecipeStep] = []
+    last_new_name = ""
+    for col in snapshot.columns:
+        if col.col_id in renames:
+            target_name = str(renames[col.col_id])
+            if target_name != col.name:
+                new_cols.append(replace(col, name=target_name))
+                last_new_name = target_name
+                steps.append(
+                    RecipeStep(
+                        kind="rename_column",
+                        params={"old_name": col.name, "new_name": target_name},
+                        label=t(
+                            "engine.csv_engine.rename_col_label",
+                            old=col.name,
+                            new=target_name,
+                        ),
+                    )
+                )
+            else:
+                new_cols.append(col)
+        else:
+            new_cols.append(col)
+
+    if not steps:
+        return None
+
+    desc = (
+        t("engine.csv_engine.rename_col_desc", name=last_new_name)
+        if len(steps) == 1
+        else t("engine.csv_engine.rename_cols_desc", count=len(steps))
+    )
+    new_snap = replace(snapshot, description=desc, columns=tuple(new_cols))
+    return new_snap, steps
+
+
+def _normalize_promoted_header_names(raw_values: list[Any], col_count: int) -> list[str]:
+    """Normalize promoted row values into non-empty, unique column header names."""
+    prefix = t("common.column_prefix")
+    cleaned: list[str] = []
+    for idx in range(col_count):
+        val = raw_values[idx] if idx < len(raw_values) else None
+        if val is None:
+            txt = ""
+        else:
+            txt = val if isinstance(val, str) else str(val)
+        txt = txt.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").strip()
+        cleaned.append(txt if txt else f"{prefix}_{idx + 1}")
+
+    used: set[str] = set()
+    unique: list[str] = []
+    for base in cleaned:
+        cand = base
+        if cand in used:
+            suffix = 2
+            while f"{base}_{suffix}" in used:
+                suffix += 1
+            cand = f"{base}_{suffix}"
+        used.add(cand)
+        unique.append(cand)
+    return unique
+
+
+def promote_row_to_header_op(
+    snapshot: TableSnapshot,
+    visual_row: int,
+    overlay: EditOverlay,
+    temp_store: TempStore,
+    delete_rows_fn: Callable[
+        [TableSnapshot, list[slice], TempStore, CancelToken | None, ProgressCallback],
+        TableSnapshot | None,
+    ],
+    *,
+    delete_above: bool = False,
+    cancel: CancelToken | None = None,
+    progress: ProgressCallback = noop_progress,
+) -> tuple[TableSnapshot, RecipeStep]:
+    """Promote `visual_row` to column headers and remove it (and optionally rows above)."""
+    if not snapshot.columns:
+        raise ValueError("Cannot promote row to header on a table without columns.")
+    if visual_row < 0 or visual_row >= snapshot.visible_rows:
+        raise IndexError(
+            f"Visual row {visual_row} out of bounds for {snapshot.visible_rows} visible rows."
+        )
+
+    page = fetch_page_from_snapshot(snapshot, overlay, temp_store, visual_row, 1)
+    raw_values = [
+        page[col.col_id][0] if page.get(col.col_id) else None for col in snapshot.columns
+    ]
+    new_names = _normalize_promoted_header_names(raw_values, len(snapshot.columns))
+    new_cols = tuple(
+        replace(col, name=new_names[i]) for i, col in enumerate(snapshot.columns)
+    )
+
+    row_slice = slice(0, visual_row + 1) if delete_above else slice(visual_row, visual_row + 1)
+    deleted_snap = delete_rows_fn(snapshot, [row_slice], temp_store, cancel, progress)
+    base_snap = deleted_snap if deleted_snap is not None else snapshot
+
+    desc = (
+        t("engine.csv_engine.promote_header_above_desc", row=visual_row + 1)
+        if delete_above
+        else t("engine.csv_engine.promote_header_desc", row=visual_row + 1)
+    )
+    final_snap = replace(base_snap, description=desc, columns=new_cols)
+    step = RecipeStep(
+        kind="promote_row_to_header",
+        params={"row_index": int(visual_row), "delete_above": bool(delete_above)},
+        label=desc,
+    )
+    return final_snap, step
+
+
+def demote_header_to_row_op(
+    snapshot: TableSnapshot,
+    cur_overlay: EditOverlay,
+    temp_store: TempStore,
+    reserve_inserted_row_ids: Callable[[int], np.ndarray],
+    insert_rows_fn: Callable[
+        [TableSnapshot, int, int, TempStore, Callable[[int], np.ndarray]],
+        TableSnapshot | None,
+    ],
+) -> tuple[TableSnapshot, EditOverlay, RecipeStep]:
+    """Insert current column headers as row 0 (synthetic row) and reset headers to generic names."""
+    if not snapshot.columns:
+        raise ValueError("Cannot demote header on a table without columns.")
+
+    reserved_pids: list[int] = []
+
+    def _capture_reserve(count: int) -> np.ndarray:
+        ids = reserve_inserted_row_ids(count)
+        reserved_pids.extend(int(x) for x in ids)
+        return ids
+
+    inserted_snap = insert_rows_fn(snapshot, 0, 1, temp_store, _capture_reserve)
+    if inserted_snap is None or not reserved_pids:
+        raise RuntimeError("Failed to insert synthetic row for demoted headers.")
+
+    new_pid = reserved_pids[0]
+    edits: dict[str, dict[int, Any]] = {
+        col.col_id: {new_pid: col.name} for col in snapshot.columns
+    }
+    new_overlay = cur_overlay.with_edits(edits)
+
+    col_prefix = t("common.column_prefix")
+    new_cols = tuple(
+        replace(col, name=f"{col_prefix}_{i + 1}")
+        for i, col in enumerate(snapshot.columns)
+    )
+    desc = t("engine.csv_engine.demote_header_desc")
+    final_snap = replace(inserted_snap, description=desc, columns=new_cols)
+    step = RecipeStep(
+        kind="demote_header_to_row",
+        params={},
+        label=desc,
+    )
+    return final_snap, new_overlay, step
 
 
 def insert_column_op(
@@ -614,19 +787,23 @@ def build_split_text_recipe_step(
     delimiter: str,
     max_splits: int,
     trim_whitespace: bool,
+    quote_char: str = "",
 ) -> RecipeStep:
     """Build a `split_text_to_columns` recipe step."""
     col_name_map = {c.col_id: c.name for c in snapshot.columns}
     src_name = col_name_map.get(col_id, col_id)
     trim_suffix = t("engine.csv_engine.split_trim_suffix") if trim_whitespace else ""
+    params: dict[str, Any] = {
+        "col": src_name,
+        "delimiter": delimiter,
+        "max_splits": max_splits,
+        "trim_whitespace": bool(trim_whitespace),
+    }
+    if quote_char:
+        params["quote_char"] = quote_char
     return RecipeStep(
         kind="split_text_to_columns",
-        params={
-            "col": src_name,
-            "delimiter": delimiter,
-            "max_splits": max_splits,
-            "trim_whitespace": bool(trim_whitespace),
-        },
+        params=params,
         label=t(
             "engine.csv_engine.split_label",
             col=src_name,

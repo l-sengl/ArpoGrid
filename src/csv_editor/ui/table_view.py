@@ -13,6 +13,7 @@ import sys
 from collections.abc import Callable, Sequence
 from typing import Any
 
+import shiboken6
 from PySide6.QtCore import (
     QEvent,
     QItemSelection,
@@ -59,8 +60,19 @@ from PySide6.QtWidgets import (
 )
 
 from csv_editor.engine.csv_engine import CsvEngine
-from csv_editor.engine.types import PAGE_SIZE, CancelToken, TableSnapshot, noop_progress
+from csv_editor.engine.types import (
+    PAGE_SIZE,
+    CancelToken,
+    TableSnapshot,
+    excel_col_name,
+    noop_progress,
+)
 from csv_editor.i18n import t
+from csv_editor.ui._header_row_bar import (
+    HEADER_ROW_HEIGHT_PX,
+    HeaderRowCornerBadge,
+    PinnedHeaderRowBar,
+)
 from csv_editor.ui.table_model import VirtualCsvTableModel
 
 # Windows-safe CSV field size limit (C long is 32-bit on 64-bit Windows).
@@ -274,6 +286,12 @@ class _FilterableHeaderView(QHeaderView):
         self.setHighlightSections(True)
         self._press_pos: QPoint | None = None
         self._press_section: int = -1
+        self._letters_only: bool = True
+
+    def set_letters_only(self, letters_only: bool) -> None:
+        if self._letters_only != letters_only:
+            self._letters_only = letters_only
+            self.viewport().update()
 
     def _filter_button_rect(self, section_rect: QRect) -> QRect:
         btn_w = min(self._BUTTON_WIDTH, max(12, section_rect.width() // 4))
@@ -302,10 +320,14 @@ class _FilterableHeaderView(QHeaderView):
         )
 
         if model is not None:
-            raw_text = model.headerData(
-                logical_index, Qt.Orientation.Horizontal, Qt.ItemDataRole.DisplayRole
-            )
-            opt.text = "" if raw_text is None else str(raw_text)
+            if self._letters_only:
+                opt.text = excel_col_name(logical_index)
+                opt.textAlignment = Qt.AlignmentFlag.AlignCenter
+            else:
+                raw_text = model.headerData(
+                    logical_index, Qt.Orientation.Horizontal, Qt.ItemDataRole.DisplayRole
+                )
+                opt.text = "" if raw_text is None else str(raw_text)
             fg_data = model.headerData(
                 logical_index, Qt.Orientation.Horizontal, Qt.ItemDataRole.ForegroundRole
             )
@@ -316,8 +338,12 @@ class _FilterableHeaderView(QHeaderView):
                 fg_brush = QBrush(fg_data)
                 opt.palette.setBrush(QPalette.ColorRole.ButtonText, fg_brush)
                 opt.palette.setBrush(QPalette.ColorRole.WindowText, fg_brush)
-            font_data = model.headerData(
-                logical_index, Qt.Orientation.Horizontal, Qt.ItemDataRole.FontRole
+            font_data = (
+                None
+                if self._letters_only
+                else model.headerData(
+                    logical_index, Qt.Orientation.Horizontal, Qt.ItemDataRole.FontRole
+                )
             )
             if isinstance(font_data, QFont):
                 opt.fontMetrics = painter.fontMetrics()
@@ -356,6 +382,17 @@ class _FilterableHeaderView(QHeaderView):
                         opt.state |= QStyle.StateFlag.State_Sunken
                     break
 
+        # Highlight column letter if that column's pinned header cell is selected
+        parent_w = self.parent()
+        if isinstance(parent_w, _FrozenOverlayTableView):
+            parent_table: SpreadsheetTableView | None = parent_w._parent_table  # noqa: SLF001
+        elif isinstance(parent_w, SpreadsheetTableView):
+            parent_table = parent_w
+        else:
+            parent_table = None
+        if parent_table is not None and parent_table.is_header_col_selected(logical_index):
+            opt.state |= QStyle.StateFlag.State_On
+
         if self.isEnabled():
             opt.state |= QStyle.StateFlag.State_Enabled
         if self.window().isActiveWindow():
@@ -364,7 +401,7 @@ class _FilterableHeaderView(QHeaderView):
         self.style().drawControl(QStyle.ControlElement.CE_Header, opt, painter, self)
         painter.restore()
 
-        if is_phantom or rect.width() < 28:
+        if self._letters_only or is_phantom or rect.width() < 28:
             return
 
         is_filtered = (
@@ -397,7 +434,7 @@ class _FilterableHeaderView(QHeaderView):
             self._press_section = sec
             model = self.model()
             is_phantom = isinstance(model, VirtualCsvTableModel) and model.is_phantom_col(sec)
-            if sec >= 0 and not is_phantom:
+            if not self._letters_only and sec >= 0 and not is_phantom:
                 sec_rect = QRect(
                     self.sectionViewportPosition(sec),
                     0,
@@ -481,7 +518,24 @@ class _FrozenOverlayTableView(QTableView):
     def __init__(self, parent_table: SpreadsheetTableView) -> None:
         super().__init__(parent_table)
         self._parent_table = parent_table
+        self._in_update_geometries: bool = False
         self.viewport().setMouseTracking(True)
+
+    def updateGeometries(self) -> None:  # noqa: N802
+        if self._in_update_geometries or not shiboken6.isValid(self):
+            return
+        self._in_update_geometries = True
+        try:
+            super().updateGeometries()
+            hh = self.horizontalHeader()
+            hh_h = hh.height() if (hh is not None and hh.isVisible()) else 0
+            self.setViewportMargins(0, hh_h + HEADER_ROW_HEIGHT_PX, 0, 0)
+            bar = getattr(self._parent_table, "_frozen_header_row_bar", None)
+            if bar is not None and shiboken6.isValid(bar):
+                bar.setGeometry(0, hh_h, self.width(), HEADER_ROW_HEIGHT_PX)
+                bar.raise_()
+        finally:
+            self._in_update_geometries = False
 
     def selectionChanged(  # noqa: N802
         self, selected: QItemSelection, deselected: QItemSelection
@@ -516,6 +570,7 @@ class _FrozenOverlayTableView(QTableView):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         self._parent_table._nav_anchor = None  # noqa: SLF001
+        self._parent_table.clear_header_focus()
         if event.button() == Qt.MouseButton.LeftButton:
             pos = event.position().toPoint()
             handle = self._parent_table.frozen_fill_handle_rect().adjusted(-3, -3, 3, 3)
@@ -585,6 +640,9 @@ class SpreadsheetTableView(QTableView):
     collapse_overlong_requested = Signal(int, int)
     merge_newline_row_requested = Signal(int, int)
     current_cell_changed = Signal(int, int)
+    header_cell_changed = Signal(int)
+    header_renamed = Signal()
+    autofilter_toggled = Signal(bool)
 
     _FILL_HANDLE_SIZE: int = 6
 
@@ -612,6 +670,13 @@ class SpreadsheetTableView(QTableView):
         self._last_delete_cell_dir: str = "up"
         self._last_main_handle_rect: QRect = QRect()
         self._last_frozen_handle_rect: QRect = QRect()
+        self._autofilter_enabled: bool = True
+        self._has_header_mode: bool = True
+        self._header_focus_col: int = -1
+        self._header_sel_anchor: int = -1
+        self._header_sel_range: tuple[int, int] | None = None
+        self._in_update_geometries: bool = False
+        self._suppress_clear_header_on_current: bool = False
 
         # Custom horizontal header with clickable Autofilter buttons + click-to-sort
         self._main_header = _FilterableHeaderView(self)
@@ -656,6 +721,37 @@ class SpreadsheetTableView(QTableView):
         # Frozen-column overlay view (standard Qt frozen-column pattern)
         self._frozen_view = _FrozenOverlayTableView(self)
         self._configure_frozen_view()
+
+        # Pinned, editable header row bar directly below the A/B/C letter header
+        self._header_row_corner = HeaderRowCornerBadge(self)
+        self._header_row_corner.clicked.connect(self.select_entire_header_row)
+        self._header_row_corner.context_menu_requested.connect(self._show_header_row_corner_menu)
+
+        self._header_row_bar = PinnedHeaderRowBar(
+            self, self._main_header, is_frozen=False, parent=self
+        )
+        self._header_row_bar.filter_clicked.connect(self.filter_requested)
+        self._header_row_bar.cell_clicked.connect(self._on_header_cell_clicked)
+        self._header_row_bar.cell_double_clicked.connect(self._on_header_cell_double_clicked)
+        self._header_row_bar.context_menu_requested.connect(self._show_column_header_menu)
+        self._header_row_bar.edit_committed.connect(self._on_header_edit_committed)
+        self._header_row_bar.edit_cancelled.connect(self._on_header_edit_cancelled)
+        self._header_row_bar.stackUnder(self._frozen_view)
+
+        self._frozen_header_row_bar = PinnedHeaderRowBar(
+            self, self._frozen_header, is_frozen=True, parent=self._frozen_view
+        )
+        self._frozen_header_row_bar.filter_clicked.connect(self.filter_requested)
+        self._frozen_header_row_bar.cell_clicked.connect(self._on_header_cell_clicked)
+        self._frozen_header_row_bar.cell_double_clicked.connect(
+            self._on_header_cell_double_clicked
+        )
+        self._frozen_header_row_bar.context_menu_requested.connect(self._show_column_header_menu)
+        self._frozen_header_row_bar.edit_committed.connect(self._on_header_edit_committed)
+        self._frozen_header_row_bar.edit_cancelled.connect(self._on_header_edit_cancelled)
+        self._frozen_header_row_bar.raise_()
+
+        self.horizontalScrollBar().valueChanged.connect(self._on_horizontal_scroll_changed)
 
     # ------------------------------------------------------------------
     # Configuration & Properties
@@ -716,6 +812,305 @@ class SpreadsheetTableView(QTableView):
     @property
     def frozen_view(self) -> QTableView:
         return self._frozen_view
+
+    @property
+    def header_row_bar(self) -> PinnedHeaderRowBar:
+        return self._header_row_bar
+
+    @property
+    def frozen_header_row_bar(self) -> PinnedHeaderRowBar:
+        return self._frozen_header_row_bar
+
+    @property
+    def header_row_corner(self) -> HeaderRowCornerBadge:
+        return self._header_row_corner
+
+    @property
+    def autofilter_enabled(self) -> bool:
+        return self._autofilter_enabled
+
+    def set_autofilter_enabled(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        if self._autofilter_enabled == flag:
+            return
+        self._autofilter_enabled = flag
+        self._update_header_bars()
+        self.autofilter_toggled.emit(flag)
+
+    @property
+    def has_header_mode(self) -> bool:
+        return self._has_header_mode
+
+    def set_has_header_mode(self, has_header: bool) -> None:
+        flag = bool(has_header)
+        if self._has_header_mode != flag:
+            self._has_header_mode = flag
+            self._update_header_bars()
+
+    @property
+    def header_focus_col(self) -> int:
+        return self._header_focus_col
+
+    def is_header_focused(self) -> bool:
+        return self._header_focus_col >= 0
+
+    def header_selection_range(self) -> tuple[int, int] | None:
+        return self._header_sel_range
+
+    def is_header_col_selected(self, col_idx: int) -> bool:
+        if self._header_sel_range is not None:
+            left, right = self._header_sel_range
+            return left <= col_idx <= right
+        return self._header_focus_col >= 0 and self._header_focus_col == col_idx
+
+    def _update_header_bars(self) -> None:
+        self._header_row_bar.update()
+        self._frozen_header_row_bar.update()
+        self._header_row_corner.update()
+        self._main_header.viewport().update()
+        self._frozen_header.viewport().update()
+
+    def _cancel_active_header_editors(self) -> None:
+        if self._header_row_bar.is_editing:
+            self._header_row_bar.cancel_edit()
+        if self._frozen_header_row_bar.is_editing:
+            self._frozen_header_row_bar.cancel_edit()
+
+    def _commit_active_header_editors(self) -> None:
+        if self._header_row_bar.is_editing:
+            self._header_row_bar.commit_edit("stay")
+        if self._frozen_header_row_bar.is_editing:
+            self._frozen_header_row_bar.commit_edit("stay")
+
+    def _ensure_header_col_visible(self, col_idx: int) -> None:
+        model = self.model()
+        if model is None or col_idx < 0 or col_idx >= model.columnCount():
+            return
+        if col_idx < self._frozen_column_count and self._frozen_view.isVisible():
+            return
+        if model.rowCount() > 0:
+            cur = self.currentIndex()
+            vis_row = cur.row() if cur.isValid() else 0
+            super().scrollTo(model.index(vis_row, col_idx))
+
+    def focus_header_cell(
+        self,
+        col_idx: int,
+        *,
+        extend_selection: bool = False,
+        keep_data_selection: bool = False,
+    ) -> bool:
+        """Focus a cell in the pinned header row (updating selection and FormulaBar)."""
+        data_cols = self._data_col_count()
+        if data_cols <= 0 or not (0 <= col_idx < data_cols):
+            return False
+        if self.isColumnHidden(col_idx):
+            return False
+
+        self._commit_active_header_editors()
+        if extend_selection and self._header_sel_anchor >= 0:
+            left = min(self._header_sel_anchor, col_idx)
+            right = max(self._header_sel_anchor, col_idx)
+            self._header_sel_range = (left, right)
+        elif not keep_data_selection:
+            self._header_sel_anchor = col_idx
+            self._header_sel_range = (col_idx, col_idx)
+        else:
+            bounds = self._selection_bounds()
+            if bounds is not None:
+                left = min(bounds[2], data_cols - 1)
+                right = min(bounds[3], data_cols - 1)
+                self._header_sel_anchor = left
+                self._header_sel_range = (left, right)
+            else:
+                self._header_sel_anchor = col_idx
+                self._header_sel_range = (col_idx, col_idx)
+
+        self._header_focus_col = col_idx
+        if not keep_data_selection:
+            sel_model = self.selectionModel()
+            if sel_model is not None:
+                sel_model.clearSelection()
+
+        self._ensure_header_col_visible(col_idx)
+        self.setFocus(Qt.FocusReason.OtherFocusReason)
+        self._update_header_bars()
+        self.header_cell_changed.emit(col_idx)
+        return True
+
+    def clear_header_focus(self, *, emit_signal: bool = True) -> None:
+        """Exit pinned header-row focus/selection when focus returns to data cells."""
+        had_state = (
+            self._header_focus_col >= 0
+            or self._header_sel_range is not None
+            or self._header_row_bar.is_editing
+            or self._frozen_header_row_bar.is_editing
+        )
+        if not had_state:
+            return
+        self._commit_active_header_editors()
+        self._header_focus_col = -1
+        self._header_sel_anchor = -1
+        self._header_sel_range = None
+        self._update_header_bars()
+        if emit_signal:
+            self.header_cell_changed.emit(-1)
+
+    def select_entire_header_row(self) -> None:
+        """Select all real columns in the pinned header row."""
+        data_cols = self._data_col_count()
+        if data_cols <= 0:
+            return
+        first_vis = next((c for c in range(data_cols) if not self.isColumnHidden(c)), -1)
+        last_vis = next(
+            (c for c in range(data_cols - 1, -1, -1) if not self.isColumnHidden(c)), -1
+        )
+        if first_vis < 0 or last_vis < 0:
+            return
+        self._commit_active_header_editors()
+        sel_model = self.selectionModel()
+        if sel_model is not None:
+            sel_model.clearSelection()
+        self._header_focus_col = first_vis
+        self._header_sel_anchor = first_vis
+        self._header_sel_range = (first_vis, last_vis)
+        self.setFocus(Qt.FocusReason.OtherFocusReason)
+        self._update_header_bars()
+        self.header_cell_changed.emit(first_vis)
+
+    def _bar_for_col(self, col_idx: int) -> PinnedHeaderRowBar:
+        if (
+            self._frozen_column_count > 0
+            and self._frozen_view.isVisible()
+            and col_idx < self._frozen_column_count
+        ):
+            return self._frozen_header_row_bar
+        return self._header_row_bar
+
+    def start_header_edit(
+        self, col_idx: int | None = None, initial_text: str | None = None
+    ) -> bool:
+        """Open inline header editing for `col_idx` (or the focused header cell)."""
+        if self._is_read_only():
+            return False
+        target_col = self._header_focus_col if col_idx is None else col_idx
+        data_cols = self._data_col_count()
+        if not (0 <= target_col < data_cols) or self.isColumnHidden(target_col):
+            return False
+        if self._header_focus_col != target_col:
+            self.focus_header_cell(target_col)
+        self._ensure_header_col_visible(target_col)
+        bar = self._bar_for_col(target_col)
+        return bar.start_edit(target_col, initial_text=initial_text)
+
+    def commit_header_rename(self, col_idx: int, new_name: str) -> bool:
+        """Atomically rename column `col_idx` and emit `header_renamed` when changed."""
+        vmodel = self._get_virtual_model()
+        if vmodel is None or self._is_read_only():
+            return False
+        changed = vmodel.rename_column(col_idx, new_name)
+        if changed:
+            self._has_header_mode = True
+            self._update_header_bars()
+            self.header_renamed.emit()
+            if self._header_focus_col == col_idx:
+                self.header_cell_changed.emit(col_idx)
+        return changed
+
+    def clear_selected_header_cells(self) -> bool:
+        """Clear selected header cell names to `""` in a single atomic undo step."""
+        vmodel = self._get_virtual_model()
+        if vmodel is None or vmodel.snapshot is None or self._is_read_only():
+            return False
+        if self._header_sel_range is not None:
+            left, right = self._header_sel_range
+        elif self._header_focus_col >= 0:
+            left = right = self._header_focus_col
+        else:
+            return False
+        data_cols = vmodel.data_col_count
+        renames = {
+            c: ""
+            for c in range(max(0, left), min(data_cols, right + 1))
+            if not self.isColumnHidden(c)
+        }
+        if not renames:
+            return False
+        changed = vmodel.rename_columns(renames)
+        if changed:
+            self._has_header_mode = True
+            self._update_header_bars()
+            self.header_renamed.emit()
+            if self._header_focus_col >= 0:
+                self.header_cell_changed.emit(self._header_focus_col)
+        return changed
+
+    def _on_header_cell_clicked(self, col_idx: int, modifiers: object) -> None:
+        data_cols = self._data_col_count()
+        if not (0 <= col_idx < data_cols):
+            return
+        extend = isinstance(modifiers, Qt.KeyboardModifier) and bool(
+            modifiers & Qt.KeyboardModifier.ShiftModifier
+        )
+        self.focus_header_cell(col_idx, extend_selection=extend)
+
+    def _on_header_cell_double_clicked(self, col_idx: int) -> None:
+        self.start_header_edit(col_idx)
+
+    def _on_header_edit_committed(self, col_idx: int, new_text: str, nav_action: str) -> None:
+        self.commit_header_rename(col_idx, new_text)
+        data_cols = self._data_col_count()
+        if nav_action == "down":
+            self._exit_header_to_data(0, col_idx)
+        elif nav_action == "right":
+            nxt = self._next_visible_real_column(col_idx, 1)
+            self.focus_header_cell(nxt)
+        elif nav_action == "left":
+            prv = self._next_visible_real_column(col_idx, -1)
+            self.focus_header_cell(prv)
+        elif 0 <= col_idx < data_cols and self._header_focus_col == col_idx:
+            self._update_header_bars()
+            self.header_cell_changed.emit(col_idx)
+
+    def _on_header_edit_cancelled(self, col_idx: int) -> None:
+        if self._header_focus_col == col_idx:
+            self.setFocus(Qt.FocusReason.OtherFocusReason)
+            self._update_header_bars()
+
+    def _next_visible_real_column(self, start_col: int, step: int) -> int:
+        data_cols = self._data_col_count()
+        if data_cols <= 0:
+            return start_col
+        col = start_col + step
+        while 0 <= col < data_cols:
+            if not self.isColumnHidden(col):
+                return col
+            col += step
+        return max(0, min(data_cols - 1, start_col))
+
+    def _exit_header_to_data(self, target_row: int, target_col: int) -> None:
+        model = self.model()
+        if model is None or model.rowCount() <= 0 or model.columnCount() <= 0:
+            return
+        row = max(0, min(model.rowCount() - 1, target_row))
+        col = max(0, min(model.columnCount() - 1, target_col))
+        self.clear_header_focus(emit_signal=False)
+        idx = model.index(row, col)
+        self._nav_anchor = None
+        self.setCurrentIndex(idx)
+        self.scrollTo(idx)
+        self.setFocus(Qt.FocusReason.OtherFocusReason)
+        self.current_cell_changed.emit(row, col)
+
+    def _on_horizontal_scroll_changed(self, _value: int) -> None:
+        self._header_row_bar.update()
+        self._header_row_bar.sync_editor_geometry()
+
+    def _on_header_data_changed(self, orientation: Qt.Orientation, _first: int, _last: int) -> None:
+        if orientation == Qt.Orientation.Horizontal:
+            self._update_header_bars()
+            if self._header_focus_col >= 0:
+                self.header_cell_changed.emit(self._header_focus_col)
 
     @property
     def frozen_column_count(self) -> int:
@@ -792,6 +1187,7 @@ class SpreadsheetTableView(QTableView):
             model.modelReset.connect(self._on_model_structure_changed)
             model.columnsInserted.connect(self._on_model_structure_changed)
             model.columnsRemoved.connect(self._on_model_structure_changed)
+            model.headerDataChanged.connect(self._on_header_data_changed)
         self._on_model_structure_changed()
 
     def _update_fill_handle_region(self) -> None:
@@ -827,6 +1223,8 @@ class SpreadsheetTableView(QTableView):
 
     def _on_current_changed(self, current: QModelIndex, _previous: QModelIndex) -> None:
         self._update_fill_handle_region()
+        if not self._suppress_clear_header_on_current and self._header_focus_col >= 0:
+            self.clear_header_focus(emit_signal=False)
         if current.isValid():
             self.current_cell_changed.emit(current.row(), current.column())
 
@@ -957,6 +1355,7 @@ class SpreadsheetTableView(QTableView):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         self._nav_anchor = None
+        self.clear_header_focus()
         if event.button() == Qt.MouseButton.LeftButton:
             pos = event.position().toPoint()
             handle = self.fill_handle_rect().adjusted(-3, -3, 3, 3)
@@ -1178,6 +1577,14 @@ class SpreadsheetTableView(QTableView):
             self._hidden_columns = {c for c in self._hidden_columns if 0 <= c < data_cols}
         if self._frozen_column_count > data_cols:
             self._frozen_column_count = data_cols
+        if self._header_focus_col >= data_cols:
+            self._header_focus_col = data_cols - 1 if data_cols > 0 else -1
+            self._header_sel_anchor = self._header_focus_col
+            self._header_sel_range = (
+                (self._header_focus_col, self._header_focus_col)
+                if self._header_focus_col >= 0
+                else None
+            )
         # Disable expensive per-row selection highlight scanning in vertical header on wide tables
         self._fast_vheader.setHighlightSections(data_cols <= 64)
         self._fast_vheader.updateGeometry()
@@ -1185,8 +1592,48 @@ class SpreadsheetTableView(QTableView):
         self._fast_vheader.viewport().update()
         self._sync_frozen_columns()
         self._sync_model_viewport_window()
-        self._main_header.viewport().update()
-        self._frozen_header.viewport().update()
+        self._update_header_bars()
+
+    def updateGeometries(self) -> None:  # noqa: N802
+        if self._in_update_geometries or not shiboken6.isValid(self):
+            return
+        bar = getattr(self, "_header_row_bar", None)
+        corner = getattr(self, "_header_row_corner", None)
+        if (
+            bar is None
+            or corner is None
+            or not shiboken6.isValid(bar)
+            or not shiboken6.isValid(corner)
+        ):
+            super().updateGeometries()
+            return
+        self._in_update_geometries = True
+        try:
+            super().updateGeometries()
+            fw = self.frameWidth()
+            vh = self.verticalHeader()
+            hh = self.horizontalHeader()
+            vh_w = vh.width() if (vh is not None and vh.isVisible()) else 0
+            hh_h = hh.height() if (hh is not None and hh.isVisible()) else 0
+            self.setViewportMargins(vh_w, hh_h + HEADER_ROW_HEIGHT_PX, 0, 0)
+            vp_geo = self.viewport().geometry()
+            if vh is not None and vh.isVisible():
+                vh.setGeometry(fw, fw + hh_h + HEADER_ROW_HEIGHT_PX, vh_w, vp_geo.height())
+                corner.setGeometry(fw, fw + hh_h, vh_w, HEADER_ROW_HEIGHT_PX)
+                corner.show()
+                corner.raise_()
+            else:
+                corner.hide()
+            bar.setGeometry(fw + vh_w, fw + hh_h, vp_geo.width(), HEADER_ROW_HEIGHT_PX)
+            bar.show()
+            if shiboken6.isValid(self._frozen_view) and self._frozen_view.isVisible():
+                bar.stackUnder(self._frozen_view)
+            else:
+                bar.raise_()
+            bar.sync_editor_geometry()
+            self.update_frozen_table_geometry()
+        finally:
+            self._in_update_geometries = False
 
     def _sync_model_viewport_window(self) -> None:
         """Report visible row & column ranges (+ frozen cols) to VirtualCsvTableModel."""
@@ -1284,8 +1731,19 @@ class SpreadsheetTableView(QTableView):
 
         x = self.verticalHeader().width() + self.frameWidth()
         y = self.frameWidth()
-        h = self.viewport().height() + self.horizontalHeader().height()
+        h = self.viewport().height() + self.horizontalHeader().height() + HEADER_ROW_HEIGHT_PX
         self._frozen_view.setGeometry(x, y, frozen_width, h)
+        self._frozen_view.updateGeometries()
+        self._frozen_header_row_bar.setGeometry(
+            0,
+            self._frozen_view.horizontalHeader().height(),
+            frozen_width,
+            HEADER_ROW_HEIGHT_PX,
+        )
+        self._frozen_header_row_bar.show()
+        self._frozen_header_row_bar.raise_()
+        self._frozen_header_row_bar.sync_editor_geometry()
+        self._frozen_header_row_bar.update()
 
     def _sync_frozen_vscroll(self, value: int) -> None:
         if self._syncing_scroll:
@@ -1306,6 +1764,8 @@ class SpreadsheetTableView(QTableView):
             self._syncing_scroll = False
 
     def _on_main_section_resized(self, logical_index: int, _old_size: int, new_size: int) -> None:
+        self._header_row_bar.update()
+        self._header_row_bar.sync_editor_geometry()
         if self._syncing_resize or logical_index >= self._frozen_column_count:
             return
         self._syncing_resize = True
@@ -1316,12 +1776,16 @@ class SpreadsheetTableView(QTableView):
             self._syncing_resize = False
 
     def _on_frozen_section_resized(self, logical_index: int, _old_size: int, new_size: int) -> None:
+        self._frozen_header_row_bar.update()
+        self._frozen_header_row_bar.sync_editor_geometry()
         if self._syncing_resize or logical_index >= self._frozen_column_count:
             return
         self._syncing_resize = True
         try:
             self.setColumnWidth(logical_index, new_size)
             self.update_frozen_table_geometry()
+            self._header_row_bar.update()
+            self._header_row_bar.sync_editor_geometry()
         finally:
             self._syncing_resize = False
 
@@ -1340,6 +1804,9 @@ class SpreadsheetTableView(QTableView):
 
     def scrollContentsBy(self, dx: int, dy: int) -> None:  # noqa: N802
         super().scrollContentsBy(dx, dy)
+        if dx != 0:
+            self._header_row_bar.update()
+            self._header_row_bar.sync_editor_geometry()
         if dx != 0 or dy != 0:
             self._sync_model_viewport_window()
 
@@ -1765,7 +2232,154 @@ class SpreadsheetTableView(QTableView):
 
         self.scrollTo(target)
 
+    def _handle_header_key_press(self, event: QKeyEvent) -> bool:
+        """Handle keyboard navigation, editing, and clipboard while pinned header has focus."""
+        if not self.is_header_focused():
+            return False
+
+        if event.matches(QKeySequence.StandardKey.Copy):
+            self.copy_selection()
+            event.accept()
+            return True
+        if event.matches(QKeySequence.StandardKey.Cut):
+            self.cut_selection()
+            event.accept()
+            return True
+        if event.matches(QKeySequence.StandardKey.Paste):
+            self.paste_from_clipboard()
+            event.accept()
+            return True
+
+        key = event.key()
+        mods = event.modifiers()
+        has_ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+        has_shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+        has_alt = bool(mods & Qt.KeyboardModifier.AltModifier)
+        col = self._header_focus_col
+        data_cols = self._data_col_count()
+
+        if key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+            self.clear_selected_header_cells()
+            event.accept()
+            return True
+
+        if key == Qt.Key.Key_F2:
+            self.start_header_edit(col)
+            event.accept()
+            return True
+
+        if key == Qt.Key.Key_Escape:
+            self._cancel_active_header_editors()
+            event.accept()
+            return True
+
+        if has_alt and not has_ctrl and key == Qt.Key.Key_Down:
+            if 0 <= col < data_cols:
+                self.filter_requested.emit(col)
+            event.accept()
+            return True
+
+        if key == Qt.Key.Key_Tab:
+            self.focus_header_cell(self._next_visible_real_column(col, 1))
+            event.accept()
+            return True
+
+        if key == Qt.Key.Key_Backtab:
+            self.focus_header_cell(self._next_visible_real_column(col, -1))
+            event.accept()
+            return True
+
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if not has_shift:
+                self._exit_header_to_data(0, col)
+            event.accept()
+            return True
+
+        if key == Qt.Key.Key_Down:
+            if has_shift:
+                model = self.model()
+                sel_model = self.selectionModel()
+                if model is not None and sel_model is not None and model.rowCount() > 0:
+                    left, right = self._header_sel_range or (col, col)
+                    self._suppress_clear_header_on_current = True
+                    try:
+                        sel_model.select(
+                            QItemSelection(model.index(0, left), model.index(0, right)),
+                            QItemSelectionModel.SelectionFlag.ClearAndSelect,
+                        )
+                        self.setCurrentIndex(model.index(0, col))
+                    finally:
+                        self._suppress_clear_header_on_current = False
+                    self._header_focus_col = -1
+                    self._update_header_bars()
+                    self.current_cell_changed.emit(0, col)
+            else:
+                self._exit_header_to_data(0, col)
+            event.accept()
+            return True
+
+        if key == Qt.Key.Key_Up:
+            event.accept()
+            return True
+
+        if key == Qt.Key.Key_Left:
+            if has_ctrl:
+                first_col = next((c for c in range(data_cols) if not self.isColumnHidden(c)), col)
+                self.focus_header_cell(first_col, extend_selection=has_shift)
+            else:
+                self.focus_header_cell(
+                    self._next_visible_real_column(col, -1), extend_selection=has_shift
+                )
+            event.accept()
+            return True
+
+        if key == Qt.Key.Key_Right:
+            if has_ctrl:
+                last_col = next(
+                    (c for c in range(data_cols - 1, -1, -1) if not self.isColumnHidden(c)), col
+                )
+                self.focus_header_cell(last_col, extend_selection=has_shift)
+            else:
+                self.focus_header_cell(
+                    self._next_visible_real_column(col, 1), extend_selection=has_shift
+                )
+            event.accept()
+            return True
+
+        if key == Qt.Key.Key_Home:
+            first_col = next((c for c in range(data_cols) if not self.isColumnHidden(c)), col)
+            self.focus_header_cell(first_col, extend_selection=has_shift)
+            event.accept()
+            return True
+
+        if key == Qt.Key.Key_End:
+            last_col = next(
+                (c for c in range(data_cols - 1, -1, -1) if not self.isColumnHidden(c)), col
+            )
+            self.focus_header_cell(last_col, extend_selection=has_shift)
+            event.accept()
+            return True
+
+        # Direct typing starts inline header edit prefilled with typed character(s)
+        txt = event.text()
+        if (
+            txt
+            and not has_ctrl
+            and not has_alt
+            and not (mods & Qt.KeyboardModifier.MetaModifier)
+            and txt.isprintable()
+        ):
+            self.start_header_edit(col, initial_text=txt)
+            event.accept()
+            return True
+
+        return False
+
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        if self.is_header_focused():
+            if self._handle_header_key_press(event):
+                return
+
         if event.matches(QKeySequence.StandardKey.Copy):
             self.copy_selection()
             event.accept()
@@ -1780,6 +2394,7 @@ class SpreadsheetTableView(QTableView):
             return
         if event.matches(QKeySequence.StandardKey.SelectAll):
             self._nav_anchor = None
+            self.clear_header_focus(emit_signal=False)
             self.selectAll()
             event.accept()
             return
@@ -1878,6 +2493,11 @@ class SpreadsheetTableView(QTableView):
                     Qt.Key.Key_Right: (0, 1),
                 }
                 if key in arrow_dirs:
+                    if not has_ctrl and not has_alt and key == Qt.Key.Key_Up and cur_row == 0:
+                        if 0 <= cur_col < self._data_col_count():
+                            self.focus_header_cell(cur_col, keep_data_selection=has_shift)
+                            event.accept()
+                            return
                     if has_ctrl:
                         dr, dc = arrow_dirs[key]
                         engine_bg = self._get_engine()
@@ -1991,6 +2611,8 @@ class SpreadsheetTableView(QTableView):
                         return
                     if not has_shift:
                         self._nav_anchor = None
+                        if self._header_sel_range is not None:
+                            self.clear_header_focus(emit_signal=False)
 
                 if key == Qt.Key.Key_Home:
                     target_row = 0 if has_ctrl else cur_row
@@ -2151,12 +2773,19 @@ class SpreadsheetTableView(QTableView):
         message: str,
         estimated_cells: int,
         fn: Callable[[CancelToken, Callable[[int, str], None]], TableSnapshot],
+        *,
+        on_applied: Callable[[], None] | None = None,
     ) -> None:
+        def _finish(snap: TableSnapshot) -> None:
+            self._apply_snapshot_to_model(snap)
+            if on_applied is not None:
+                on_applied()
+
         if self._task_runner is not None and estimated_cells >= ASYNC_CELL_THRESHOLD:
-            self._task_runner(title, message, fn, self._apply_snapshot_to_model)
+            self._task_runner(title, message, fn, _finish)
         else:
             snap = fn(CancelToken(), noop_progress)
-            self._apply_snapshot_to_model(snap)
+            _finish(snap)
 
     # ------------------------------------------------------------------
     # Multi-Cell Clear & Fill (Delete / Backspace / Ctrl+Enter)
@@ -2312,26 +2941,40 @@ class SpreadsheetTableView(QTableView):
         *,
         on_copied: Callable[[TableSnapshot], None] | None = None,
     ) -> bool:
-        """Copy selected cells as RFC-4180 TSV and invoke `on_copied(snap)` after completion."""
+        """Copy selected cells (and/or pinned header cells) as RFC-4180 TSV to clipboard."""
         engine = self._get_engine()
         model = self._get_virtual_model()
         if engine is None or model is None or model.snapshot is None:
             return False
 
-        ranges = self._selected_ranges()
-        if not ranges:
-            return False
-
-        top = min(r.top() for r in ranges)
-        bottom = max(r.bottom() for r in ranges)
-        left = min(r.left() for r in ranges)
-        right = max(r.right() for r in ranges)
-
         snap = model.snapshot
-        top = max(0, top)
-        bottom = min(snap.visible_rows - 1, bottom)
-        if bottom < top:
+        ranges = self._selected_ranges()
+        header_range = self._header_sel_range
+        include_header_row = header_range is not None
+
+        has_data_rows = False
+        top = 0
+        bottom = -1
+        if ranges:
+            raw_top = max(0, min(r.top() for r in ranges))
+            raw_bottom = min(snap.visible_rows - 1, max(r.bottom() for r in ranges))
+            if raw_bottom >= raw_top:
+                has_data_rows = True
+                top = raw_top
+                bottom = raw_bottom
+
+        if not has_data_rows and not include_header_row:
             return False
+
+        if has_data_rows and include_header_row and header_range is not None:
+            left = min(min(r.left() for r in ranges), header_range[0])
+            right = max(max(r.right() for r in ranges), header_range[1])
+        elif has_data_rows:
+            left = min(r.left() for r in ranges)
+            right = max(r.right() for r in ranges)
+        else:
+            assert header_range is not None
+            left, right = header_range
 
         col_indices = [
             c
@@ -2341,8 +2984,25 @@ class SpreadsheetTableView(QTableView):
         if not col_indices:
             return False
 
+        if not has_data_rows:
+            buf = io.StringIO(newline="")
+            writer = csv.writer(
+                buf,
+                delimiter="\t",
+                quotechar='"',
+                quoting=csv.QUOTE_MINIMAL,
+                lineterminator="\n",
+            )
+            writer.writerow([snap.columns[c].name for c in col_indices])
+            clipboard = QApplication.clipboard()
+            if clipboard is not None:
+                clipboard.setText(buf.getvalue())
+            if on_copied is not None:
+                on_copied(snap)
+            return True
+
         row_count = bottom - top + 1
-        est_cells = row_count * len(col_indices)
+        est_cells = (row_count + (1 if include_header_row else 0)) * len(col_indices)
         max_copy_cells = 2_000_000
         if est_cells > max_copy_cells:
             QMessageBox.warning(
@@ -2364,6 +3024,7 @@ class SpreadsheetTableView(QTableView):
                 return False
 
         col_ids = [snap.columns[c].col_id for c in col_indices]
+        header_vals = [snap.columns[c].name for c in col_indices] if include_header_row else None
 
         def _build_tsv(
             cancel: CancelToken | None = None,
@@ -2377,6 +3038,8 @@ class SpreadsheetTableView(QTableView):
                 quoting=csv.QUOTE_MINIMAL,
                 lineterminator="\n",
             )
+            if header_vals is not None:
+                writer.writerow(header_vals)
             chunk_size = 8_192
             cur_row = top
             written = 0
@@ -2431,18 +3094,24 @@ class SpreadsheetTableView(QTableView):
         if self._is_read_only():
             return False
 
+        had_header_sel = self._header_sel_range is not None
+        had_data_sel = bool(self._selected_ranges())
+
         def _clear_if_unchanged(copied_snap: TableSnapshot) -> None:
             if self._is_read_only():
                 return
             cur_model = self._get_virtual_model()
             if cur_model is None or cur_model.snapshot is not copied_snap:
                 return
-            self.clear_selection()
+            if had_header_sel:
+                self.clear_selected_header_cells()
+            if had_data_sel:
+                self.clear_selection()
 
         return self._copy_selection_impl(on_copied=_clear_if_unchanged)
 
     def paste_from_clipboard(self) -> bool:
-        """Paste RFC-4180 TSV text from clipboard starting at the current cell."""
+        """Paste RFC-4180 TSV text from clipboard starting at the current cell or header cell."""
         if self._is_read_only():
             return False
         clipboard = QApplication.clipboard()
@@ -2452,7 +3121,7 @@ class SpreadsheetTableView(QTableView):
         return self.paste_tsv(tsv_text)
 
     def paste_tsv(self, tsv_text: str) -> bool:
-        """Paste RFC-4180 TSV text at the current index (auto-growing rows past EOF)."""
+        """Paste RFC-4180 TSV text at the current index (or pinned header cell)."""
         if self._is_read_only():
             return False
         engine = self._get_engine()
@@ -2460,10 +3129,66 @@ class SpreadsheetTableView(QTableView):
         if engine is None or model is None or model.snapshot is None or not tsv_text:
             return False
 
+        snap = model.snapshot
+        if self.is_header_focused():
+            csv.field_size_limit(min(sys.maxsize, 2_147_483_647))
+            parsed_rows = list(csv.reader(io.StringIO(tsv_text, newline=""), delimiter="\t"))
+            if not parsed_rows:
+                return False
+            start_col = self._header_focus_col
+            visible_cols = [
+                c for c in range(start_col, len(snap.columns)) if not self.isColumnHidden(c)
+            ]
+            renames: dict[int, str] = {}
+            for offset, val in enumerate(parsed_rows[0]):
+                if offset < len(visible_cols):
+                    renames[visible_cols[offset]] = val
+            if renames and model.rename_columns(renames):
+                self._has_header_mode = True
+                self._update_header_bars()
+                self.header_renamed.emit()
+                self.header_cell_changed.emit(self._header_focus_col)
+            if len(parsed_rows) > 1:
+                data_buf = io.StringIO(newline="")
+                writer = csv.writer(
+                    data_buf,
+                    delimiter="\t",
+                    quotechar='"',
+                    quoting=csv.QUOTE_MINIMAL,
+                    lineterminator="\n",
+                )
+                writer.writerows(parsed_rows[1:])
+                data_tsv = data_buf.getvalue()
+                if data_tsv:
+                    cur_snap = model.snapshot
+                    vis_targets = (
+                        [
+                            c
+                            for c in range(start_col, len(cur_snap.columns))
+                            if not self.isColumnHidden(c)
+                        ]
+                        if cur_snap is not None
+                        else []
+                    )
+                    est_cells = data_tsv.count("\t") + data_tsv.count("\n") + 1
+                    self._execute_engine_op(
+                        title=t("table.paste_tsv_title"),
+                        message=t("table.paste_tsv_msg"),
+                        estimated_cells=est_cells,
+                        fn=lambda cancel, progress: engine.paste_tsv_block(
+                            0,
+                            start_col,
+                            data_tsv,
+                            cancel=cancel,
+                            progress=progress,
+                            target_col_indices=vis_targets if self._hidden_columns else None,
+                        ),
+                    )
+            return True
+
         cur = self.currentIndex()
         start_row = cur.row() if cur.isValid() else 0
         start_col = cur.column() if cur.isValid() else 0
-        snap = model.snapshot
         visible_targets = [
             c for c in range(start_col, len(snap.columns)) if not self.isColumnHidden(c)
         ]
@@ -2989,10 +3714,131 @@ class SpreadsheetTableView(QTableView):
         callbacks[act_insert_below] = lambda: self.insert_rows_interactive(row_idx + 1)
 
         menu.addSeparator()
+        act_promote_above = menu.addAction(t("table.menu_promote_header_delete_above"))
+        act_promote_above.setEnabled(not is_phantom and not is_ro)
+        callbacks[act_promote_above] = lambda: (
+            self.promote_row_to_header_at(row_idx, delete_above=True),
+            None,
+        )[1]
+
+        act_promote_only = menu.addAction(t("table.menu_promote_header_only"))
+        act_promote_only.setEnabled(not is_phantom and not is_ro)
+        callbacks[act_promote_only] = lambda: (
+            self.promote_row_to_header_at(row_idx, delete_above=False),
+            None,
+        )[1]
+
+        menu.addSeparator()
         act_delete = menu.addAction(t("table.menu_delete_selected_rows"))
         act_delete.setEnabled(not is_phantom and not is_ro)
         callbacks[act_delete] = lambda: self.delete_selected_rows(fallback_row=row_idx)
         return menu, callbacks
+
+    def _build_header_row_corner_menu(
+        self,
+    ) -> tuple[QMenu, dict[QAction, Callable[[], None]]]:
+        """Build the context menu for the pinned header row badge (`H`)."""
+        menu = QMenu(self)
+        callbacks: dict[QAction, Callable[[], None]] = {}
+        vmodel = self._get_virtual_model()
+        snap = vmodel.snapshot if vmodel is not None else None
+        has_cols = snap is not None and bool(snap.columns)
+        is_ro = self._is_read_only()
+
+        act_demote = menu.addAction(t("table.menu_demote_header_to_row"))
+        act_demote.setEnabled(has_cols and not is_ro)
+        callbacks[act_demote] = lambda: (self.demote_header_to_row(), None)[1]
+
+        act_del_hdr = menu.addAction(t("table.menu_delete_header_row"))
+        act_del_hdr.setEnabled(has_cols and not is_ro)
+        callbacks[act_del_hdr] = lambda: (self.delete_header_row(), None)[1]
+
+        menu.addSeparator()
+        act_af = menu.addAction(t("menu.actions.autofilter"))
+        act_af.setCheckable(True)
+        act_af.setChecked(self._autofilter_enabled)
+        callbacks[act_af] = lambda: self.set_autofilter_enabled(not self._autofilter_enabled)
+        return menu, callbacks
+
+    def _show_header_row_corner_menu(self, global_pos: QPoint) -> None:
+        vmodel = self._get_virtual_model()
+        if vmodel is None or vmodel.snapshot is None:
+            return
+        menu, callbacks = self._build_header_row_corner_menu()
+        chosen = menu.exec(global_pos)
+        if chosen is not None and chosen in callbacks:
+            callbacks[chosen]()
+
+    def promote_row_to_header_at(self, row_idx: int, *, delete_above: bool = False) -> bool:
+        """Promote visual row `row_idx` to column headers (optionally removing rows above)."""
+        if self._is_read_only():
+            return False
+        engine = self._get_engine()
+        model = self._get_virtual_model()
+        if engine is None or model is None or model.snapshot is None:
+            return False
+        snap = model.snapshot
+        if not snap.columns or not (0 <= row_idx < snap.visible_rows):
+            return False
+
+        def _after_apply() -> None:
+            self._has_header_mode = True
+            self._update_header_bars()
+            self.header_renamed.emit()
+
+        self._execute_engine_op(
+            title=t("table.promote_header_title"),
+            message=t("table.promote_header_msg", row=row_idx + 1),
+            estimated_cells=snap.total_rows,
+            fn=lambda cancel, progress: engine.promote_row_to_header(
+                row_idx,
+                delete_above=delete_above,
+                cancel=cancel,
+                progress=progress,
+            ),
+            on_applied=_after_apply,
+        )
+        return True
+
+    def demote_header_to_row(self) -> bool:
+        """Insert current header names as data row 0 and reset column names to generic names."""
+        if self._is_read_only():
+            return False
+        engine = self._get_engine()
+        model = self._get_virtual_model()
+        if engine is None or model is None or model.snapshot is None or not model.snapshot.columns:
+            return False
+
+        def _after_apply() -> None:
+            self._update_header_bars()
+            self.header_renamed.emit()
+
+        self._execute_engine_op(
+            title=t("table.demote_header_title"),
+            message=t("table.demote_header_msg"),
+            estimated_cells=model.snapshot.total_rows,
+            fn=lambda _cancel, _progress: engine.demote_header_to_row(),
+            on_applied=_after_apply,
+        )
+        return True
+
+    def delete_header_row(self) -> bool:
+        """Delete the header row by promoting data row 0 (or resetting names if table is empty)."""
+        if self._is_read_only():
+            return False
+        model = self._get_virtual_model()
+        if model is None or model.snapshot is None or not model.snapshot.columns:
+            return False
+        snap = model.snapshot
+        if snap.visible_rows > 0:
+            return self.promote_row_to_header_at(0, delete_above=False)
+        prefix = t("common.column_prefix")
+        renames = {i: f"{prefix}_{i + 1}" for i in range(len(snap.columns))}
+        if model.rename_columns(renames):
+            self._update_header_bars()
+            self.header_renamed.emit()
+            return True
+        return False
 
     def _on_row_header_context_menu(self, pos: QPoint) -> None:
         model = self._get_virtual_model()

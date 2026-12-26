@@ -616,6 +616,51 @@ class VirtualCsvTableModel(QAbstractTableModel):
             return self._col_ids[col_idx] in self._regex_filtered_col_ids
         return False
 
+    def column_name(self, col_idx: int) -> str:
+        """Return the raw column header name for `col_idx` in O(1)."""
+        if self._snapshot is not None and 0 <= col_idx < self._col_count:
+            return self._snapshot.columns[col_idx].name
+        return ""
+
+    def column_sort_descending(self, col_idx: int) -> bool | None:
+        """Return `False` (asc), `True` (desc), or `None` (unsorted) for `col_idx` in O(1)."""
+        if 0 <= col_idx < self._col_count:
+            return self._sort_directions.get(self._col_ids[col_idx])
+        return None
+
+    def header_tooltip(self, col_idx: int) -> str:
+        """Return active filter tooltip for `col_idx` (or `""`) in O(1)."""
+        if 0 <= col_idx < self._col_count:
+            return self._header_tooltips[col_idx]
+        return ""
+
+    def rename_column(self, col_idx: int, new_name: str) -> bool:
+        """Atomically rename a single column header via `CsvEngine.rename_column`."""
+        if self._read_only or self._snapshot is None or not (0 <= col_idx < self._col_count):
+            return False
+        col = self._snapshot.columns[col_idx]
+        if col.name == new_name:
+            return False
+        new_snap = self._engine.rename_column(col.col_id, new_name)
+        self.apply_snapshot(new_snap)
+        return True
+
+    def rename_columns(self, renames_by_idx: Mapping[int, str]) -> bool:
+        """Atomically rename multiple column headers in one undo step via `rename_columns`."""
+        if self._read_only or self._snapshot is None or not renames_by_idx:
+            return False
+        by_id: dict[str, str] = {}
+        for col_idx, new_name in renames_by_idx.items():
+            if 0 <= col_idx < self._col_count:
+                col = self._snapshot.columns[col_idx]
+                if col.name != new_name:
+                    by_id[col.col_id] = new_name
+        if not by_id:
+            return False
+        new_snap = self._engine.rename_columns(by_id)
+        self.apply_snapshot(new_snap)
+        return True
+
     @staticmethod
     def _formula_cache_key(snapshot: TableSnapshot) -> tuple[int, object, object]:
         return (
