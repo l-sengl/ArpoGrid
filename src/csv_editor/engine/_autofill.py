@@ -30,6 +30,11 @@ from csv_editor.engine._arrow_utils import (
     resolve_visual_rows,
     try_parse_float,
 )
+from csv_editor.engine._formula_recalc import (
+    RecalcResult,
+    has_active_formulas,
+    recalculate_dependent_formulas,
+)
 from csv_editor.engine.dates import build_date_series_fn
 from csv_editor.engine.exporter import (
     read_columns_as_polars_frame,
@@ -764,6 +769,10 @@ def fill_selection_on_snapshot(
     temp_store: TempStore,
     cancel: CancelToken | None = None,
     progress: ProgressCallback = noop_progress,
+    *,
+    formula_errors_out: dict[str, dict[int, str | None]] | None = None,
+    recalc_out: list[RecalcResult] | None = None,
+    run_recalc: bool = True,
 ) -> tuple[tuple[ColumnRef, ...], EditOverlay, dict[str, dict[int, str]]] | None:
     """Core `fill_selection` implementation returning `(final_cols, overlay, formulas)`."""
     start, stop, step = row_slice.indices(snapshot.visible_rows)
@@ -995,6 +1004,25 @@ def fill_selection_on_snapshot(
                             new_formulas.pop(cid, None)
                 cur_overlay = cur_overlay.with_edits(edits_by_col)
 
+        if run_recalc and has_active_formulas(new_formulas):
+            recalc_snap = replace(snapshot, columns=tuple(updated_cols))
+            last_vrow = target_vrows[-1]
+            changed_ranges = [(col_idx_map[cid], start, last_vrow) for cid in unique_col_ids]
+            recalc = recalculate_dependent_formulas(
+                snapshot=recalc_snap,
+                overlay=cur_overlay,
+                cur_formulas=new_formulas,
+                temp_store=temp_store,
+                changed_ranges=changed_ranges,
+                include_changed_formulas=False,
+                formula_errors_out=formula_errors_out,
+                cancel=cancel,
+                progress=progress,
+            )
+            cur_overlay = recalc.overlay
+            if recalc_out is not None:
+                recalc_out.append(recalc)
+
         pre_promo_paths = {c.ipc_path for c in updated_cols if c.ipc_path is not None}
         final_cols, cur_overlay = promote_oversized_columns(
             columns=tuple(updated_cols),
@@ -1026,6 +1054,9 @@ def fill_selection_blocks_on_snapshot(
     temp_store: TempStore,
     cancel: CancelToken | None = None,
     progress: ProgressCallback = noop_progress,
+    *,
+    formula_errors_out: dict[str, dict[int, str | None]] | None = None,
+    recalc_out: list[RecalcResult] | None = None,
 ) -> tuple[tuple[ColumnRef, ...], EditOverlay, dict[str, dict[int, str]]] | None:
     """Stream-fill multiple disjoint `(row_slice, col_ids)` blocks in a single Undo step."""
     valid_blocks = [(sl, list(cids)) for sl, cids in blocks if cids]
@@ -1039,6 +1070,8 @@ def fill_selection_blocks_on_snapshot(
     created_paths: list[Path] = []
     any_changed = False
     n_blocks = len(valid_blocks)
+    col_idx_map = {c.col_id: idx for idx, c in enumerate(snapshot.columns)}
+    changed_ranges: list[tuple[int, int, int]] = []
 
     try:
         for b_idx, (row_slice, col_ids) in enumerate(valid_blocks):
@@ -1059,10 +1092,19 @@ def fill_selection_blocks_on_snapshot(
                 temp_store,
                 cancel=cancel,
                 progress=_sub_progress,
+                run_recalc=False,
             )
             if res is None:
                 continue
             any_changed = True
+            start_r, stop_r, step_r = row_slice.indices(cur_snap.visible_rows)
+            vrange = range(start_r, stop_r, step_r)
+            if vrange:
+                last_r = vrange[-1]
+                for cid in col_ids:
+                    c_idx = col_idx_map.get(cid)
+                    if c_idx is not None:
+                        changed_ranges.append((c_idx, start_r, last_r))
             new_cols, working_overlay, working_formulas = res
             for c in new_cols:
                 if (
@@ -1072,6 +1114,42 @@ def fill_selection_blocks_on_snapshot(
                 ):
                     created_paths.append(c.ipc_path)
             cur_snap = replace(cur_snap, columns=new_cols)
+
+        if any_changed and changed_ranges and has_active_formulas(working_formulas):
+            recalc = recalculate_dependent_formulas(
+                snapshot=cur_snap,
+                overlay=working_overlay,
+                cur_formulas=working_formulas,
+                temp_store=temp_store,
+                changed_ranges=changed_ranges,
+                include_changed_formulas=False,
+                formula_errors_out=formula_errors_out,
+                cancel=cancel,
+                progress=progress,
+            )
+            working_overlay = recalc.overlay
+            if recalc_out is not None:
+                recalc_out.append(recalc)
+            if recalc.changed_count > 0:
+                pre_promo = {c.ipc_path for c in cur_snap.columns if c.ipc_path is not None}
+                promo_cols, working_overlay = promote_oversized_columns(
+                    columns=cur_snap.columns,
+                    physical_row_count=cur_snap.physical_row_count,
+                    overlay=working_overlay,
+                    temp_store=temp_store,
+                    threshold=OVERLAY_PROMOTION_THRESHOLD,
+                    cancel=cancel,
+                    progress=progress,
+                )
+                for c in promo_cols:
+                    if (
+                        c.ipc_path is not None
+                        and c.ipc_path not in pre_promo
+                        and c.ipc_path not in orig_paths
+                        and c.ipc_path not in created_paths
+                    ):
+                        created_paths.append(c.ipc_path)
+                cur_snap = replace(cur_snap, columns=promo_cols)
     except BaseException:
         for p in created_paths:
             temp_store.remove_file(p)

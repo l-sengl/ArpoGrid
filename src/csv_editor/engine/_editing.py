@@ -43,6 +43,11 @@ from csv_editor.engine._autofill import (
     fill_selection_on_snapshot,
 )
 from csv_editor.engine._columns import materialize_extra_columns
+from csv_editor.engine._formula_recalc import (
+    RecalcResult,
+    has_active_formulas,
+    recalculate_dependent_formulas,
+)
 from csv_editor.engine.exporter import (
     read_columns_as_polars_frame,
     read_columns_for_physical_ids,
@@ -50,7 +55,6 @@ from csv_editor.engine.exporter import (
     read_row_ids_slice,
     read_row_ids_slice_numpy,
 )
-from csv_editor.engine.formulas import diagnose_calc_formula
 from csv_editor.engine.numbers import (
     coerce_value_for_column_dtype,
     infer_arrow_type_from_series,
@@ -94,12 +98,14 @@ def set_cells_op(
     description: str = "Zellen bearbeiten",
     *,
     formula_errors_out: dict[str, dict[int, str | None]] | None = None,
+    recalc_out: list[RecalcResult] | None = None,
 ) -> tuple[tuple[ColumnRef, ...], EditOverlay, dict[str, dict[int, str]], str] | None:
     """Apply cell edits given as `(visual_row, col_id, value_or_formula)` tuples."""
     if not edits:
         return None
 
     col_dtype_map = {c.col_id: c.dtype for c in snapshot.columns}
+    col_idx_map = {c.col_id: idx for idx, c in enumerate(snapshot.columns)}
     valid_col_ids = set(col_dtype_map)
     visual_rows: list[int] = []
     for vrow, col_id, _val in edits:
@@ -113,27 +119,34 @@ def set_cells_op(
 
     phys_ids = resolve_visual_rows(snapshot, visual_rows, temp_store)
     new_formulas: dict[str, dict[int, str]] | None = None
+    changed_coords: list[tuple[int, int]] = []
 
     edits_by_col: dict[str, dict[int, Any]] = {}
-    for (_vrow, col_id, raw_val), pid in zip(edits, phys_ids, strict=True):
+    for (vrow, col_id, raw_val), pid in zip(edits, phys_ids, strict=True):
+        changed_coords.append((col_idx_map[col_id], vrow))
         if isinstance(raw_val, str) and raw_val.startswith("="):
-            computed_val, err_detail = diagnose_calc_formula(
-                raw_val, snapshot, cur_overlay, temp_store
-            )
             if new_formulas is None:
                 new_formulas = {k: dict(v) for k, v in cur_formulas.items()}
             new_formulas.setdefault(col_id, {})[pid] = raw_val
-            if formula_errors_out is not None:
-                formula_errors_out.setdefault(col_id, {})[pid] = err_detail
-            val = computed_val
-        else:
-            val = coerce_value_for_column_dtype(raw_val, col_dtype_map[col_id])
-            if col_id in cur_formulas and pid in cur_formulas[col_id]:
-                if new_formulas is None:
-                    new_formulas = {k: dict(v) for k, v in cur_formulas.items()}
-                new_formulas.get(col_id, {}).pop(pid, None)
-            if formula_errors_out is not None:
-                formula_errors_out.setdefault(col_id, {})[pid] = None
+            continue
+
+        val = coerce_value_for_column_dtype(raw_val, col_dtype_map[col_id])
+        if col_id in cur_formulas and pid in cur_formulas[col_id]:
+            if new_formulas is None:
+                new_formulas = {k: dict(v) for k, v in cur_formulas.items()}
+            fmap = new_formulas.get(col_id)
+            if fmap is not None:
+                fmap.pop(pid, None)
+                if not fmap:
+                    new_formulas.pop(col_id, None)
+        elif new_formulas is not None:
+            fmap = new_formulas.get(col_id)
+            if fmap is not None:
+                fmap.pop(pid, None)
+                if not fmap:
+                    new_formulas.pop(col_id, None)
+        if formula_errors_out is not None:
+            formula_errors_out.setdefault(col_id, {})[pid] = None
 
         col_map = edits_by_col.get(col_id)
         if col_map is None:
@@ -141,7 +154,24 @@ def set_cells_op(
         else:
             col_map[pid] = val
 
-    new_overlay = cur_overlay.with_edits(edits_by_col)
+    effective_formulas = new_formulas if new_formulas is not None else cur_formulas
+    new_overlay = cur_overlay.with_edits(edits_by_col) if edits_by_col else cur_overlay
+
+    # Zero-overhead O(1) guard: skip dependency graph entirely when no cell formulas exist
+    if has_active_formulas(effective_formulas):
+        recalc = recalculate_dependent_formulas(
+            snapshot=snapshot,
+            overlay=new_overlay,
+            cur_formulas=effective_formulas,
+            temp_store=temp_store,
+            changed_cells=changed_coords,
+            include_changed_formulas=True,
+            formula_errors_out=formula_errors_out,
+        )
+        new_overlay = recalc.overlay
+        if recalc_out is not None:
+            recalc_out.append(recalc)
+
     new_cols, new_overlay = promote_oversized_columns(
         columns=snapshot.columns,
         physical_row_count=snapshot.physical_row_count,
@@ -156,7 +186,7 @@ def set_cells_op(
     return (
         new_cols,
         new_overlay,
-        new_formulas if new_formulas is not None else cur_formulas,
+        effective_formulas,
         effective_desc,
     )
 
@@ -175,6 +205,7 @@ def materialize_and_set_cells_op(
     cancel: CancelToken | None = None,
     progress: ProgressCallback = noop_progress,
     formula_errors_out: dict[str, dict[int, str | None]] | None = None,
+    recalc_out: list[RecalcResult] | None = None,
 ) -> (
     tuple[TableSnapshot, EditOverlay | None, dict[str, dict[int, str]], list[RecipeStep], bool]
     | None
@@ -246,6 +277,7 @@ def materialize_and_set_cells_op(
         existing_iter = iter(resolved_existing)
 
         edits_by_col: dict[str, dict[int, Any]] = {}
+        changed_coords: list[tuple[int, int]] = []
         for vrow, col_idx, raw_val in edits:
             if cancel is not None:
                 cancel.raise_if_cancelled()
@@ -256,25 +288,31 @@ def materialize_and_set_cells_op(
             )
             col_ref = cols[col_idx]
             col_id = col_ref.col_id
+            changed_coords.append((col_idx, vrow))
 
             if isinstance(raw_val, str) and raw_val.startswith("="):
-                computed_val, err_detail = diagnose_calc_formula(
-                    raw_val, expanded_snap, cur_overlay, temp_store
-                )
                 if new_formulas is None:
                     new_formulas = {k: dict(v) for k, v in cur_formulas.items()}
                 new_formulas.setdefault(col_id, {})[pid] = raw_val
-                if formula_errors_out is not None:
-                    formula_errors_out.setdefault(col_id, {})[pid] = err_detail
-                val = computed_val
-            else:
-                val = coerce_value_for_column_dtype(raw_val, col_ref.dtype)
-                if col_id in cur_formulas and pid in cur_formulas[col_id]:
-                    if new_formulas is None:
-                        new_formulas = {k: dict(v) for k, v in cur_formulas.items()}
-                    new_formulas.get(col_id, {}).pop(pid, None)
-                if formula_errors_out is not None:
-                    formula_errors_out.setdefault(col_id, {})[pid] = None
+                continue
+
+            val = coerce_value_for_column_dtype(raw_val, col_ref.dtype)
+            if col_id in cur_formulas and pid in cur_formulas[col_id]:
+                if new_formulas is None:
+                    new_formulas = {k: dict(v) for k, v in cur_formulas.items()}
+                fmap = new_formulas.get(col_id)
+                if fmap is not None:
+                    fmap.pop(pid, None)
+                    if not fmap:
+                        new_formulas.pop(col_id, None)
+            elif new_formulas is not None:
+                fmap = new_formulas.get(col_id)
+                if fmap is not None:
+                    fmap.pop(pid, None)
+                    if not fmap:
+                        new_formulas.pop(col_id, None)
+            if formula_errors_out is not None:
+                formula_errors_out.setdefault(col_id, {})[pid] = None
 
             col_map = edits_by_col.get(col_id)
             if col_map is None:
@@ -282,7 +320,25 @@ def materialize_and_set_cells_op(
             else:
                 col_map[pid] = val
 
+        effective_formulas = new_formulas if new_formulas is not None else cur_formulas
         new_overlay = cur_overlay.with_edits(edits_by_col) if edits_by_col else cur_overlay
+        recalc_res: RecalcResult | None = None
+        if changed_coords and has_active_formulas(effective_formulas):
+            recalc_res = recalculate_dependent_formulas(
+                snapshot=expanded_snap,
+                overlay=new_overlay,
+                cur_formulas=effective_formulas,
+                temp_store=temp_store,
+                changed_cells=changed_coords,
+                include_changed_formulas=True,
+                formula_errors_out=formula_errors_out,
+                cancel=cancel,
+                progress=progress,
+            )
+            new_overlay = recalc_res.overlay
+            if recalc_out is not None:
+                recalc_out.append(recalc_res)
+
         pre_promo_paths = {c.ipc_path for c in cols if c.ipc_path is not None}
         final_cols, new_overlay = promote_oversized_columns(
             columns=tuple(cols),
@@ -301,7 +357,11 @@ def materialize_and_set_cells_op(
             t("engine.csv_engine.edit_cells") if description == "Zellen bearbeiten" else description
         )
         progress(100, t("engine.csv_engine.cells_updated"))
-        needs_new_overlay_ver = bool(edits_by_col or new_formulas is not None)
+        needs_new_overlay_ver = bool(
+            edits_by_col
+            or new_formulas is not None
+            or (recalc_res is not None and recalc_res.recalculated_count > 0)
+        )
         new_snap_template = replace(
             expanded_snap,
             description=effective_desc,
@@ -310,7 +370,7 @@ def materialize_and_set_cells_op(
         return (
             new_snap_template,
             new_overlay if needs_new_overlay_ver else None,
-            new_formulas if new_formulas is not None else cur_formulas,
+            effective_formulas,
             col_steps,
             needs_new_overlay_ver,
         )
@@ -331,6 +391,9 @@ def materialize_and_fill_selection_op(
     reserve_inserted_row_ids: Callable[[int], np.ndarray],
     cancel: CancelToken | None = None,
     progress: ProgressCallback = noop_progress,
+    *,
+    formula_errors_out: dict[str, dict[int, str | None]] | None = None,
+    recalc_out: list[RecalcResult] | None = None,
 ) -> (
     tuple[TableSnapshot, EditOverlay | None, dict[str, dict[int, str]], list[RecipeStep], bool]
     | None
@@ -366,6 +429,8 @@ def materialize_and_fill_selection_op(
             temp_store=temp_store,
             cancel=cancel,
             progress=progress,
+            formula_errors_out=formula_errors_out,
+            recalc_out=recalc_out,
         )
         if fill_res is None:
             return None
@@ -394,6 +459,8 @@ def materialize_and_fill_selection_op(
             temp_store=temp_store,
             cancel=cancel,
             progress=progress,
+            formula_errors_out=formula_errors_out,
+            recalc_out=recalc_out,
         )
         if fill_res is None:
             return None
@@ -427,6 +494,8 @@ def materialize_and_fill_selection_op(
             description=t("engine.csv_engine.fill_selection"),
             cancel=cancel,
             progress=progress,
+            formula_errors_out=formula_errors_out,
+            recalc_out=recalc_out,
         )
 
     # Large / formula rectangular fill extending into phantom cols/rows in 1 Undo step
@@ -466,6 +535,8 @@ def materialize_and_fill_selection_op(
             temp_store=temp_store,
             cancel=cancel,
             progress=progress,
+            formula_errors_out=formula_errors_out,
+            recalc_out=recalc_out,
         )
         if fill_res is None:
             for p in created_row_paths:
@@ -494,6 +565,9 @@ def materialize_and_fill_selection_blocks_op(
     reserve_inserted_row_ids: Callable[[int], np.ndarray],
     cancel: CancelToken | None = None,
     progress: ProgressCallback = noop_progress,
+    *,
+    formula_errors_out: dict[str, dict[int, str | None]] | None = None,
+    recalc_out: list[RecalcResult] | None = None,
 ) -> (
     tuple[TableSnapshot, EditOverlay | None, dict[str, dict[int, str]], list[RecipeStep], bool]
     | None
@@ -532,6 +606,8 @@ def materialize_and_fill_selection_blocks_op(
             temp_store=temp_store,
             cancel=cancel,
             progress=progress,
+            formula_errors_out=formula_errors_out,
+            recalc_out=recalc_out,
         )
         if fill_res is None:
             return None
@@ -562,6 +638,8 @@ def materialize_and_fill_selection_blocks_op(
             temp_store=temp_store,
             cancel=cancel,
             progress=progress,
+            formula_errors_out=formula_errors_out,
+            recalc_out=recalc_out,
         )
         if fill_res is None:
             return None
@@ -611,6 +689,8 @@ def materialize_and_fill_selection_blocks_op(
             temp_store=temp_store,
             cancel=cancel,
             progress=progress,
+            formula_errors_out=formula_errors_out,
+            recalc_out=recalc_out,
         )
         if fill_res is None:
             final_cols = expanded_snap.columns
@@ -649,6 +729,8 @@ def paste_tsv_block_op(
     progress: ProgressCallback = noop_progress,
     *,
     target_col_indices: Sequence[int] | None = None,
+    formula_errors_out: dict[str, dict[int, str | None]] | None = None,
+    recalc_out: list[RecalcResult] | None = None,
 ) -> tuple[TableSnapshot, EditOverlay, dict[str, dict[int, str]], list[RecipeStep]] | None:
     """Parse RFC-4180 TSV clipboard data (Calc/Excel compatible) and write into the grid."""
     if not tsv_text:
@@ -760,7 +842,37 @@ def paste_tsv_block_op(
                     col_dict[pid] = coerced_v
 
         cleaned_formulas = drop_formulas_for_edits(cur_formulas, edits_by_col)
+        effective_formulas = cleaned_formulas if cleaned_formulas is not None else cur_formulas
         new_overlay = cur_overlay.with_edits(edits_by_col)
+
+        if has_active_formulas(effective_formulas) and total_paste_rows > 0:
+            paste_snap = replace(
+                snapshot,
+                columns=tuple(cols),
+                base_row_ids_path=new_base_path,
+                total_rows=new_total_rows,
+                view_row_ids_path=new_view_path,
+                visible_rows=new_visible_rows,
+            )
+            touched_cols = sorted({c for c in mapped_cols[:max_width] if 0 <= c < num_cols})
+            changed_ranges = [
+                (c, start_r, start_r + total_paste_rows - 1) for c in touched_cols
+            ]
+            recalc = recalculate_dependent_formulas(
+                snapshot=paste_snap,
+                overlay=new_overlay,
+                cur_formulas=effective_formulas,
+                temp_store=temp_store,
+                changed_ranges=changed_ranges,
+                include_changed_formulas=False,
+                formula_errors_out=formula_errors_out,
+                cancel=cancel,
+                progress=progress,
+            )
+            new_overlay = recalc.overlay
+            if recalc_out is not None:
+                recalc_out.append(recalc)
+
         pre_promo_paths = {c.ipc_path for c in cols if c.ipc_path is not None}
         new_cols, new_overlay = promote_oversized_columns(
             columns=tuple(cols),
@@ -788,7 +900,7 @@ def paste_tsv_block_op(
         return (
             new_snap_template,
             new_overlay,
-            cleaned_formulas if cleaned_formulas is not None else cur_formulas,
+            effective_formulas,
             col_steps,
         )
     except BaseException:

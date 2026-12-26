@@ -13,12 +13,14 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from csv_editor.engine import _arrow_utils, formulas, jagged_repair, mojibake
+from csv_editor.engine import _arrow_utils, _columns, formulas, jagged_repair, mojibake, operations
 from csv_editor.engine import types as eng_types
+from csv_editor.engine.mojibake import MojibakeRepairConfig
 from csv_editor.engine.overlay import EditOverlay
 from csv_editor.engine.recipe import RecipeStep
 from csv_editor.engine.temp_store import TempStore
 from csv_editor.engine.types import CancelToken, TableSnapshot
+from csv_editor.i18n import t
 
 
 @contextmanager
@@ -372,4 +374,236 @@ def import_repaired_csv_payload(
         unp,
         diags[0] if diags else eng_types.ImportDiagnostics(),
         summaries[0] if summaries else jagged_repair.JaggedRepairSummary(),
+    )
+
+
+@contextmanager
+def try_pin_snapshot_context(
+    *,
+    lock: threading.RLock,
+    pin_cond: threading.Condition,
+    get_state_locked: Callable[[], tuple[bool, TableSnapshot | None]],
+    get_overlay: Callable[[TableSnapshot], EditOverlay],
+    get_formulas: Callable[[TableSnapshot], dict[str, dict[int, str]]],
+    pinned_snapshots: list[TableSnapshot],
+    is_retained_locked: Callable[[TableSnapshot], bool],
+    mark_gc_and_collect_locked: Callable[[], None],
+) -> Iterator[tuple[TableSnapshot, EditOverlay, dict[str, dict[int, str]]] | None]:
+    """Pin the current snapshot + overlay + formulas safely across background reads/ops."""
+    with lock:
+        closing, cur = get_state_locked()
+        snap = None if closing else cur
+        if snap is None:
+            yield None
+            return
+        ov, cur_f = get_overlay(snap), get_formulas(snap)
+        pinned_snapshots.append(snap)
+    try:
+        yield snap, ov, cur_f
+    finally:
+        with lock:
+            if snap in pinned_snapshots:
+                pinned_snapshots.remove(snap)
+            if not pinned_snapshots:
+                pin_cond.notify_all()
+            closing_now, _ = get_state_locked()
+            if (
+                not closing_now
+                and snap not in pinned_snapshots
+                and not is_retained_locked(snap)
+            ):
+                mark_gc_and_collect_locked()
+
+
+def replace_all_payload(
+    snap: TableSnapshot,
+    ov: EditOverlay,
+    temp_store: TempStore,
+    query: str,
+    replacement: str,
+    col_ids: list[str] | None,
+    regex: bool,
+    case_sensitive: bool,
+    cancel: CancelToken | None,
+    progress: eng_types.ProgressCallback,
+) -> tuple[tuple[eng_types.ColumnRef, ...], EditOverlay, int, list[str], RecipeStep, str] | None:
+    """Execute global replace and build commit metadata, or None when nothing matched."""
+    new_cols, new_ov, total = operations.replace_all_op(
+        snap, query, replacement, col_ids, regex, case_sensitive,
+        ov, temp_store, cancel=cancel, progress=progress,
+    )
+    if total == 0:
+        return None
+    affected = col_ids if col_ids is not None else [c.col_id for c in snap.columns]
+    step = _columns.build_replace_all_recipe_step(
+        snap, query, replacement, col_ids, regex, case_sensitive
+    )
+    desc = t("engine.csv_engine.replace_all_desc", count=total)
+    return new_cols, new_ov, total, affected, step, desc
+
+
+def replace_in_selection_payload(
+    snap: TableSnapshot,
+    ov: EditOverlay,
+    cur_f0: dict[str, dict[int, str]],
+    temp_store: TempStore,
+    query: str,
+    replacement: str,
+    selection_blocks: list[tuple[slice, list[str]]],
+    regex: bool,
+    case_sensitive: bool,
+    cancel: CancelToken | None,
+    progress: eng_types.ProgressCallback,
+) -> tuple[tuple[eng_types.ColumnRef, ...], EditOverlay, int, dict[str, set[int]], str] | None:
+    """Execute selection-scoped replace and return commit payload, or None when 0 hits."""
+    tracked = {cid: set(fmap) for cid, fmap in cur_f0.items() if fmap}
+    new_cols, new_ov, total, cleared = operations.replace_in_selection_op(
+        snap, query, replacement, selection_blocks, regex, case_sensitive, ov,
+        temp_store, cancel=cancel, progress=progress, tracked_formula_pids=tracked,
+        promotion_threshold=eng_types.OVERLAY_PROMOTION_THRESHOLD,
+    )
+    if total == 0:
+        return None
+    desc = t("engine.csv_engine.replace_selection_desc", count=total)
+    return new_cols, new_ov, total, cleared, desc
+
+
+def execute_replace_all(
+    *,
+    snap: TableSnapshot,
+    ov: EditOverlay,
+    cur_f0: dict[str, dict[int, str]],
+    temp_store: TempStore,
+    lock: threading.RLock,
+    get_formulas_for: Callable[[TableSnapshot], dict[str, dict[int, str]]],
+    commit_with_overlay: Callable[..., TableSnapshot],
+    query: str,
+    replacement: str,
+    col_ids: list[str] | None,
+    regex: bool,
+    case_sensitive: bool,
+    cancel: CancelToken | None,
+    progress: eng_types.ProgressCallback,
+    selection_blocks: list[tuple[slice, list[str]]] | None,
+) -> tuple[TableSnapshot, int]:
+    """Execute global or selection-scoped replace and commit the resulting snapshot."""
+    if selection_blocks is not None:
+        res = replace_in_selection_payload(
+            snap, ov, cur_f0, temp_store, query, replacement, selection_blocks,
+            regex, case_sensitive, cancel, progress,
+        )
+        if res is None:
+            return snap, 0
+        with lock:
+            cur_f = get_formulas_for(snap)
+            new_f = _columns.drop_cleared_formulas(cur_f, res[3])
+            return commit_with_overlay(
+                snap, source_snapshot=snap, columns=res[0], overlay=res[1],
+                description=res[4], formulas=new_f if new_f is not None else cur_f,
+                cancel=cancel,
+            ), res[2]
+    glob = replace_all_payload(
+        snap, ov, temp_store, query, replacement, col_ids,
+        regex, case_sensitive, cancel, progress,
+    )
+    if glob is None:
+        return snap, 0
+    return commit_with_overlay(
+        snap, source_snapshot=snap, columns=glob[0], overlay=glob[1], description=glob[5],
+        drop_formula_cols=glob[3], recipe_steps=[glob[4]], cancel=cancel,
+    ), glob[2]
+
+
+def mojibake_repair_payload(
+    snap: TableSnapshot,
+    ov: EditOverlay,
+    temp_store: TempStore,
+    config: MojibakeRepairConfig,
+    cancel: CancelToken | None,
+    progress: eng_types.ProgressCallback,
+) -> tuple[tuple[eng_types.ColumnRef, ...], EditOverlay, str, RecipeStep] | None:
+    """Run mojibake repair and return commit metadata, or None when unchanged."""
+    new_cols, new_ov, changed = mojibake.repair_column_mojibake_op(
+        snapshot=snap, config=config, overlay=ov, temp_store=temp_store,
+        cancel=cancel, progress=progress,
+    )
+    if new_cols == snap.columns and new_ov is ov:
+        return None
+    step = _columns.build_mojibake_repair_recipe_step(snap, config)
+    desc = t(
+        "engine.csv_engine.mojibake_desc",
+        enc=config.encode_as, dec=config.decode_as, changed=changed,
+    )
+    return new_cols, new_ov, desc, step
+
+
+def clear_caches_on_close_locked(
+    *,
+    pinned_snapshots: list[TableSnapshot],
+    pin_cond: threading.Condition,
+    timeout: float,
+    overlays: dict[int, EditOverlay],
+    formulas_map: dict[int, dict[str, dict[int, str]]],
+    formula_errors: dict[int, dict[str, dict[int, str | None]]],
+    recipe_steps_by_snap: dict[int, tuple[RecipeStep, ...]],
+    undo_stack: list[TableSnapshot],
+    redo_stack: list[TableSnapshot],
+) -> None:
+    """Drain pinned snapshots and clear in-memory caches during `CsvEngine.close()`."""
+    if wait_for_pinned_drain_locked(pinned_snapshots, pin_cond, timeout):
+        overlays.clear()
+        formulas_map.clear()
+        formula_errors.clear()
+        recipe_steps_by_snap.clear()
+    undo_stack.clear()
+    redo_stack.clear()
+
+
+def run_engine_staged_import(
+    *,
+    lock: threading.RLock,
+    temp_store: TempStore,
+    cfg: eng_types.CsvImportConfig,
+    cancel: CancelToken | None,
+    run_fn: Any,
+    get_state_locked: Callable[[], tuple[bool, int]],
+    bump_import_seq_locked: Callable[[], int],
+    reset_doc_locked: Callable[..., TableSnapshot],
+) -> tuple[TableSnapshot, jagged_repair.JaggedRepairSummary | None]:
+    """Coordinate `_staged_import` begin/commit hooks for `CsvEngine`."""
+    def _begin() -> int:
+        closing, _seq = get_state_locked()
+        if closing:
+            raise eng_types.OperationCancelledError("Engine is closing.")
+        return bump_import_seq_locked()
+
+    def _commit(
+        my_seq: int,
+        snap: TableSnapshot,
+        ov: EditOverlay,
+        diag: eng_types.ImportDiagnostics,
+        sm: jagged_repair.JaggedRepairSummary | None,
+        c: CancelToken | None,
+    ) -> TableSnapshot:
+        closing, cur_seq = get_state_locked()
+        check_import_commit_locked(
+            closing=closing, cancel=c, my_seq=my_seq, current_seq=cur_seq
+        )
+        return reset_doc_locked(
+            snap,
+            ov,
+            t("engine.recipe.named", stem=Path(cfg.path).stem),
+            _columns.serialize_import_config(cfg),
+            diagnostics=diag,
+            import_cfg_obj=cfg,
+            repair_summary=sm,
+        )
+
+    return run_staged_import(
+        lock=lock,
+        temp_store=temp_store,
+        begin_import_locked=_begin,
+        commit_import_locked=_commit,
+        run_fn=run_fn,
+        cancel=cancel,
     )

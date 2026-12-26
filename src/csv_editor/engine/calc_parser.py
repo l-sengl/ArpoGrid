@@ -40,6 +40,7 @@ ERR_NAME: str = "#NAME?"
 ERR_NUM: str = "#NUM!"
 ERR_NA: str = "#N/A"
 ERR_SYNTAX: str = "#ERR!"
+ERR_CIRC: str = "#CIRC!"
 
 CALC_ERROR_CODES: frozenset[str] = frozenset(
     {
@@ -50,6 +51,7 @@ CALC_ERROR_CODES: frozenset[str] = frozenset(
         ERR_NUM,
         ERR_NA,
         ERR_SYNTAX,
+        ERR_CIRC,
         "#FEHLER",
         "#WERT!",
     }
@@ -108,7 +110,7 @@ _UNARY_FUNC_NAMES: frozenset[str] = frozenset(
 _CELL_TOKEN_RE = re.compile(r"^(\$?)([A-Za-z]{1,3})(\$?)(\d+)$")
 _COL_ONLY_TOKEN_RE = re.compile(r"^(\$?)([A-Za-z]{1,3})$")
 _ERROR_LITERAL_RE = re.compile(
-    r"^#(?:DIV/0!|VALUE!|REF!|NAME\?|NUM!|N/A|ERR!|WERT!|FEHLER)",
+    r"^#(?:DIV/0!|VALUE!|REF!|NAME\?|NUM!|N/A|ERR!|CIRC!|WERT!|FEHLER)",
     re.IGNORECASE,
 )
 
@@ -730,6 +732,69 @@ def parse_calc_formula(formula: str) -> CalcNode:
         return _CalcParser(tokens).parse()
     except RecursionError as exc:
         raise CalcError(ERR_SYNTAX, t("engine.formulas.err_unexpected_token", token="...")) from exc
+
+
+@dataclass(frozen=True, slots=True)
+class FormulaReferences:
+    """Extracted cell, bounded-range, and whole-column references of a Calc formula."""
+
+    cells: tuple[tuple[int, int], ...]  # (col_idx, row_idx) 0-based visual coordinates
+    ranges: tuple[tuple[int, int, int, int], ...]  # (c1, c2, r1, r2) inclusive normalized
+    whole_cols: frozenset[int]  # 0-based column indices referenced via whole-column ranges
+
+
+@lru_cache(maxsize=16_384)
+def extract_calc_references(formula: str) -> FormulaReferences:
+    """Extract all valid cell, bounded-range, and whole-column refs from a Calc formula AST.
+
+    Returns an empty `FormulaReferences` if the formula has syntax errors.
+    Uses an explicit stack so deeply nested ASTs never hit Python's recursion limit.
+    """
+    if not formula or not formula.lstrip().startswith("="):
+        return FormulaReferences((), (), frozenset())
+    try:
+        root = parse_calc_formula(formula)
+    except CalcError:
+        return FormulaReferences((), (), frozenset())
+
+    cells_seen: dict[tuple[int, int], None] = {}
+    ranges_seen: dict[tuple[int, int, int, int], None] = {}
+    whole_cols: set[int] = set()
+
+    stack: list[CalcNode] = [root]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, CellRefNode):
+            if node.col_idx >= 0 and node.row_idx >= 0:
+                cells_seen[(node.col_idx, node.row_idx)] = None
+        elif isinstance(node, RangeRefNode):
+            c1 = min(node.start_col, node.end_col)
+            c2 = max(node.start_col, node.end_col)
+            if c2 < 0:
+                continue
+            c1 = max(0, c1)
+            if node.start_row is None or node.end_row is None:
+                for col_i in range(c1, c2 + 1):
+                    whole_cols.add(col_i)
+            else:
+                r1 = min(node.start_row, node.end_row)
+                r2 = max(node.start_row, node.end_row)
+                if r2 >= 0:
+                    ranges_seen[(c1, c2, max(0, r1), r2)] = None
+        elif isinstance(node, UnaryOpNode):
+            stack.append(node.operand)
+        elif isinstance(node, BinOpNode):
+            stack.append(node.right)
+            stack.append(node.left)
+        elif isinstance(node, FuncCallNode):
+            for arg in reversed(node.args):
+                stack.append(arg)
+
+    return FormulaReferences(
+        cells=tuple(cells_seen),
+        ranges=tuple(ranges_seen),
+        whole_cols=frozenset(whole_cols),
+    )
 
 
 # ---------------------------------------------------------------------------

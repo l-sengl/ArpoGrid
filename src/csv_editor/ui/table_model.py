@@ -1277,6 +1277,10 @@ class VirtualCsvTableModel(QAbstractTableModel):
             if col_vals is not None and 0 <= local_row < len(col_vals):
                 col_vals[local_row] = display_val
 
+        dep_bounds = self._apply_recalc_updates_to_cache(
+            new_snap, skip_coord=(edit_row, edit_col)
+        )
+
         if new_data_cols > old_data_cols and new_total_cols > 0:
             self.headerDataChanged.emit(
                 Qt.Orientation.Horizontal,
@@ -1300,7 +1304,55 @@ class VirtualCsvTableModel(QAbstractTableModel):
                 Qt.ItemDataRole.TextAlignmentRole,
             ],
         )
+        if dep_bounds is not None:
+            r_min, c_min, r_max, c_max = dep_bounds
+            self.dataChanged.emit(
+                self.index(r_min, c_min),
+                self.index(r_max, c_max),
+                [
+                    Qt.ItemDataRole.DisplayRole,
+                    Qt.ItemDataRole.TextAlignmentRole,
+                ],
+            )
         self.snapshot_changed.emit(new_snap)
+
+    def _apply_recalc_updates_to_cache(
+        self,
+        snapshot: TableSnapshot,
+        *,
+        skip_coord: tuple[int, int] | None = None,
+    ) -> tuple[int, int, int, int] | None:
+        """Patch cached viewport pages with reactive formula recalc updates (O(1) when none)."""
+        updates = self._engine.get_recalc_updates_for_snapshot(snapshot)
+        if not updates:
+            return None
+        r_min = r_max = c_min = c_max = -1
+        for u_col_id, u_row, u_val in updates:
+            u_col = self._col_id_to_idx.get(u_col_id)
+            if u_col is None or u_row < 0 or u_row >= self._row_count:
+                continue
+            p_idx = u_row // self._page_size
+            u_page = self._page_cache.get(p_idx)
+            if u_page is not None:
+                u_col_vals = u_page.get(u_col_id)
+                u_local = u_row - p_idx * self._page_size
+                if u_col_vals is not None and 0 <= u_local < len(u_col_vals):
+                    u_col_vals[u_local] = u_val
+            if skip_coord is not None and (u_row, u_col) == skip_coord:
+                continue
+            if r_min < 0:
+                r_min = r_max = u_row
+                c_min = c_max = u_col
+            else:
+                if u_row < r_min:
+                    r_min = u_row
+                if u_row > r_max:
+                    r_max = u_row
+                if u_col < c_min:
+                    c_min = u_col
+                if u_col > c_max:
+                    c_max = u_col
+        return (r_min, c_min, r_max, c_max) if r_min >= 0 else None
 
     def setData(
         self,
@@ -1407,6 +1459,10 @@ class VirtualCsvTableModel(QAbstractTableModel):
             if col_vals is not None and 0 <= local_row < len(col_vals):
                 col_vals[local_row] = display_val
 
+        dep_bounds = self._apply_recalc_updates_to_cache(
+            new_snap, skip_coord=(row, col)
+        )
+
         self.dataChanged.emit(
             index,
             index,
@@ -1416,6 +1472,16 @@ class VirtualCsvTableModel(QAbstractTableModel):
                 Qt.ItemDataRole.TextAlignmentRole,
             ],
         )
+        if dep_bounds is not None:
+            r_min, c_min, r_max, c_max = dep_bounds
+            self.dataChanged.emit(
+                self.index(r_min, c_min),
+                self.index(r_max, c_max),
+                [
+                    Qt.ItemDataRole.DisplayRole,
+                    Qt.ItemDataRole.TextAlignmentRole,
+                ],
+            )
         self.snapshot_changed.emit(new_snap)
         return True
 

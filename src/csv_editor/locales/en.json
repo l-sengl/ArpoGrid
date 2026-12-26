@@ -156,6 +156,8 @@
       "merge_newline_row": "Repair Line Break (Append Next Unfiltered Row)",
       "python_calc": "Calculated Columns",
       "python_calc_tooltip": "Calculated Columns & Python/Polars Transformation (Ctrl+E)",
+      "recalculate_formulas": "Recalculate Formulas",
+      "recalculate_formulas_tooltip": "Recalculate all cell formulas (F9)",
       "recipe_panel": "Recipe && Automation...",
       "settings": "Default Configuration...",
       "settings_tooltip": "Manage persistent user defaults for import, export, view, and tools",
@@ -208,6 +210,10 @@
     "column_split_done": "Column split successfully.",
     "column_calculated": "Column '{name}' calculated.",
     "formula_error": "Formula error in {cell} ({code}): {detail}",
+    "recalc_done": "Recalculated {count:,} cell formula(s).",
+    "recalc_done_cycles": "Recalculated {count:,} cell formula(s) ({cycles:,} circular reference(s)).",
+    "recalc_none": "No active cell formulas to recalculate.",
+    "recalc_limit_hint": "Many dependent cell formulas detected — press F9 to run full recalculation.",
     "page_fetch_failed": "Error loading viewport page {page}: {error}",
     "template_done": "Template finished → {name}",
     "computing_stats": "Computing statistics ({pct} %)...",
@@ -219,6 +225,8 @@
     "stats_max": "Max: {val}"
   },
   "tasks": {
+    "recalc_formulas_title": "Recalculate Formulas",
+    "recalc_formulas_init": "Recalculating cell formulas...",
     "import_title": "Import CSV",
     "import_init": "Importing {name}...",
     "jagged_import_title": "Advanced Import (Structure Repair)",
@@ -1026,6 +1034,12 @@
       "err_invalid_args": "Invalid number of arguments for {name}.",
       "err_invalid_num": "Numeric overflow or invalid result.",
       "err_na": "No matching value found (#N/A).",
+      "err_circular_ref": "Circular reference detected (#CIRC!).",
+      "recalc_desc": "Recalculate formulas",
+      "recalc_start": "Recalculating {count:,} cell formula(s)...",
+      "recalc_progress": "Recalculating formulas ({done:,} / {total:,})...",
+      "recalc_done": "Recalculated {count:,} cell formula(s).",
+      "recalc_none": "No active cell formulas.",
       "blocked_python_symbol": "For security reasons, '{symbol}' is not permitted in Python/Polars expressions."
     },
     "operations": {

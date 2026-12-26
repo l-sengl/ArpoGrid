@@ -156,6 +156,8 @@
       "merge_newline_row": "Zeilenumbruch reparieren (nächste ungefilterte Zeile anfügen)",
       "python_calc": "Berechnete Spalten",
       "python_calc_tooltip": "Berechnete Spalten & Python-/Polars-Transformation (Strg+E)",
+      "recalculate_formulas": "Formeln neu berechnen",
+      "recalculate_formulas_tooltip": "Alle Zellformeln neu berechnen (F9)",
       "recipe_panel": "Rezept && Automatisierung...",
       "settings": "Standard-Konfiguration...",
       "settings_tooltip": "Persistente Nutzer-Standards für Import, Export, Ansicht und Werkzeuge verwalten",
@@ -208,6 +210,10 @@
     "column_split_done": "Spalte erfolgreich aufgeteilt.",
     "column_calculated": "Spalte '{name}' berechnet.",
     "formula_error": "Formel-Fehler in {cell} ({code}): {detail}",
+    "recalc_done": "{count:,} Zellformel(n) neu berechnet.",
+    "recalc_done_cycles": "{count:,} Zellformel(n) neu berechnet ({cycles:,} Zirkelbezüge).",
+    "recalc_none": "Keine aktiven Zellformeln vorhanden.",
+    "recalc_limit_hint": "Viele abhängige Zellformeln gefunden — bitte F9 drücken für vollständige Neuberechnung.",
     "page_fetch_failed": "Fehler beim Nachladen von Seite {page}: {error}",
     "template_done": "Vorlage abgeschlossen → {name}",
     "computing_stats": "Berechne Statistik ({pct} %)...",
@@ -219,6 +225,8 @@
     "stats_max": "Max: {val}"
   },
   "tasks": {
+    "recalc_formulas_title": "Formeln neu berechnen",
+    "recalc_formulas_init": "Berechne Zellformeln neu...",
     "import_title": "CSV importieren",
     "import_init": "Importiere {name}...",
     "jagged_import_title": "Erweitertes Einlesen (Struktur-Reparatur)",
@@ -1026,6 +1034,12 @@
       "err_invalid_args": "Ungültige Argumentanzahl für {name}.",
       "err_invalid_num": "Numerischer Überlauf oder ungültiges Ergebnis.",
       "err_na": "Kein passender Wert gefunden (#N/A).",
+      "err_circular_ref": "Zirkelbezug erkannt (#CIRC!).",
+      "recalc_desc": "Formeln neu berechnen",
+      "recalc_start": "Berechne {count:,} Zellformel(n) neu...",
+      "recalc_progress": "Berechne Zellformeln ({done:,} / {total:,})...",
+      "recalc_done": "{count:,} Zellformel(n) neu berechnet.",
+      "recalc_none": "Keine aktiven Zellformeln vorhanden.",
       "blocked_python_symbol": "Aus Sicherheitsgründen ist '{symbol}' in Python-/Polars-Ausdrücken nicht erlaubt."
     },
     "operations": {

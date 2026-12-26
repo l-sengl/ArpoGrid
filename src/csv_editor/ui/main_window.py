@@ -631,6 +631,10 @@ class MainWindow(QMainWindow):
             self._find_dialog.set_columns(self._model.snapshot.columns)
         self._schedule_selection_stats()
         self._sync_formula_bar_from_current_cell()
+        if isinstance(snapshot, TableSnapshot):
+            _cnt, _chg, _cyc, limit_exceeded = self._engine.get_last_recalc_summary()
+            if limit_exceeded:
+                self.statusBar().showMessage(t("status.recalc_limit_hint"), 8000)
 
     def _run_table_task(
         self,
@@ -799,6 +803,15 @@ class MainWindow(QMainWindow):
         self.action_python_calc.setToolTip(t("menu.actions.python_calc_tooltip"))
         self.action_python_calc.triggered.connect(self.open_python_calc_dialog)
 
+        self.action_recalculate_formulas = QAction(
+            t("menu.actions.recalculate_formulas"), self
+        )
+        self.action_recalculate_formulas.setShortcut(QKeySequence("F9"))
+        self.action_recalculate_formulas.setToolTip(
+            t("menu.actions.recalculate_formulas_tooltip")
+        )
+        self.action_recalculate_formulas.triggered.connect(self.recalculate_formulas)
+
         self.action_recipe_panel = QAction(t("menu.actions.recipe_panel"), self)
         self.action_recipe_panel.triggered.connect(lambda: self.open_recipe_panel(None))
 
@@ -852,6 +865,7 @@ class MainWindow(QMainWindow):
         data_menu.addAction(self.action_merge_newline_row)
         data_menu.addSeparator()
         data_menu.addAction(self.action_python_calc)
+        data_menu.addAction(self.action_recalculate_formulas)
         data_menu.addAction(self.action_recipe_panel)
 
         view_menu = menu_bar.addMenu(t("menu.view"))
@@ -1395,6 +1409,7 @@ class MainWindow(QMainWindow):
         self.action_collapse_overlong.setEnabled(can_edit)
         self.action_merge_newline_row.setEnabled(can_edit)
         self.action_python_calc.setEnabled(can_edit)
+        self.action_recalculate_formulas.setEnabled(can_edit)
         self._formula_bar.setEnabled(can_edit)
         self.reset_filters_button.setVisible(has_filters)
 
@@ -3685,6 +3700,50 @@ class MainWindow(QMainWindow):
         cur = self._table_view.currentIndex()
         if cur.isValid():
             self._report_formula_error_for_cell(cur.row(), cur.column(), show_status=False)
+
+    def recalculate_formulas(self) -> None:
+        """Recalculate all active cell formulas (`F9`), async when heavy."""
+        snap = self._model.snapshot
+        if snap is None or self.is_read_only:
+            return
+        if not self._engine.has_cell_formulas():
+            self.statusBar().showMessage(t("status.recalc_none"), 4000)
+            return
+
+        def _on_done(new_snap: TableSnapshot) -> None:
+            self._model.set_snapshot(new_snap)
+            recalc_count, _changed, cycle_count, _limit = (
+                self._engine.get_last_recalc_summary()
+            )
+            if recalc_count <= 0:
+                self.statusBar().showMessage(t("status.recalc_none"), 4000)
+            elif cycle_count > 0:
+                self.statusBar().showMessage(
+                    t("status.recalc_done_cycles", count=recalc_count, cycles=cycle_count),
+                    8000,
+                )
+            else:
+                self.statusBar().showMessage(
+                    t("status.recalc_done", count=recalc_count), 5000
+                )
+            self._sync_formula_bar_from_current_cell(report_error=True)
+
+        formula_count = self._engine.active_formula_count()
+        needs_async = formula_count > 200 or (
+            snap.total_rows >= 50_000
+            and (snap.view_row_ids_path is not None or snap.base_row_ids_path is not None)
+        )
+        if needs_async:
+            self._run_background_task(
+                title=t("tasks.recalc_formulas_title"),
+                initial_message=t("tasks.recalc_formulas_init"),
+                fn=lambda cancel, progress: self._engine.recalculate_formulas(
+                    cancel=cancel, progress=progress
+                ),
+                on_finished=_on_done,
+            )
+        else:
+            _on_done(self._engine.recalculate_formulas())
 
     def _on_formula_bar_commit(self, mode: str, text: str) -> None:
         snap = self._model.snapshot

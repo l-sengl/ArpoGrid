@@ -62,6 +62,7 @@ from csv_editor.engine._formula_dates import (
 )
 from csv_editor.engine.calc_parser import (
     CALC_ERROR_CODES,
+    ERR_CIRC,
     ERR_DIV0,
     ERR_NA,
     ERR_NAME,
@@ -270,6 +271,8 @@ def _error_detail_for_code(code: str) -> str:
         return t("engine.formulas.err_invalid_value")
     if code == ERR_NA:
         return t("engine.formulas.err_na")
+    if code == ERR_CIRC:
+        return t("engine.formulas.err_circular_ref")
     return t("engine.formulas.err_empty_expr")
 
 

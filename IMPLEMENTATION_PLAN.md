@@ -3281,7 +3281,7 @@ Aufgabe – Implementiere Teilpaket 39c (UI-, Clipboard-, OOC- & CI/Packaging-H�
 
 ### Phase 47 (Reaktive Zellformel-Neuberechnung, Zyklen-Erkennung & `F9`-Recalc mit Zero-Overhead bei formelfreien Tabellen, ~1–1,5 Tage)
 
-> **Status:** `offen`
+> **Status:** `abgeschlossen`
 > **Relevante Dateien:** `src/csv_editor/engine/_formula_recalc.py` *(neu: schlankes internes Modul für Abhängigkeitsanalyse, topologische Auswertung & Zyklen-Erkennung auf `cur_formulas`)*, `src/csv_editor/engine/calc_parser.py` *(gezielt AST-Referenzextraktion & Fehlercode für Zyklen)*, `src/csv_editor/engine/_editing.py` *(gezielt `set_cells_op`, `materialize_and_set_cells_op`, `clear_cells_op`, `paste_tsv_op`)*, `src/csv_editor/engine/csv_engine.py` *(optionale Fassaden-Methode `recalculate_formulas(...)` für `F9`, Integration in Edit-Commits)*, `src/csv_editor/ui/main_window.py` *(gezielt `F9`-Shortcut & Menüeintrag „Formeln neu berechnen“ im Daten-/Bearbeiten-Menü)*, `src/csv_editor/locales/de.json`, `src/csv_editor/locales/en.json` *(1:1 neue Keys für `F9`-Recalc & Zyklen-Fehlerdetail)*. *(Andere Dateien nur bei konkretem Bedarf lesen; bestehende öffentliche Signaturen in `types.py`/`csv_engine.py` nicht brechen; `engine/` bleibt 100 % `PySide6`-frei!)*
 
 * **Architektur-Leitplanken:**
