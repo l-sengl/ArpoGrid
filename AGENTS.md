@@ -4,7 +4,7 @@ Du implementierst Komponenten eines Desktop-CSV-Editors für **1M–10M+ Zeilen 
 - **Knapper RAM / 8-GB-Rechner (`"eco"`-Profil):** Enges Block-Budget (Richtwert `128 MB`, dynamisch begrenzt am aktuell *verfügbaren* RAM abzüglich OS-Reserve) und sofortiges LZ4-Disk-Spilling; grober Ziel-Richtwert `< 750 MB` Peak-RSS (kein starres Dogma, entscheidend ist sicherer Betrieb ohne OOM-Killer/Swap-Thrashing!).
 - **16–32-GB-Workstations & Amazon WorkSpaces mit langsamer Disk (`"auto"` / `"turbo"`-Profil):** **RAM-First (Write-Back)** – dynamisches Budget auf Basis des aktuell *verfügbaren* RAMs (`psutil.virtual_memory().available` abzüglich OS-Sicherheitsreserve, z. B. ~55–65 % in `"auto"`, ~75–80 % in `"turbo"`). Innerhalb des Budgets entstehen **0 Bytes Temp-Disk-Writes**; erst bei Überlauf lagert `TempStore` die ältesten Datenblöcke automatisch LZ4-komprimiert auf echte Disk aus (**Spill-to-Disk**).
 
-Lies vor jeder Änderung die passende Phase in `IMPLEMENTATION_PLAN.md` sowie die bestehenden Typ- und Schnittstellen-Verträge in `src/csv_editor/engine/types.py` und `src/csv_editor/engine/csv_engine.py`.
+Lies vor jeder Änderung gezielt die passende Phase in `IMPLEMENTATION_PLAN.md` und die dort gelisteten `Relevante Dateien` (sowie `src/csv_editor/engine/types.py` und `src/csv_editor/engine/csv_engine.py` gezielt per Symbolsuche, wenn öffentliche Verträge oder Fassaden-Methoden betroffen sind).
 
 ---
 
@@ -55,3 +55,28 @@ Lies vor jeder Änderung die passende Phase in `IMPLEMENTATION_PLAN.md` sowie di
 8. **Sicherheit bei Python-Ausdrücken & Rezepten:**
    - Kein uneingeschränktes `eval()` mit vollen `__builtins__` (kein `__import__`, `open`, `exec`, `eval`, `compile`).
    - Importierte `.csvrecipe.json`-Dateien gelten als nicht vertrauenswürdig: Rezepte mit ausführbaren `python`-/`polars`-Ausdrücken dürfen nur nach expliziter Nutzer-Bestätigung (GUI-Warn-Dialog mit Code-Vorschau) bzw. CLI-Opt-in (`--allow-code`) ausgeführt werden.
+
+---
+
+## 3. Arbeitsweise, Phasen-Format & Test-Disziplin
+
+1. **Phasen-Format in `IMPLEMENTATION_PLAN.md` (keine Copy-Paste-Prompts):**
+   - Erstelle bei neuen Phasen (ab Phase 40) **keine Copy-Paste-Prompts** mehr (historische Phasen 1–39 bleiben unverändert).
+   - Jede neue Phase bzw. jedes Teilpaket enthält stattdessen verbindlich:
+     - **Status** (`offen` / `abgeschlossen`)
+     - **Relevante Dateien** (konkrete Dateipfade und ggf. gezielte Referenz-Abschnitte)
+     - **Aufgaben** & **Akzeptanzkriterien**
+     - **Ziel-Tests** (konkrete `pytest`-Dateien für die Entwicklungs-Iteration + neu zu ergänzende Tests)
+
+2. **Gezieltes Lesen & Token-Disziplin:**
+   - Lies primär die in der Phase unter **Relevante Dateien** aufgeführten Dateien. **Andere Dateien nur dann lesen, wenn es konkret etwas bringt** – keine pauschalen Voll-Reads unbeteiligter Module.
+   - **Pflicht-Caller-Check:** Bei jeder Signatur- oder Verhaltensänderung an einer geteilten Funktion/Klasse **immer** per Grep alle Aufrufer im Repo prüfen (und nur die betroffenen Aufrufstellen gezielt lesen), damit Refaktorings keine Caller stillschweigend brechen.
+   - Bei **großen Dateien (`> 500` Zeilen)** (u. a. `IMPLEMENTATION_PLAN.md`, `formulas.py`, `operations.py`, `importer.py`, `main_window.py`, `table_view.py`) immer zuerst per Grep/Symbolsuche die relevanten Stellen lokalisieren und nur gezielte Zeilenbereiche lesen statt die ganze Datei.
+   - Starte bei klar spezifizierten Phasen **keine Research-Subagents** (Subagents nur für echte breite Audits oder unabhängige Parallelarbeit nutzen).
+
+3. **Test-Reihenfolge (Fast-Fail) & volle Testsuite am Phasen-Ende:**
+   - Während der Implementierung zuerst `ruff check` + `mypy` (auf betroffenen Modulen) + die in der Phase genannten **`Ziel-Tests`** grün bringen.
+   - **Am Ende jeder Phase/Teilphase** läuft immer einmalig die vollständige Verifikation: `uv run ruff check .`, `uv run mypy` und die **volle `pytest`-Testsuite** (`uv run pytest`).
+
+4. **Phasen-Abschluss-Hygiene:**
+   - Nach erfolgreicher Umsetzung und grüner Voll-Testsuite den **Status** der Phase/Teilphase in `IMPLEMENTATION_PLAN.md` auf **`abgeschlossen`** aktualisieren, damit Folge-Chats sofort den aktuellen Projektstand erkennen.
