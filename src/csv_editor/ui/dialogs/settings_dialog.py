@@ -38,50 +38,13 @@ from csv_editor.engine.user_config import (
     save_user_config,
 )
 from csv_editor.i18n import t
-
-_EXPORT_ENCODINGS: tuple[str, ...] = (
-    "utf-8",
-    "utf-8-sig",
-    "cp1252",
-    "iso-8859-1",
-    "utf-16",
+from csv_editor.ui.dialogs._widgets import (
+    EXPORT_ENCODINGS,
+    get_delimiter_presets,
+    get_export_eol_options,
+    get_export_quote_options,
+    get_import_date_target_formats,
 )
-
-
-def _get_import_date_target_formats() -> tuple[tuple[str, str], ...]:
-    return (
-        (t("common.import_date_formats.iso"), "YYYY-MM-DD"),
-        (t("common.import_date_formats.de"), "TT.MM.JJJJ"),
-        (t("common.import_date_formats.us"), "MM/TT/JJJJ"),
-        (t("common.import_date_formats.iso_ts"), "JJJJ-MM-TT HH:MM:SS"),
-        (t("common.import_date_formats.de_ts"), "TT.MM.JJJJ HH:MM:SS"),
-    )
-
-
-def _get_export_delimiter_presets() -> tuple[tuple[str, str], ...]:
-    return (
-        (t("common.delimiters.semicolon"), ";"),
-        (t("common.delimiters.comma"), ","),
-        (t("common.delimiters.tab"), "\t"),
-        (t("common.delimiters.pipe"), "|"),
-        (t("common.delimiters.other"), "__custom__"),
-    )
-
-
-def _get_export_quote_options() -> tuple[tuple[str, str], ...]:
-    return (
-        (t("common.quotes.double"), '"'),
-        (t("common.quotes.single"), "'"),
-        (t("common.quotes.none"), ""),
-    )
-
-
-def _get_export_eol_options() -> tuple[tuple[str, ConcreteLineTerminator], ...]:
-    return (
-        (t("common.eol.crlf_desc"), "\r\n"),
-        (t("common.eol.lf_desc"), "\n"),
-        (t("common.eol.cr_desc"), "\r"),
-    )
 
 
 def _get_memory_mode_options() -> tuple[tuple[str, MemoryMode], ...]:
@@ -169,7 +132,7 @@ class SettingsDialog(QDialog):
         import_form.addRow("", self.warn_jagged_rows_check)
 
         self.import_date_target_combo = QComboBox(import_group)
-        for label, fmt in _get_import_date_target_formats():
+        for label, fmt in get_import_date_target_formats():
             self.import_date_target_combo.addItem(label, fmt)
         import_form.addRow(t("dialogs.settings.import_date_target"), self.import_date_target_combo)
 
@@ -183,7 +146,7 @@ class SettingsDialog(QDialog):
 
         delim_row = QHBoxLayout()
         self.export_delimiter_combo = QComboBox(export_group)
-        for label, value in _get_export_delimiter_presets():
+        for label, value in get_delimiter_presets():
             self.export_delimiter_combo.addItem(label, value)
         self.export_custom_delimiter_edit = QLineEdit(export_group)
         self.export_custom_delimiter_edit.setMaxLength(1)
@@ -196,16 +159,16 @@ class SettingsDialog(QDialog):
 
         self.export_encoding_combo = QComboBox(export_group)
         self.export_encoding_combo.setEditable(True)
-        self.export_encoding_combo.addItems(_EXPORT_ENCODINGS)
+        self.export_encoding_combo.addItems(EXPORT_ENCODINGS)
         export_form.addRow(t("dialogs.settings.export_encoding"), self.export_encoding_combo)
 
         self.export_quote_combo = QComboBox(export_group)
-        for label, value in _get_export_quote_options():
+        for label, value in get_export_quote_options():
             self.export_quote_combo.addItem(label, value)
         export_form.addRow(t("dialogs.settings.export_quote"), self.export_quote_combo)
 
         self.export_eol_combo = QComboBox(export_group)
-        for label, value in _get_export_eol_options():
+        for label, value in get_export_eol_options():
             self.export_eol_combo.addItem(label, value)
         export_form.addRow(t("dialogs.settings.export_eol"), self.export_eol_combo)
 

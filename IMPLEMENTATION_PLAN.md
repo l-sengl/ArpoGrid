@@ -3318,4 +3318,70 @@ Aufgabe – Implementiere Teilpaket 39c (UI-, Clipboard-, OOC- & CI/Packaging-H�
   * `tests/test_i18n.py`
 * **Abschluss-Check (am Ende von Phase 47):** `uv run ruff check .`, `uv run mypy`, volle Suite `uv run pytest`, danach Status von Phase 47 auf `abgeschlossen` setzen.
 
+---
+
+### Phase 48 (Gezieltes Wartbarkeits- & Entschlackungs-Refactoring: Monolith-Zerlegung, Duplikat-Abbau, Recalc-Härtung & CI bei 100 % stabilen Verträgen, ~2,5–3,5 Tage)
+
+> **Status:** `offen` *(Teilpakete: 48a `abgeschlossen` · 48b `abgeschlossen` · 48c `offen` · 48d `offen` · 48e `offen`)*
+> **Relevante Dateien:**
+> * **48a (`_editing.py` & Duplikat-Bereinigung):** `src/csv_editor/engine/_editing.py`, `src/csv_editor/engine/_cell_shift.py` *(neu)*, `src/csv_editor/engine/_polars_bootstrap.py`, `src/csv_editor/engine/temp_store.py` *(nur Mount-/Tmpfs- & `mkdir_private`-Helfer)*, `src/csv_editor/engine/importers/__init__.py`, `src/csv_editor/engine/importers/json_importer.py`, `src/csv_editor/engine/importers/xml_importer.py`, `src/csv_editor/ui/dialogs/_widgets.py` *(oder `_presets.py`)*, `src/csv_editor/ui/dialogs/export_dialog.py`, `src/csv_editor/ui/dialogs/import_wizard.py`, `src/csv_editor/ui/dialogs/text_to_cols.py`, `src/csv_editor/ui/dialogs/settings_dialog.py`.
+> * **48b (`formulas.py`-Entkopplung):** `src/csv_editor/engine/formulas.py` *(bleibt stabile Fassade mit Re-Exports)*, `src/csv_editor/engine/_calc_compiler.py` *(neu)*, `src/csv_editor/engine/_expression_ops.py` *(neu)*.
+> * **48c (`operations.py`-Domänen-Split):** `src/csv_editor/engine/operations.py` *(bleibt stabile Fassade mit Re-Exports)*, `src/csv_editor/engine/_ops_filter_sort.py` *(neu)*, `src/csv_editor/engine/_ops_find_replace.py` *(neu)*, `src/csv_editor/engine/_ops_stats_mass.py` *(neu)*.
+> * **48d (`main_window.py`-Menü/Action-Entlastung):** `src/csv_editor/ui/main_window.py` *(gezielt `_build_actions_and_menus` & Icon-Builder)*, `src/csv_editor/ui/_main_window_actions.py` *(neu)*.
+> * **48e (Formel-Recalc-Härtung & Push/PR-CI):** `src/csv_editor/engine/_formula_recalc.py`, `src/csv_editor/engine/csv_engine.py` *(gezielt Filter-/Recalc-Übergang)*, `tests/test_phase47_formula_recalc.py`, `.github/workflows/ci.yml` *(neu)*.
+> *(Pflicht-Caller-Check vor jeder Auslagerung; KEINE bestehenden öffentlichen Klassen-, Funktions- oder Modulpfade umbenennen/entfernen; keine neuen Cross-Module-Imports privater `_...`-Funktionen; `engine/` `PySide6`-frei, `ui/` `pyarrow`-frei!)*
+
+* **Architektur-Leitplanken & explizite Nicht-Ziele:**
+  * **Performance-Kerne nicht antasten:** `TempStore`-Spilling/Budgeting, Eco/Auto/Turbo-Strategien, Arrow-65k-Batch-Verarbeitung, `_out_of_core.py`, atomarer Export (`exporter.py`), Fast-Import vs. Fehlertoleranz-Fallback (`importer.py`) sowie `EditOverlay` bleiben in ihrer Logik unangetastet.
+  * **Keine Über-Modularisierung auf Vorrat:** `_autofill.py`, `importer.py`, `exporter.py`, `table_view.py` und `jagged_repair.py` werden nicht präventiv zerlegt; kein schwergewichtiges `controllers/`-Framework für `MainWindow`.
+  * **100 % Verhaltens- & Vertrags-Parität:** Alle bestehenden Import-Pfade (`csv_editor.engine.formulas`, `csv_editor.engine.operations`, `csv_editor.engine._editing`, `MainWindow`-Attribute/-Slots) bleiben durch saubere Re-Exports bzw. Fassaden-Methoden kompatibel.
+
+* **Aufgaben (schrittweise in 5 kompakten Teilpaketen umsetzbar):**
+  1. **48a – `_editing.py` aufräumen & echte Code-Duplikate kürzen:**
+     * `delete_cells_shift_op` (951 Zeilen) in `src/csv_editor/engine/_cell_shift.py` auslagern und intern sauber nach Strategien gliedern (kleines Overlay, Identity-Streaming, gefiltertes Streaming, vertikal vs. horizontal) — Algorithmen **nicht** künstlich zu einem Einheits-Pfad verschmelzen; `delete_cells_shift_op` in `_editing.py` re-exportieren.
+     * Doppelte Zell-/Formel-Update-Schleife aus `set_cells_op` und `materialize_and_set_cells_op` in einen gemeinsamen internen Batch-Helper zusammenführen (ohne pro-Zelle-Overhead).
+     * Doppelte Phantom-Materialisierungs- & Cleanup-Struktur in `materialize_and_fill_selection_op` und `materialize_and_fill_selection_blocks_op` über gemeinsamen internen Helper vereinfachen.
+     * Echte modulübergreifende Duplikate abbauen:
+       * `temp_store.py`: duplizierte Linux-Mount-/Tmpfs- & `0o700`-Mkdir-Logik über öffentliche Stdlib-Helfer aus `_polars_bootstrap.py` (`is_tmpfs_path_stdlib`, `mkdir_private`) wiederverwenden (ohne `_polars_bootstrap.py` mit Heavy-Imports zu belasten).
+       * `ui/dialogs/`: identische Presets (`get_delimiter_presets()`, `get_import_date_target_formats()`) zentral in `ui/dialogs/_widgets.py` (oder `_presets.py`) bündeln und in `export_dialog.py`, `import_wizard.py`, `text_to_cols.py` und `settings_dialog.py` nutzen.
+       * `engine/importers/`: identisches `unique_headers()` zwischen `json_importer.py` und `xml_importer.py` in `importers/__init__.py` (oder `importers/_common.py`) zusammenführen.
+  2. **48b – `formulas.py` (4.633 Zeilen) entkoppeln:**
+     * `FormulaCompiler` (1.587 Zeilen) in `src/csv_editor/engine/_calc_compiler.py` auslagern und die 1.241-Zeilen-Methode `_compile` intern in klare Funktionsgruppen-Methoden/Dispatch-Helfer (Arithmetik/Logik, Text, Datum, Aggregat/Lookup) strukturieren.
+     * Berechnete Spalten (Python-/Polars-Expressions: `_build_polars_expr_from_text`, `_analyze_python_expr_columns`, `_eval_python_batch`, `eval_batch_polars_series`, `preview_expression_op`, `apply_expression_column_op`) in `src/csv_editor/engine/_expression_ops.py` auslagern.
+     * `formulas.py` re-exportiert alle bisher dort verfügbaren Symbole unverändert (Null Bruch in den 20+ Formel-Testdateien).
+  3. **48c – `operations.py` (4.128 Zeilen) nach Domänen trennen:**
+     * Filter/Sort (`_build_filter_expr`, `_evaluate_staged_filters_to_row_ids`, `apply_filters_and_sort_op`, `distinct_column_sample_op`) nach `_ops_filter_sort.py` auslagern.
+     * Suchen & Ersetzen (`find_next_op`, `replace_all_op`, `replace_in_selection_op`) nach `_ops_find_replace.py` auslagern.
+     * Auswahl-Statistiken & Massen-Operationen (`compute_selection_stats_op`, `delete_every_nth_row_op`, `deduplicate_op`, `transform_text_op`, `split_text_to_columns_op`) nach `_ops_stats_mass.py` auslagern.
+     * `operations.py` bleibt dünne Fassade mit stabilen Re-Exports aller öffentlichen `*_op`-Funktionen.
+  4. **48d – `main_window.py` gezielt entlasten (fassaden-schonend):**
+     * Den 351-Zeilen-Block `_build_actions_and_menus()` sowie die lokalen `QPainterPath`-Icon-Builder-Funktionen in `src/csv_editor/ui/_main_window_actions.py` auslagern.
+     * Sämtliche `QAction`-Attribute (`self.action_...`), Menüs und Slots auf `MainWindow` bleiben 1:1 unter identischen Namen erhalten (Null Bruch in den 37 `main_window`-Testdateien).
+  5. **48e – Formel-Recalc-Härtung, Tarjan-Edge-Case-Tests & Push/PR-CI:**
+     * **Ausgefilterte Formeln nach Filter-Entfernen (`_formula_recalc.py`, `csv_engine.py`):** Während eines aktiven Filters bleiben versteckte Formeln weiterhin bewusst unangetastet (visuelle Koordinaten!). Wurde während aktivem Filter editiert (`cur_formulas` nicht leer), sorgt ein leichtgewichtiges Stale-Tracking beim Entfernen/Ändern von Filtern dafür, dass wieder sichtbare abhängige Formeln automatisch (mit `AUTO_RECALC_CELL_LIMIT`-Schutz) bzw. per `F9` vollständig aktuell sind (Zero-Overhead bei `cur_formulas == {}`).
+     * **`updated_cells`-RAM-Cap (`_formula_recalc.py`):** Bei großen Recalcs (z. B. `F9` über viele tausend Formeln) `RecalcResult.updated_cells` oberhalb eines UI-Caps (z. B. `2_000`) nicht weiter unbegrenzt akkumulieren (UI invalidiert bei großem Recalc ohnehin den `PageCache`).
+     * **Zusätzliche Tarjan-/Graph- & Skalierungstests (`tests/test_phase47_formula_recalc.py`):**
+       * Filter an → referenzierte Zelle ändern → Filter aus → wieder sichtbare Formel aktuell (inkl. `F9` & `Undo`).
+       * Mehrere unabhängige Zyklen gleichzeitig (inkl. Erzeugung in einem Bulk-Edit) sowie Spalten-/Bereichs-Zyklus (`A1 = =SUM(B1:B3)` & `B2 = =A1+1`).
+       * Lange Abhängigkeitskette (`>= 1_000` Knoten) ohne `RecursionError` + kompakter `F9`-Skalierungstest (`10_000` Formeln) mit begrenztem `updated_cells`.
+     * **CI-Workflow (`.github/workflows/ci.yml`):** Schlanker GitHub-Actions-Workflow bei `push` auf `main` und `pull_request` (`uv run ruff check .`, `uv run mypy`, `uv run pytest -q`).
+
+* **Akzeptanzkriterien:**
+  1. Keine öffentliche Signatur, kein Datenmodell (`types.py`) und kein bestehender Importpfad wurde gebrochen; alle Re-Exports funktionieren 1:1.
+  2. `_editing.py` enthält keine 950-Zeilen-Funktion und keine kopierte Zell-/Formel-Update-Schleife mehr; `delete_cells_shift_op` ist klar nach Strategien gegliedert.
+  3. `formulas.py` und `operations.py` sind schlanke, gut navigierbare Fassaden; `FormulaCompiler._compile` ist in überschaubare Teilfunktionen zerlegt.
+  4. Die benannten Duplikate in `temp_store.py`/`_polars_bootstrap.py`, `ui/dialogs/` und `importers/` sind ohne Verhaltensänderung konsolidiert; `_polars_bootstrap.py` bleibt 100 % stdlib-only.
+  5. Ausgefilterte Formeln zeigen nach Edit + Filter-Entfernen keinen veralteten Cache-Wert mehr; `updated_cells` wächst bei großen `F9`-Läufen nicht unbegrenzt; alle neuen Tarjan-/Ketten-/Filter-Tests sowie `.github/workflows/ci.yml` sind sauber integriert.
+  6. Keine neuen Cross-Module-Imports privater `_...`-Funktionen; `engine/` bleibt `PySide6`-frei, `ui/` bleibt `pyarrow`-frei; keine i18n-Regression.
+  7. `uv run ruff check .`, `uv run mypy` und die gesamte `uv run pytest`-Suite laufen komplett grün.
+
+* **Ziel-Tests (während Entwicklung):**
+  * **48a:** `tests/test_engine_editoops_undo.py`, `tests/test_phase47_formula_recalc.py`, `tests/test_temp_store_and_ooc.py`, `tests/test_phase43_lifecycle_and_ooc_hardening.py`, `tests/test_phase36_json_importer.py`, `tests/test_phase37_xml_importer.py`, `tests/test_import_wizard_column_dropdowns.py`, `tests/test_phase26_user_config_and_settings.py`
+  * **48b:** `tests/test_formulas_and_python.py`, `tests/test_phase30_calc_formulas.py`, `tests/test_phase34e_calc_functions.py`, `tests/test_phase47_formula_recalc.py`
+  * **48c:** `tests/test_filter_sort_mass_ops.py`, `tests/test_phase27_regex_filter.py`, `tests/test_phase45_unique_filters.py`, `tests/test_phase46_ui_hygiene_and_standard_filter.py`, `tests/test_phase24_replace_selection_and_toolbar.py`
+  * **48d:** `tests/test_ui_table_and_clipboard.py`, `tests/test_phase46_ui_hygiene_and_standard_filter.py`, `tests/test_i18n.py`
+  * **48e:** `tests/test_phase47_formula_recalc.py`, `tests/test_formulas_and_python.py`, `tests/test_filter_sort_mass_ops.py`
+* **Abschluss-Check (am Ende von Phase 48):** `uv run ruff check .`, `uv run mypy`, volle Suite `uv run pytest`, danach Status von Phase 48 (und aller Teilpakete 48a–48e) auf `abgeschlossen` setzen.
+
+
 

@@ -25,40 +25,12 @@ from csv_editor.engine.types import ConcreteLineTerminator, CsvExportConfig
 from csv_editor.engine.user_config import UserConfig, load_user_config, save_user_config
 from csv_editor.i18n import t
 from csv_editor.ui._text_safety import safe_plain_dialog_text
-
-_EXPORT_ENCODINGS: tuple[str, ...] = (
-    "utf-8",
-    "utf-8-sig",
-    "cp1252",
-    "iso-8859-1",
-    "utf-16",
+from csv_editor.ui.dialogs._widgets import (
+    EXPORT_ENCODINGS,
+    get_delimiter_presets,
+    get_export_eol_options,
+    get_export_quote_options,
 )
-
-
-def _get_delimiter_presets() -> tuple[tuple[str, str], ...]:
-    return (
-        (t("common.delimiters.semicolon"), ";"),
-        (t("common.delimiters.comma"), ","),
-        (t("common.delimiters.tab"), "\t"),
-        (t("common.delimiters.pipe"), "|"),
-        (t("common.delimiters.other"), "__custom__"),
-    )
-
-
-def _get_quote_options() -> tuple[tuple[str, str], ...]:
-    return (
-        (t("common.quotes.double"), '"'),
-        (t("common.quotes.single"), "'"),
-        (t("common.quotes.none"), ""),
-    )
-
-
-def _get_eol_options() -> tuple[tuple[str, ConcreteLineTerminator], ...]:
-    return (
-        (t("common.eol.crlf_desc"), "\r\n"),
-        (t("common.eol.lf_desc"), "\n"),
-        (t("common.eol.cr_desc"), "\r"),
-    )
 
 
 class ExportDialog(QDialog):
@@ -102,13 +74,13 @@ class ExportDialog(QDialog):
         # Encoding
         self.encoding_combo = QComboBox(self)
         self.encoding_combo.setEditable(True)
-        self.encoding_combo.addItems(_EXPORT_ENCODINGS)
+        self.encoding_combo.addItems(EXPORT_ENCODINGS)
         form.addRow(t("dialogs.export.encoding"), self.encoding_combo)
 
         # Delimiter
         delim_row = QHBoxLayout()
         self.delimiter_combo = QComboBox(self)
-        for label, value in _get_delimiter_presets():
+        for label, value in get_delimiter_presets():
             self.delimiter_combo.addItem(label, value)
         self.custom_delimiter_edit = QLineEdit(self)
         self.custom_delimiter_edit.setMaxLength(1)
@@ -121,13 +93,13 @@ class ExportDialog(QDialog):
 
         # Quote char
         self.quote_combo = QComboBox(self)
-        for label, value in _get_quote_options():
+        for label, value in get_export_quote_options():
             self.quote_combo.addItem(label, value)
         form.addRow(t("dialogs.export.quote"), self.quote_combo)
 
         # Line terminator
         self.eol_combo = QComboBox(self)
-        for label, value in _get_eol_options():
+        for label, value in get_export_eol_options():
             self.eol_combo.addItem(label, value)
         form.addRow(t("dialogs.export.eol"), self.eol_combo)
 

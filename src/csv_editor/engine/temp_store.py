@@ -16,11 +16,8 @@ import atexit
 import gc
 import logging
 import os
-import posixpath
 import re
 import shutil
-import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -34,35 +31,26 @@ import psutil
 import pyarrow as pa
 import pyarrow.ipc as pa_ipc
 
+from csv_editor.engine._polars_bootstrap import (
+    is_tmpfs_path_stdlib,
+    mkdir_private,
+    resolve_disk_temp_root_stdlib,
+)
 from csv_editor.engine.types import MemoryMode, MemoryStatus
 
 _logger = logging.getLogger(__name__)
 
 _SESSION_DIR_RE = re.compile(r"^csv_editor_(\d+)_[0-9a-fA-F]+$")
-_MOUNT_OCTAL_RE = re.compile(r"\\([0-7]{3})")
 STALE_SESSION_MIN_AGE_SECONDS: float = 24 * 3600.0
 OS_RAM_RESERVE_BYTES: int = 512 * 1024 * 1024
 ECO_CACHE_BUDGET_BYTES: int = 128 * 1024 * 1024
 MIN_CACHE_BUDGET_BYTES: int = 1 * 1024 * 1024
-_TMPFS_FS_TYPES: frozenset[str] = frozenset({"tmpfs", "ramfs"})
 _PROC_HANDLE = psutil.Process(os.getpid())
 MAX_OPEN_READERS: int = 128
 
 _POLARS_ENV_LOCK = threading.Lock()
 _POLARS_ENV_STACK: list[tuple[int, dict[str, str]]] = []
 _POLARS_ENV_ORIGINAL: dict[str, str | None] | None = None
-
-
-def _mkdir_private(path: Path) -> None:
-    """Create a directory atomically with private `0o700` permissions on POSIX."""
-    if os.name == "posix":
-        os.mkdir(path, 0o700)
-        try:
-            os.chmod(path, 0o700)
-        except OSError:
-            pass
-    else:
-        os.mkdir(path)
 
 
 def _atexit_close_store(store_ref: weakref.ReferenceType[TempStore]) -> None:
@@ -81,39 +69,15 @@ def _lz4_ipc_write_options() -> pa_ipc.IpcWriteOptions:
     return pa_ipc.IpcWriteOptions(compression=None)
 
 
-def _unescape_mount_path(raw: str) -> str:
-    """Decode octal escape sequences (e.g. `\\040` for space) in `/proc/mounts` paths."""
-    return _MOUNT_OCTAL_RE.sub(lambda m: chr(int(m.group(1), 8)), raw)
-
-
-def _normalize_mount_check_path(path: Path, *, use_posix_raw: bool) -> str:
-    raw = str(path)
-    if use_posix_raw:
-        return posixpath.normpath(raw.replace("\\", "/"))
+def _psutil_disk_mounts() -> list[tuple[str, str]]:
+    """Fallback mount table via `psutil.disk_partitions` when `/proc/mounts` is unavailable."""
     try:
-        resolved = os.path.realpath(raw)
-    except OSError:
-        resolved = os.path.abspath(raw)
-    return posixpath.normpath(resolved.replace("\\", "/"))
-
-
-def _match_mount_fstype(target_norm: str, mounts: list[tuple[str, str]]) -> str | None:
-    """Return the filesystem type of the longest matching mountpoint prefix for `target_norm`."""
-    best_len = -1
-    best_fs: str | None = None
-    for mp_raw, fstype in mounts:
-        mp = posixpath.normpath(mp_raw)
-        if mp == "/":
-            matched = target_norm.startswith("/")
-            mp_len = 1
-        else:
-            mp_clean = mp.rstrip("/")
-            matched = target_norm == mp_clean or target_norm.startswith(mp_clean + "/")
-            mp_len = len(mp_clean)
-        if matched and mp_len > best_len:
-            best_len = mp_len
-            best_fs = fstype
-    return best_fs
+        return [
+            (part.mountpoint.replace("\\", "/"), (part.fstype or "").lower())
+            for part in psutil.disk_partitions(all=True)
+        ]
+    except (psutil.Error, OSError):
+        return []
 
 
 def is_tmpfs_path(
@@ -122,28 +86,11 @@ def is_tmpfs_path(
     proc_mounts_path: Path | None = None,
 ) -> bool:
     """Return True if `path` resides on a RAM-backed Linux `tmpfs`/`ramfs` mount."""
-    use_posix_raw = proc_mounts_path is not None and not sys.platform.startswith("linux")
-    target_norm = _normalize_mount_check_path(path, use_posix_raw=use_posix_raw)
-    mounts_file = proc_mounts_path if proc_mounts_path is not None else Path("/proc/mounts")
-
-    mounts: list[tuple[str, str]] = []
-    try:
-        with open(mounts_file, encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                parts = line.split()
-                if len(parts) >= 3:
-                    mounts.append((_unescape_mount_path(parts[1]), parts[2].lower()))
-    except OSError:
-        if proc_mounts_path is not None:
-            return False
-        try:
-            for part in psutil.disk_partitions(all=True):
-                mounts.append((part.mountpoint.replace("\\", "/"), (part.fstype or "").lower()))
-        except (psutil.Error, OSError):
-            return False
-
-    fstype = _match_mount_fstype(target_norm, mounts)
-    return fstype in _TMPFS_FS_TYPES
+    return is_tmpfs_path_stdlib(
+        path,
+        proc_mounts_path=proc_mounts_path,
+        fallback_mounts=_psutil_disk_mounts,
+    )
 
 
 def resolve_default_temp_root(
@@ -155,47 +102,14 @@ def resolve_default_temp_root(
     linux_fallback_candidates: tuple[Path, ...] | None = None,
 ) -> Path:
     """Resolve the TempStore root directory, avoiding Linux RAM-backed `tmpfs` `/tmp` mounts."""
-    if temp_root is not None:
-        return Path(temp_root)
-
-    base_tmp = (
-        Path(default_temp_dir)
-        if default_temp_dir is not None
-        else Path(tempfile.gettempdir())
+    return resolve_disk_temp_root_stdlib(
+        temp_root=temp_root,
+        platform_name=platform_name,
+        proc_mounts_path=proc_mounts_path,
+        default_temp_dir=default_temp_dir,
+        linux_fallback_candidates=linux_fallback_candidates,
+        is_tmpfs_fn=is_tmpfs_path,
     )
-    plat = sys.platform if platform_name is None else platform_name
-    if not plat.startswith("linux"):
-        return base_tmp
-
-    if not is_tmpfs_path(base_tmp, proc_mounts_path=proc_mounts_path):
-        return base_tmp
-
-    if linux_fallback_candidates is not None:
-        candidates = linux_fallback_candidates
-    else:
-        xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
-        cache_base = Path(xdg_cache) if xdg_cache else (Path.home() / ".cache")
-        candidates = (cache_base / "ArpoGrid" / "tmp", Path("/var/tmp"))
-
-    for cand in candidates:
-        if is_tmpfs_path(cand, proc_mounts_path=proc_mounts_path):
-            continue
-        # Only create/test disk writability when running on real Linux or explicit test dirs
-        if proc_mounts_path is not None and not sys.platform.startswith("linux"):
-            return cand
-        try:
-            cand.mkdir(parents=True, exist_ok=True)
-            if os.access(cand, os.W_OK):
-                return cand
-        except OSError:
-            continue
-
-    _logger.warning(
-        "Linux temporary directory %s resides on RAM-backed tmpfs and no writable "
-        "disk fallback was available; disk spilling may consume RAM.",
-        base_tmp,
-    )
-    return base_tmp
 
 
 def compute_cache_budget_bytes(
@@ -780,10 +694,10 @@ class TempStore:
             cleanup_stale_sessions(temp_root=base_root)
         session_name = f"csv_editor_{os.getpid()}_{uuid.uuid4().hex[:12]}"
         raw_session_dir = base_root / session_name
-        _mkdir_private(raw_session_dir)
+        mkdir_private(raw_session_dir)
         self._session_dir = raw_session_dir.resolve()
         raw_polars_dir = self._session_dir / "_polars_ooc"
-        _mkdir_private(raw_polars_dir)
+        mkdir_private(raw_polars_dir)
         self._polars_temp_dir = raw_polars_dir.resolve()
 
         self._lock = threading.RLock()

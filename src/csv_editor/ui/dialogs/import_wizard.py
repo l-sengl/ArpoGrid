@@ -46,7 +46,11 @@ from csv_editor.engine.types import (
 from csv_editor.engine.user_config import UserConfig, load_user_config, save_user_config
 from csv_editor.i18n import t
 from csv_editor.ui._text_safety import escape_html
-from csv_editor.ui.dialogs._widgets import LazyPopupComboBox
+from csv_editor.ui.dialogs._widgets import (
+    LazyPopupComboBox,
+    get_delimiter_presets,
+    get_import_date_target_formats,
+)
 from csv_editor.ui.dialogs.jagged_repair_dialog import JaggedRepairDialog
 
 _COMMON_ENCODINGS: tuple[str, ...] = (
@@ -59,16 +63,6 @@ _COMMON_ENCODINGS: tuple[str, ...] = (
     "utf-16-be",
     "latin-1",
 )
-
-
-def _get_delimiter_presets() -> tuple[tuple[str, str], ...]:
-    return (
-        (t("common.delimiters.semicolon"), ";"),
-        (t("common.delimiters.comma"), ","),
-        (t("common.delimiters.tab"), "\t"),
-        (t("common.delimiters.pipe"), "|"),
-        (t("common.delimiters.other"), "__custom__"),
-    )
 
 
 def _get_quote_options() -> tuple[tuple[str, str | None], ...]:
@@ -85,16 +79,6 @@ def _get_eol_options() -> tuple[tuple[str, LineTerminatorOption], ...]:
         (t("common.eol.crlf"), "\r\n"),
         (t("common.eol.lf"), "\n"),
         (t("common.eol.cr"), "\r"),
-    )
-
-
-def _get_import_date_target_formats() -> tuple[tuple[str, str], ...]:
-    return (
-        (t("common.import_date_formats.iso"), "YYYY-MM-DD"),
-        (t("common.import_date_formats.de"), "TT.MM.JJJJ"),
-        (t("common.import_date_formats.us"), "MM/TT/JJJJ"),
-        (t("common.import_date_formats.iso_ts"), "JJJJ-MM-TT HH:MM:SS"),
-        (t("common.import_date_formats.de_ts"), "TT.MM.JJJJ HH:MM:SS"),
     )
 
 
@@ -192,7 +176,7 @@ class ImportWizardDialog(QDialog):
 
         delim_row = QHBoxLayout()
         self.delimiter_combo = QComboBox(self)
-        for label, value in _get_delimiter_presets():
+        for label, value in get_delimiter_presets():
             self.delimiter_combo.addItem(label, value)
         self.custom_delimiter_edit = QLineEdit(self)
         self.custom_delimiter_edit.setMaxLength(1)
@@ -309,7 +293,7 @@ class ImportWizardDialog(QDialog):
 
         preview_header_row.addWidget(QLabel(t("dialogs.import_wizard.date_target"), self))
         self.date_target_format_combo = QComboBox(self)
-        for label, fmt in _get_import_date_target_formats():
+        for label, fmt in get_import_date_target_formats():
             self.date_target_format_combo.addItem(label, fmt)
         preview_header_row.addWidget(self.date_target_format_combo)
 

@@ -27,18 +27,7 @@ from csv_editor.engine.csv_engine import CsvEngine
 from csv_editor.engine.types import ColumnRef, excel_col_name
 from csv_editor.engine.user_config import UserConfig, load_user_config
 from csv_editor.i18n import t
-
-
-def _get_delimiter_presets() -> list[tuple[str, str | None]]:
-    return [
-        (t("common.delimiters.comma"), ","),
-        (t("common.delimiters.semicolon"), ";"),
-        (t("common.delimiters.tab"), "\t"),
-        (t("common.delimiters.hyphen"), "-"),
-        (t("common.delimiters.space"), " "),
-        (t("common.delimiters.pipe"), "|"),
-        (t("common.delimiters.custom"), None),
-    ]
+from csv_editor.ui.dialogs._widgets import get_text_to_cols_delimiter_presets
 
 PREVIEW_ROW_LIMIT: int = 20
 
@@ -82,7 +71,7 @@ class TextToColumnsDialog(QDialog):
 
         delim_row = QHBoxLayout()
         self.delim_combo = QComboBox(self)
-        for label, delim in _get_delimiter_presets():
+        for label, delim in get_text_to_cols_delimiter_presets():
             self.delim_combo.addItem(label, delim)
         self.delim_combo.currentIndexChanged.connect(self._on_delim_preset_changed)
 

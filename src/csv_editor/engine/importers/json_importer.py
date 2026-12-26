@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from csv_editor.engine import importer, sniffer
+from csv_editor.engine.importers import unique_headers
 from csv_editor.engine.temp_store import TempStore
 from csv_editor.engine.types import (
     BATCH_SIZE,
@@ -597,7 +598,7 @@ def sniff_json(
     for row in flat_rows:
         for k in row:
             keys.setdefault(k, None)
-    headers = _unique_headers(list(keys))
+    headers = unique_headers(list(keys))
     text_rows: list[list[str]] = []
     if headers:
         text_rows.append(headers)
@@ -635,21 +636,6 @@ def sniff_json(
         available_json_paths=list(layout.available_paths),
         json_layout=layout.kind,
     )
-
-
-def _unique_headers(keys: list[str]) -> list[str]:
-    """Replace empty names and de-duplicate so the table never gets clashing headers."""
-    seen: set[str] = set()
-    out: list[str] = []
-    for i, k in enumerate(keys):
-        name = k if k else f"col_{i + 1}"
-        base, n = name, 2
-        while name in seen:
-            name = f"{base}_{n}"
-            n += 1
-        seen.add(name)
-        out.append(name)
-    return out
 
 
 # ----------------------------------------------------------------------------
@@ -726,7 +712,7 @@ def import_json_to_ipc(
             unparsable_overrides_out=unparsable_overrides_out,
             diagnostics_out=local_diag,
         )
-        headers = _unique_headers(ordered_keys)
+        headers = unique_headers(ordered_keys)
         named_cols = tuple(
             dataclasses.replace(col, name=headers[idx])
             if idx < len(headers)

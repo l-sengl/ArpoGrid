@@ -9,6 +9,7 @@ IMPORTANT: No PySide6 imports are permitted in this package.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -43,6 +44,21 @@ XML_EXTENSIONS: frozenset[str] = frozenset({".xml"})
 SPREADSHEET_EXTENSIONS: frozenset[str] = frozenset({".xlsx", ".xlsm", ".xls", ".xlsb", ".ods"})
 
 _OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+
+
+def unique_headers(keys: Sequence[str]) -> list[str]:
+    """Replace empty names and de-duplicate so imported tables never get clashing headers."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for i, k in enumerate(keys):
+        name = k if k else f"col_{i + 1}"
+        base, n = name, 2
+        while name in seen:
+            name = f"{base}_{n}"
+            n += 1
+        seen.add(name)
+        out.append(name)
+    return out
 
 
 def is_spreadsheet_extension(path: Path | str) -> bool:

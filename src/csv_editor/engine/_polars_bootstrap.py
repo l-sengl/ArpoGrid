@@ -20,7 +20,7 @@ import sys
 import tempfile
 import threading
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 _logger = logging.getLogger(__name__)
@@ -35,7 +35,7 @@ _BOOTSTRAP_SPILL_DIR: Path | None = None
 _ATEXIT_REGISTERED = False
 
 
-def _mkdir_private(path: Path) -> None:
+def mkdir_private(path: Path) -> None:
     """Create a directory atomically with private `0o700` permissions on POSIX."""
     if os.name == "posix":
         os.mkdir(path, 0o700)
@@ -45,6 +45,9 @@ def _mkdir_private(path: Path) -> None:
             pass
     else:
         os.mkdir(path)
+
+
+_mkdir_private = mkdir_private
 
 
 def _unescape_mount_path(raw: str) -> str:
@@ -84,6 +87,7 @@ def is_tmpfs_path_stdlib(
     path: Path,
     *,
     proc_mounts_path: Path | None = None,
+    fallback_mounts: Callable[[], Sequence[tuple[str, str]]] | None = None,
 ) -> bool:
     """Return True if `path` resides on a Linux RAM-backed `tmpfs`/`ramfs` mount (stdlib-only)."""
     use_posix_raw = proc_mounts_path is not None and not sys.platform.startswith("linux")
@@ -98,7 +102,9 @@ def is_tmpfs_path_stdlib(
                 if len(parts) >= 3:
                     mounts.append((_unescape_mount_path(parts[1]), parts[2].lower()))
     except OSError:
-        return False
+        if proc_mounts_path is not None or fallback_mounts is None:
+            return False
+        mounts.extend(fallback_mounts())
 
     fstype = _match_mount_fstype(target_norm, mounts)
     return fstype in _TMPFS_FS_TYPES
@@ -111,6 +117,7 @@ def resolve_disk_temp_root_stdlib(
     proc_mounts_path: Path | None = None,
     default_temp_dir: Path | None = None,
     linux_fallback_candidates: tuple[Path, ...] | None = None,
+    is_tmpfs_fn: Callable[..., bool] | None = None,
 ) -> Path:
     """Resolve a real-disk temporary root directory without importing heavy libraries."""
     if temp_root is not None:
@@ -125,7 +132,8 @@ def resolve_disk_temp_root_stdlib(
     if not plat.startswith("linux"):
         return base_tmp
 
-    if not is_tmpfs_path_stdlib(base_tmp, proc_mounts_path=proc_mounts_path):
+    check_tmpfs = is_tmpfs_path_stdlib if is_tmpfs_fn is None else is_tmpfs_fn
+    if not check_tmpfs(base_tmp, proc_mounts_path=proc_mounts_path):
         return base_tmp
 
     if linux_fallback_candidates is not None:
@@ -136,7 +144,7 @@ def resolve_disk_temp_root_stdlib(
         candidates = (cache_base / "ArpoGrid" / "tmp", Path("/var/tmp"))
 
     for cand in candidates:
-        if is_tmpfs_path_stdlib(cand, proc_mounts_path=proc_mounts_path):
+        if check_tmpfs(cand, proc_mounts_path=proc_mounts_path):
             continue
         if proc_mounts_path is not None and not sys.platform.startswith("linux"):
             return cand
@@ -268,7 +276,7 @@ def bootstrap_polars_ooc_env(
                         base_root
                         / f"arpogrid_polars_ooc_{os.getpid()}_{uuid.uuid4().hex[:8]}"
                     )
-                    _mkdir_private(candidate)
+                    mkdir_private(candidate)
                     prev_dir = _BOOTSTRAP_SPILL_DIR
                     _BOOTSTRAP_SPILL_DIR = candidate.resolve()
                     if prev_dir is not None and prev_dir != _BOOTSTRAP_SPILL_DIR:
