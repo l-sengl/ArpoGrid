@@ -656,7 +656,7 @@ def test_phase39_ci_sha_pinning_frozen_sync_and_packaging_hygiene() -> None:
         for m in any_uses_re.finditer(text):
             assert sha_re.search(m.group(0)), f"Unpinned action in {wf.name}: {m.group(0)}"
         if "uv sync" in text:
-            assert "uv sync --frozen --extra dev" in text
+            assert "uv sync --locked --extra dev" in text
 
     for script_rel in (
         "packaging/linux/build_linux.sh",

@@ -7,6 +7,7 @@ from __future__ import annotations
 import ast
 import math
 import os
+import posixpath
 import sys
 import threading
 import time
@@ -247,13 +248,25 @@ def test_compute_cache_budget_bytes_respects_os_reserve() -> None:
 
 def test_linux_tmpfs_detection_and_real_disk_fallback(tmp_path: Path) -> None:
     """Detect Linux `tmpfs`/`ramfs` mounts from `/proc/mounts` and fall back to real disk."""
+    real_disk_home = tmp_path / "real_disk_home"
+    real_disk_home.mkdir()
+    real_disk_home_norm = posixpath.normpath(
+        (
+            os.path.realpath(str(real_disk_home))
+            if sys.platform.startswith("linux")
+            else str(real_disk_home)
+        ).replace("\\", "/")
+    )
+    real_disk_mount = real_disk_home_norm.replace(" ", "\\040")
+
     mounts = tmp_path / "proc_mounts"
     mounts.write_text(
         "/dev/nvme0n1p2 / ext4 rw,relatime 0 0\n"
         "tmpfs /tmp tmpfs rw,nosuid,nodev,size=4096M 0 0\n"
         "ramfs /mnt/ram\\040disk ramfs rw 0 0\n"
         "/dev/nvme0n1p3 /var/tmp xfs rw,relatime 0 0\n"
-        "/dev/nvme0n1p4 /home ext4 rw,relatime 0 0\n",
+        "/dev/nvme0n1p4 /home ext4 rw,relatime 0 0\n"
+        f"/dev/nvme0n1p5 {real_disk_mount} ext4 rw,relatime 0 0\n",
         encoding="utf-8",
     )
 
@@ -265,15 +278,17 @@ def test_linux_tmpfs_detection_and_real_disk_fallback(tmp_path: Path) -> None:
         is_tmpfs_path(Path("/home/alice/.cache/ArpoGrid/tmp"), proc_mounts_path=mounts) is False
     )
 
-    # Linux with /tmp on tmpfs -> picks XDG/home cache dir on real disk first
+    # Linux with /tmp on tmpfs -> picks writable XDG/home cache dir on real disk first
+    cache_candidate = real_disk_home / ".cache" / "ArpoGrid" / "tmp"
+    assert is_tmpfs_path(cache_candidate, proc_mounts_path=mounts) is False
     chosen = resolve_default_temp_root(
         None,
         platform_name="linux",
         proc_mounts_path=mounts,
         default_temp_dir=Path("/tmp"),
-        linux_fallback_candidates=(Path("/home/alice/.cache/ArpoGrid/tmp"), Path("/var/tmp")),
+        linux_fallback_candidates=(cache_candidate, Path("/var/tmp")),
     )
-    assert chosen == Path("/home/alice/.cache/ArpoGrid/tmp")
+    assert chosen == cache_candidate
 
     # If first candidate is also on tmpfs -> skips to /var/tmp
     chosen2 = resolve_default_temp_root(
