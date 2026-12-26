@@ -89,6 +89,7 @@ class CsvEngine:
         self._last_import_config: CsvImportConfig | None = None
         self._last_repair_summary: jagged_repair.JaggedRepairSummary | None = None
         self._last_recalc_info: tuple[int, _formula_recalc.RecalcResult] | None = None
+        self._stale_formulas_by_snap: dict[int, _formula_recalc.FilteredStaleState] = {}
 
     # --- Internal Snapshot, Pinning, Commit & TempStore GC Helpers ---
 
@@ -118,7 +119,7 @@ class CsvEngine:
         ) = _lifecycle.gc_engine_store(
             self._temp_store, self._iter_live_snapshots(), self._pinned_snapshots,
             self._is_snapshot_retained_locked, self._overlays, self._formulas,
-            self._formula_errors, self._recipe_steps_by_snap,
+            self._formula_errors, self._recipe_steps_by_snap, self._stale_formulas_by_snap,
         )
         return removed
 
@@ -192,7 +193,7 @@ class CsvEngine:
         self._recipe_steps_by_snap = {id(snapshot): ()}
         self._last_import_diagnostics = diagnostics or eng_types.ImportDiagnostics()
         self._last_import_config, self._last_repair_summary = import_cfg_obj, repair_summary
-        self._last_recalc_info = None
+        self._last_recalc_info, self._stale_formulas_by_snap = None, {}
         self._gc_temp_store()
         return snapshot
 
@@ -214,6 +215,7 @@ class CsvEngine:
         *, expected_snapshot: TableSnapshot | None = None,
         expected_generation: int | None = None, cancel: CancelToken | None = None,
         formula_errors: dict[str, dict[int, str | None]] | None = None,
+        stale_override: tuple[_formula_recalc.FilteredStaleState | None] | None = None,
     ) -> TableSnapshot:
         """Commit an immutable snapshot with CAS check, MAX_UNDO_STEPS, and targeted GC."""
         with self._lock:
@@ -228,6 +230,7 @@ class CsvEngine:
                 recipe_steps_by_snap=self._recipe_steps_by_snap, undo_stack=self._undo_stack,
                 redo_stack=self._redo_stack, enable_undo=self._enable_undo,
                 next_overlay_version=self._next_overlay_version,
+                stale_by_snap=self._stale_formulas_by_snap, stale_override=stale_override,
             )
             self._current_snapshot = snapshot
             if (active_scope := self._temp_store.active_staging_scope()) is not None:
@@ -249,6 +252,7 @@ class CsvEngine:
         expected_generation: int | None = None, cancel: CancelToken | None = None,
         formula_errors: dict[str, dict[int, str | None]] | None = None,
         recalc: _formula_recalc.RecalcResult | None = None,
+        stale_override: tuple[_formula_recalc.FilteredStaleState | None] | None = None,
     ) -> TableSnapshot:
         with self._lock:
             self._check_commit_locked(source_snapshot, expected_generation, cancel)
@@ -261,7 +265,7 @@ class CsvEngine:
             pushed = self._push_snapshot(
                 next_snap, overlay=overlay, formulas=final_formulas, recipe_steps=recipe_steps,
                 expected_snapshot=source_snapshot, expected_generation=expected_generation,
-                cancel=cancel, formula_errors=formula_errors,
+                cancel=cancel, formula_errors=formula_errors, stale_override=stale_override,
             )
             self._last_recalc_info = (
                 (pushed.overlay_version, recalc) if recalc is not None else None
@@ -400,6 +404,7 @@ class CsvEngine:
                 undo_stack=self._undo_stack, redo_stack=self._redo_stack,
             )
             self._current_snapshot = None
+            self._stale_formulas_by_snap.clear()
             self._last_import_diagnostics = eng_types.ImportDiagnostics()
             self._last_import_config, self._last_repair_summary, self._last_recalc_info = (
                 None, None, None,
@@ -478,27 +483,22 @@ class CsvEngine:
                 self._last_recalc_info, snapshot.overlay_version
             )
 
+    def _set_last_recalc_locked(
+        self, info: tuple[int, _formula_recalc.RecalcResult] | None
+    ) -> None:
+        self._last_recalc_info = info
+
     def recalculate_formulas(
         self, cancel: CancelToken | None = None, progress: ProgressCallback = noop_progress,
     ) -> TableSnapshot:
         """Recalculate all active cell formulas in topological order (`F9`, Undo-able)."""
         with self._staging_op(), self._pin_snapshot_with_formulas() as (snap, ov, cur_f):
-            errs: dict[str, dict[int, str | None]] = {}
-            recalc, final_cols, final_ov = _formula_recalc.recalculate_formulas_op(
-                snap, ov, cur_f, self._temp_store, formula_errors_out=errs,
-                cancel=cancel, progress=progress,
-            )
-            if final_cols is None or final_ov is None:
-                with self._lock:
-                    if snap is self._current_snapshot:
-                        if errs:
-                            self._formula_errors[snap.overlay_version] = errs
-                        self._last_recalc_info = (snap.overlay_version, recalc)
-                return snap
-            return self._commit_with_overlay(
-                snap, source_snapshot=snap, description=t("engine.formulas.recalc_desc"),
-                columns=final_cols, overlay=final_ov, formulas=cur_f, cancel=cancel,
-                formula_errors=errs or None, recalc=recalc,
+            return _lifecycle.execute_recalculate_formulas(
+                snap=snap, ov=ov, cur_f=cur_f, temp_store=self._temp_store, lock=self._lock,
+                get_current_snapshot_locked=lambda: self._current_snapshot,
+                stale_by_snap=self._stale_formulas_by_snap, formula_errors=self._formula_errors,
+                set_last_recalc_locked=self._set_last_recalc_locked,
+                commit_with_overlay=self._commit_with_overlay, cancel=cancel, progress=progress,
             )
 
     def get_cell_formula(self, visual_row: int, col_id: str) -> str | None:
@@ -790,13 +790,15 @@ class CsvEngine:
         self, filters: list[eng_types.FilterCondition], sorts: list[eng_types.SortSpec],
         cancel: CancelToken | None = None, progress: ProgressCallback = noop_progress,
     ) -> TableSnapshot:
-        with self._staging_op(), self._pin_snapshot() as (snap, ov):
-            new_snap = operations.apply_filters_and_sort_op(
-                snap, filters, sorts, ov, self._temp_store, cancel=cancel, progress=progress
-            )
-            steps = _columns.build_filter_sort_recipe_steps(snap, filters, sorts)
-            return self._push_snapshot(
-                new_snap, recipe_steps=steps, expected_snapshot=snap, cancel=cancel
+        with self._staging_op(), self._pin_snapshot_with_formulas() as (snap, ov, cur_f):
+            return _lifecycle.execute_apply_filters_and_sort(
+                snap=snap, ov=ov, cur_f=cur_f, filters=filters, sorts=sorts,
+                temp_store=self._temp_store, lock=self._lock,
+                get_current_snapshot_locked=lambda: self._current_snapshot,
+                stale_by_snap=self._stale_formulas_by_snap, formula_errors=self._formula_errors,
+                set_last_recalc_locked=self._set_last_recalc_locked,
+                commit_with_overlay=self._commit_with_overlay, push_snapshot=self._push_snapshot,
+                cancel=cancel, progress=progress,
             )
 
     def distinct_column_sample(

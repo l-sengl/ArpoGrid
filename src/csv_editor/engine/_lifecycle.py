@@ -13,7 +13,15 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from csv_editor.engine import _arrow_utils, _columns, formulas, jagged_repair, mojibake, operations
+from csv_editor.engine import (
+    _arrow_utils,
+    _columns,
+    _formula_recalc,
+    formulas,
+    jagged_repair,
+    mojibake,
+    operations,
+)
 from csv_editor.engine import types as eng_types
 from csv_editor.engine.mojibake import MojibakeRepairConfig
 from csv_editor.engine.overlay import EditOverlay
@@ -52,6 +60,7 @@ def gc_engine_store(
     formulas_map: dict[int, dict[str, dict[int, str]]],
     formula_errors: dict[int, dict[str, dict[int, str | None]]],
     recipe_steps_by_snap: dict[int, tuple[RecipeStep, ...]],
+    stale_by_snap: dict[int, _formula_recalc.FilteredStaleState] | None = None,
 ) -> tuple[
     list[Path],
     dict[int, EditOverlay],
@@ -70,6 +79,10 @@ def gc_engine_store(
     new_errors = {k: v for k, v in formula_errors.items() if k in active_vers}
     active_sids = {id(s) for s in live_snapshots}
     new_steps = {k: v for k, v in recipe_steps_by_snap.items() if k in active_sids}
+    if stale_by_snap:
+        stale_by_snap.clear() if not active_sids else None
+        for sid in [k for k in stale_by_snap if k not in active_sids]:
+            stale_by_snap.pop(sid, None)
     gc_needed = temp_store.has_pending_deletes or any(
         not is_retained_fn(s) for s in pinned_snapshots
     )
@@ -245,9 +258,15 @@ def apply_push_caches_locked(
     redo_stack: list[TableSnapshot],
     enable_undo: bool,
     next_overlay_version: int,
+    stale_by_snap: dict[int, _formula_recalc.FilteredStaleState] | None = None,
+    stale_override: tuple[_formula_recalc.FilteredStaleState | None] | None = None,
 ) -> tuple[int, bool, bool, bool]:
     """Update overlay/formula/recipe caches and undo/redo stacks for `_push_snapshot`."""
     prev_steps = recipe_steps_by_snap.get(id(cur), ()) if cur is not None else ()
+    prev_ov = overlays.get(cur.overlay_version, EditOverlay()) if cur is not None else EditOverlay()
+    prev_stale = (
+        stale_by_snap.get(id(cur)) if (stale_by_snap is not None and cur is not None) else None
+    )
     if overlay is not None:
         overlays[snapshot.overlay_version] = (
             overlay if isinstance(overlay, EditOverlay) else EditOverlay(overlay)
@@ -261,6 +280,17 @@ def apply_push_caches_locked(
         formula_errors[snapshot.overlay_version] = formula_errors_arg
     elif snapshot.overlay_version not in formula_errors:
         formula_errors[snapshot.overlay_version] = {}
+    if stale_by_snap is not None:
+        _formula_recalc.update_stale_map_after_push(
+            stale_by_snap,
+            prev_snap=cur,
+            new_snap=snapshot,
+            prev_overlay=prev_ov,
+            new_overlay=overlays.get(snapshot.overlay_version, EditOverlay()),
+            new_formulas=formulas_map.get(snapshot.overlay_version, {}),
+            prev_stale=prev_stale,
+            stale_override=stale_override,
+        )
     if snapshot.overlay_version >= next_overlay_version:
         next_overlay_version = snapshot.overlay_version + 1
     had_redo, evicted_undo = bool(redo_stack), False
@@ -607,3 +637,95 @@ def run_engine_staged_import(
         run_fn=run_fn,
         cancel=cancel,
     )
+
+
+def execute_recalculate_formulas(
+    *,
+    snap: TableSnapshot,
+    ov: EditOverlay,
+    cur_f: dict[str, dict[int, str]],
+    temp_store: TempStore,
+    lock: threading.RLock,
+    get_current_snapshot_locked: Callable[[], TableSnapshot | None],
+    stale_by_snap: dict[int, _formula_recalc.FilteredStaleState],
+    formula_errors: dict[int, dict[str, dict[int, str | None]]],
+    set_last_recalc_locked: Callable[[tuple[int, _formula_recalc.RecalcResult] | None], None],
+    commit_with_overlay: Callable[..., TableSnapshot],
+    cancel: CancelToken | None,
+    progress: eng_types.ProgressCallback,
+) -> TableSnapshot:
+    """Coordinate `CsvEngine.recalculate_formulas` (`F9`) outside the facade."""
+    with lock:
+        prev_stale = stale_by_snap.get(id(snap))
+    errs: dict[str, dict[int, str | None]] = {}
+    recalc, final_cols, final_ov = _formula_recalc.recalculate_formulas_op(
+        snap, ov, cur_f, temp_store, formula_errors_out=errs,
+        cancel=cancel, progress=progress,
+    )
+    next_stale = prev_stale if snap.active_filters else None
+    if final_cols is None or final_ov is None:
+        with lock:
+            if snap is get_current_snapshot_locked():
+                if errs:
+                    formula_errors[snap.overlay_version] = errs
+                if not snap.active_filters:
+                    stale_by_snap.pop(id(snap), None)
+                set_last_recalc_locked((snap.overlay_version, recalc))
+        return snap
+    return commit_with_overlay(
+        snap, source_snapshot=snap, description=t("engine.formulas.recalc_desc"),
+        columns=final_cols, overlay=final_ov, formulas=cur_f, cancel=cancel,
+        formula_errors=errs or None, recalc=recalc, stale_override=(next_stale,),
+    )
+
+
+def execute_apply_filters_and_sort(
+    *,
+    snap: TableSnapshot,
+    ov: EditOverlay,
+    cur_f: dict[str, dict[int, str]],
+    filters: list[eng_types.FilterCondition],
+    sorts: list[eng_types.SortSpec],
+    temp_store: TempStore,
+    lock: threading.RLock,
+    get_current_snapshot_locked: Callable[[], TableSnapshot | None],
+    stale_by_snap: dict[int, _formula_recalc.FilteredStaleState],
+    formula_errors: dict[int, dict[str, dict[int, str | None]]],
+    set_last_recalc_locked: Callable[[tuple[int, _formula_recalc.RecalcResult] | None], None],
+    commit_with_overlay: Callable[..., TableSnapshot],
+    push_snapshot: Callable[..., TableSnapshot],
+    cancel: CancelToken | None,
+    progress: eng_types.ProgressCallback,
+) -> TableSnapshot:
+    """Coordinate `CsvEngine.apply_filters_and_sort` with stale-formula recalculation."""
+    with lock:
+        prev_stale = stale_by_snap.get(id(snap))
+    new_snap = operations.apply_filters_and_sort_op(
+        snap, filters, sorts, ov, temp_store, cancel=cancel, progress=progress
+    )
+    steps = _columns.build_filter_sort_recipe_steps(snap, filters, sorts)
+    recalc, final_cols, final_ov, errs, next_stale = (
+        _formula_recalc.run_stale_recalc_on_filter_change(
+            snap, new_snap, ov, cur_f, prev_stale, temp_store,
+            cancel=cancel, progress=progress,
+        )
+    )
+    if final_cols is not None and final_ov is not None:
+        return commit_with_overlay(
+            new_snap, source_snapshot=snap, columns=final_cols, overlay=final_ov,
+            formulas=cur_f, recipe_steps=steps, cancel=cancel,
+            formula_errors=errs or None, recalc=recalc, stale_override=(next_stale,),
+        )
+    pushed = push_snapshot(
+        new_snap, recipe_steps=steps, expected_snapshot=snap, cancel=cancel,
+        stale_override=(next_stale,),
+    )
+    if recalc is not None or errs:
+        with lock:
+            if pushed is get_current_snapshot_locked():
+                _formula_recalc.merge_formula_errors_for_version(
+                    formula_errors, pushed.overlay_version, errs
+                )
+                if recalc is not None:
+                    set_last_recalc_locked((pushed.overlay_version, recalc))
+    return pushed

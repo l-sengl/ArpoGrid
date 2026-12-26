@@ -416,7 +416,232 @@ def test_ui_table_model_and_main_window_f9(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 10. Headless Architecture Guard (No PySide6 in engine/_formula_recalc.py)
+# 10. Phase 48e: Filtered-Out Formulas, Multi-Cycle Tarjan & Scale Tests
+# ---------------------------------------------------------------------------
+
+
+def test_filtered_hidden_formula_recalculates_on_filter_removal_with_undo_and_f9(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Filter on -> edit referenced cell -> filter off updates hidden formulas (+ Undo & F9)."""
+    with _load_csv_engine(tmp_path, "A;B;C\n10;0;0\n20;0;0\n30;0;0\n") as engine:
+        # Row 0 (pid 0) holds B1 = =A2*2 (40) and downstream C1 = =B1+5 (45).
+        # Row 2 (pid 2) holds B3 = =SUM(A1:A3) (60).
+        engine.set_cells([(0, "c1", "=A2*2"), (0, "c2", "=B1+5"), (2, "c1", "=SUM(A1:A3)")])
+        assert _cell(engine, 0, "c1") == 40
+        assert _cell(engine, 0, "c2") == 45
+        assert _cell(engine, 2, "c1") == 60
+
+        # Filter A >= 20 -> Row 0 (B1, C1) is hidden; visual rows are [20 (pid 1), 30 (pid 2)]
+        engine.apply_filters_and_sort(
+            [FilterCondition(col_id="c0", op="gte", value="20")], []
+        )
+        assert engine.current_snapshot.visible_rows == 2
+
+        # Edit visible row 0 (pid 1: A=20 -> 50) while Row 0 is hidden
+        engine.set_cells([(0, "c0", 50)])
+        assert _cell(engine, 0, "c0") == 50
+
+        # Remove filter -> Row 0 becomes visible again and must reflect A2=50 automatically!
+        engine.apply_filters_and_sort([], [])
+        assert engine.current_snapshot.visible_rows == 3
+        assert _cell(engine, 0, "c1") == 100
+        assert _cell(engine, 0, "c2") == 105
+        assert _cell(engine, 2, "c1") == 90
+
+        # Single Undo restores filtered state atomically (including pre-recalc values)
+        engine.undo()
+        assert engine.current_snapshot.visible_rows == 2
+        assert bool(engine.current_snapshot.active_filters)
+
+        # Redo restores unfiltered view + recalculated values
+        engine.redo()
+        assert engine.current_snapshot.visible_rows == 3
+        assert _cell(engine, 0, "c1") == 100
+        assert _cell(engine, 0, "c2") == 105
+
+        # Undo back to filtered state, tighten AUTO_RECALC_CELL_LIMIT to 1 ->
+        # filter removal defers to F9 without blocking, then F9 finishes cleanly!
+        engine.undo()
+        monkeypatch.setattr(_formula_recalc, "AUTO_RECALC_CELL_LIMIT", 1)
+        engine.apply_filters_and_sort([], [])
+        assert engine.current_snapshot.visible_rows == 3
+        assert _cell(engine, 0, "c1") == 40  # deferred due to limit
+        _rc, _chg, _cyc, limit_exceeded = engine.get_last_recalc_summary()
+        assert limit_exceeded is True
+
+        engine.recalculate_formulas()
+        assert _cell(engine, 0, "c1") == 100
+        assert _cell(engine, 0, "c2") == 105
+        assert _cell(engine, 2, "c1") == 90
+
+
+def test_filtered_partial_relaxation_and_structural_delete_recalc(tmp_path: Path) -> None:
+    """Partial filter change keeps stale state for hidden rows; row delete sets all_dirty."""
+    with _load_csv_engine(tmp_path, "A;B\n10;0\n20;0\n30;0\n") as engine:
+        # Row 0 (A=10): =SUM(A:A) -> 60; Row 1 (A=20): =SUM(A:A) -> 60
+        engine.set_cells([(0, "c1", "=SUM(A:A)"), (1, "c1", "=SUM(A:A)")])
+        assert _cell(engine, 0, "c1") == 60
+        assert _cell(engine, 1, "c1") == 60
+
+        # Filter A >= 30 -> hides both Row 0 and Row 1
+        engine.apply_filters_and_sort(
+            [FilterCondition(col_id="c0", op="gte", value="30")], []
+        )
+        engine.set_cells([(0, "c0", 100)])  # Row 2: 30 -> 100
+
+        # Relax to A >= 20 -> Row 1 becomes visible (100+20=120), Row 0 still hidden
+        engine.apply_filters_and_sort(
+            [FilterCondition(col_id="c0", op="gte", value="20")], []
+        )
+        assert _cell(engine, 0, "c1") == 120
+
+        # Remove filter completely -> Row 0 becomes visible too (10+20+100=130), Row 1 = 130
+        engine.apply_filters_and_sort([], [])
+        assert _cell(engine, 0, "c1") == 130
+        assert _cell(engine, 1, "c1") == 130
+
+        # Structural mutation while filtered: hide Row 0, delete Row 2 (A=100), unfilter -> 30
+        engine.apply_filters_and_sort(
+            [FilterCondition(col_id="c0", op="gte", value="20")], []
+        )
+        engine.delete_visual_rows([slice(1, 2)])  # deletes A=100
+        engine.apply_filters_and_sort([], [])
+        assert engine.current_snapshot.visible_rows == 2
+        assert _cell(engine, 0, "c1") == 30
+        assert _cell(engine, 1, "c1") == 30
+
+
+def test_zero_overhead_filter_removal_without_formulas(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When cur_formulas is empty, filtered edits + filter removal never call stale recalc."""
+    calls = 0
+
+    def _spy(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return _formula_recalc.recalculate_stale_after_filter_change(*args, **kwargs)
+
+    monkeypatch.setattr(_formula_recalc, "recalculate_stale_after_filter_change", _spy)
+
+    with _load_csv_engine(tmp_path, "A;B\n10;1\n20;2\n30;3\n") as engine:
+        engine.apply_filters_and_sort(
+            [FilterCondition(col_id="c0", op="gte", value="20")], []
+        )
+        engine.set_cells([(0, "c0", 25)])
+        engine.apply_filters_and_sort([], [])
+        assert calls == 0
+        assert _cell(engine, 1, "c0") == 25
+
+
+def test_multiple_independent_cycles_bulk_edit_and_range_cycle(tmp_path: Path) -> None:
+    """Multiple simultaneous cycles (bulk edit) and range/column cycles mark #CIRC! cleanly."""
+    with _load_csv_engine(
+        tmp_path, "A;B;C;D\n1;2;3;4\n5;6;7;8\n9;10;11;12\n"
+    ) as engine:
+        # Create two independent cycles (2-node on row 0, 3-node on row 1) + valid formula +
+        # downstream IFERROR in a single bulk set_cells call.
+        engine.set_cells(
+            [
+                (0, "c0", "=B1+1"),
+                (0, "c1", "=A1+1"),
+                (1, "c0", "=B2"),
+                (1, "c1", "=C2"),
+                (1, "c2", "=A2"),
+                (0, "c3", "=5*7"),
+                (1, "c3", "=IFERROR(A1; 123)"),
+            ]
+        )
+        assert _cell(engine, 0, "c0") == ERR_CIRC
+        assert _cell(engine, 0, "c1") == ERR_CIRC
+        assert _cell(engine, 1, "c0") == ERR_CIRC
+        assert _cell(engine, 1, "c1") == ERR_CIRC
+        assert _cell(engine, 1, "c2") == ERR_CIRC
+        assert _cell(engine, 0, "c3") == 35
+        assert _cell(engine, 1, "c3") == 123
+        _rc, _chg, cyc_count, _lim = engine.get_last_recalc_summary()
+        assert cyc_count == 5
+
+    # Range cycle: A1 = =SUM(B1:B3) & B2 = =A1+1, plus whole-column cycle C1 = =SUM(D:D) & D2 = =C1
+    with _load_csv_engine(
+        tmp_path, "A;B;C;D\n0;10;0;1\n0;20;0;2\n0;30;0;3\n"
+    ) as engine:
+        engine.set_cells([(0, "c0", "=SUM(B1:B3)"), (0, "c2", "=SUM(D:D)")])
+        assert _cell(engine, 0, "c0") == 60
+        assert _cell(engine, 0, "c2") == 6
+
+        engine.set_cells([(1, "c1", "=A1+1"), (1, "c3", "=C1+1")])
+        assert _cell(engine, 0, "c0") == ERR_CIRC
+        assert _cell(engine, 1, "c1") == ERR_CIRC
+        assert _cell(engine, 0, "c2") == ERR_CIRC
+        assert _cell(engine, 1, "c3") == ERR_CIRC
+        assert engine.get_cell_formula_error(0, "c0") is not None
+        assert engine.get_cell_formula_error(1, "c1") is not None
+
+        # Break range cycle -> A1 recovers cleanly
+        engine.set_cells([(1, "c1", 25)])
+        assert _cell(engine, 0, "c0") == 65
+        assert engine.get_cell_formula_error(0, "c0") is None
+
+
+def test_long_dependency_chain_no_recursion_error(tmp_path: Path) -> None:
+    """Iterative Tarjan + reactive recalc handle >= 1,000-node chains without RecursionError."""
+    n = 1_100
+    # 1. Direct iterative Tarjan check on a 3,000-node chain (>> sys.getrecursionlimit())
+    chain_nodes = [(0, r) for r in range(3_000)]
+    chain_deps = {(0, r): [(0, r - 1)] for r in range(1, 3_000)}
+    chain_deps[(0, 0)] = []
+    sccs = _formula_recalc._tarjan_scc_eval_order(chain_nodes, chain_deps)
+    assert len(sccs) == 3_000
+    assert sccs[0] == [(0, 0)]
+    assert sccs[-1] == [(0, 2_999)]
+
+    # 2. End-to-end CsvEngine chain of 1,100 formulas: B1 = =A1+1, B{r+1} = =B{r}+1
+    rows = "\n".join("1;0" if r == 0 else "0;0" for r in range(n))
+    with _load_csv_engine(tmp_path, f"A;B\n{rows}\n") as engine:
+        edits: list[tuple[int, str, Any]] = [(0, "c1", "=A1+1")]
+        edits.extend((r, "c1", f"=B{r}+1") for r in range(1, n))
+        engine.set_cells(edits)
+        assert _cell(engine, 0, "c1") == 2
+        assert _cell(engine, n - 1, "c1") == n + 1
+
+        # Trigger reactive recalculation across all 1,100 nodes via A1 edit
+        engine.set_cells([(0, "c0", 10)])
+        assert _cell(engine, 0, "c1") == 11
+        assert _cell(engine, n - 1, "c1") == n + 10
+
+
+def test_f9_scale_10k_formulas_caps_updated_cells(tmp_path: Path) -> None:
+    """F9 over 10,000 formulas recalculates all values while capping `updated_cells` RAM."""
+    n = 10_000
+    rows = "\n".join(f"{r};0" for r in range(n))
+    with _load_csv_engine(tmp_path, f"A;B\n{rows}\n") as engine:
+        # Populate 10,000 formulas referencing $A$1 (=$A$1*2) via fill_selection
+        engine.fill_selection(slice(0, n), ["c1"], "=$A$1*2")
+        assert engine.active_formula_count() == n
+
+        # Edit A1 -> exceeds AUTO_RECALC_CELL_LIMIT (2,000), so F9 performs full recalc
+        engine.set_cells([(0, "c0", 7)])
+        _rc, _chg, _cyc, limit_exceeded = engine.get_last_recalc_summary()
+        assert limit_exceeded is True
+
+        snap = engine.recalculate_formulas()
+        rc_count, chg_count, cyc_count, f9_limit = engine.get_last_recalc_summary()
+        assert rc_count == n
+        assert chg_count == n
+        assert cyc_count == 0
+        assert f9_limit is False
+        assert _cell(engine, 0, "c1") == 14
+        assert _cell(engine, n - 1, "c1") == 14
+
+        updates = engine.get_recalc_updates_for_snapshot(snap)
+        assert len(updates) == _formula_recalc.MAX_RECALC_UPDATED_CELLS
+        assert len(updates) < n
+
+
+# ---------------------------------------------------------------------------
+# 11. Headless Architecture Guard (No PySide6 in engine/_formula_recalc.py)
 # ---------------------------------------------------------------------------
 
 

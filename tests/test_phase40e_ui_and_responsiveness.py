@@ -273,7 +273,13 @@ def test_apply_memory_mode_eco_async_and_lock_heartbeat_async(qtbot, tmp_path: P
         win.apply_memory_mode("eco", persist=False)
 
     assert len(bg_calls) == 1
-    qtbot.waitUntil(lambda: win.engine.get_memory_status().mode == "eco", timeout=4000)
+    qtbot.waitUntil(
+        lambda: (
+            win.engine.get_memory_status().mode == "eco"
+            and win.table_model.max_cached_bytes == PAGE_CACHE_BYTE_CAP_ECO
+        ),
+        timeout=4000,
+    )
     assert win.table_model.max_cached_bytes == PAGE_CACHE_BYTE_CAP_ECO
 
     # Switching back to auto sets 192 MB PageCache byte cap

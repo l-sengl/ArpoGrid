@@ -47,7 +47,89 @@ from csv_editor.i18n import t
 # always trigger an unlimited recalculation via `F9` / `CsvEngine.recalculate_formulas()`.
 AUTO_RECALC_CELL_LIMIT: int = 2_000
 
+# Upper bound for per-cell UI cache-patch tuples in `RecalcResult.updated_cells`.
+# Large recalculations (e.g. `F9` over 10k+ formulas) invalidate the UI `PageCache`
+# instead of patching individual cells, so retaining more entries only wastes RAM.
+MAX_RECALC_UPDATED_CELLS: int = 2_000
+
 CellCoord = tuple[int, int]  # (col_idx, visual_row) 0-based
+
+
+@dataclass(frozen=True, slots=True)
+class FilteredStaleState:
+    """Lightweight per-snapshot tracker of edits performed while a filter hid rows.
+
+    Zero-allocated whenever `cur_formulas` is empty or no filter is active. Tracks either
+    modified `col_id`s (`dirty_cols`) or `all_dirty=True` for structural mutations.
+    """
+
+    dirty_cols: frozenset[str] = frozenset()
+    all_dirty: bool = False
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.all_dirty and not self.dirty_cols
+
+
+def merge_stale_state(
+    prev: FilteredStaleState | None,
+    *,
+    dirty_cols: Collection[str] = (),
+    all_dirty: bool = False,
+) -> FilteredStaleState | None:
+    """Merge new dirty columns or structural dirty flag into an existing stale state."""
+    if all_dirty or (prev is not None and prev.all_dirty):
+        return FilteredStaleState(all_dirty=True)
+    if not dirty_cols:
+        return prev if (prev is not None and not prev.is_empty) else None
+    merged = (
+        prev.dirty_cols | frozenset(dirty_cols)
+        if prev is not None
+        else frozenset(dirty_cols)
+    )
+    return FilteredStaleState(dirty_cols=merged) if merged else None
+
+
+def detect_filtered_stale_state(
+    prev_snap: TableSnapshot | None,
+    new_snap: TableSnapshot,
+    prev_overlay: EditOverlay,
+    new_overlay: EditOverlay,
+    new_formulas: Mapping[str, Mapping[int, str]] | None,
+    prev_stale: FilteredStaleState | None,
+) -> FilteredStaleState | None:
+    """Compute updated `FilteredStaleState` for a data/structure mutation commit.
+
+    O(1) fast path returning `None` whenever no cell formulas are active or no filter
+    was active on `prev_snap`.
+    """
+    if not has_active_formulas(new_formulas):
+        return None
+    if prev_snap is None or not prev_snap.active_filters:
+        return None
+    if prev_stale is not None and prev_stale.all_dirty:
+        return prev_stale
+
+    if (
+        new_snap.base_row_ids_path != prev_snap.base_row_ids_path
+        or new_snap.total_rows != prev_snap.total_rows
+        or len(new_snap.columns) != len(prev_snap.columns)
+        or any(
+            nc.col_id != pc.col_id
+            for nc, pc in zip(new_snap.columns, prev_snap.columns, strict=True)
+        )
+    ):
+        return FilteredStaleState(all_dirty=True)
+
+    dirty_cols: set[str] = set()
+    for nc, pc in zip(new_snap.columns, prev_snap.columns, strict=True):
+        cid = nc.col_id
+        if nc != pc or new_overlay.get(cid) is not prev_overlay.get(cid):
+            dirty_cols.add(cid)
+
+    if not dirty_cols:
+        return prev_stale if (prev_stale is not None and not prev_stale.is_empty) else None
+    return merge_stale_state(prev_stale, dirty_cols=dirty_cols)
 
 
 @dataclass(frozen=True, slots=True)
@@ -447,7 +529,8 @@ def _evaluate_affected_set(
                     formula_errors_out.setdefault(cid, {})[pid] = circ_detail
                 if not had_old or not _values_equal(old_val, ERR_CIRC):
                     changed_count += 1
-                updated_cells.append((cid, coord[1], ERR_CIRC))
+                if len(updated_cells) < MAX_RECALC_UPDATED_CELLS:
+                    updated_cells.append((cid, coord[1], ERR_CIRC))
                 cycle_count += 1
                 done += 1
         else:
@@ -463,7 +546,8 @@ def _evaluate_affected_set(
                 formula_errors_out.setdefault(cid, {})[pid] = err_detail
             if not had_old or not _values_equal(old_val, computed_val):
                 changed_count += 1
-            updated_cells.append((cid, coord[1], computed_val))
+            if len(updated_cells) < MAX_RECALC_UPDATED_CELLS:
+                updated_cells.append((cid, coord[1], computed_val))
             done += 1
 
         if report_progress and (done == total or (done & 63) == 0):
@@ -527,7 +611,8 @@ def _evaluate_direct_only_on_limit(
             formula_errors_out.setdefault(cid, {})[pid] = err_detail
         if not had_old or not _values_equal(old_val, val):
             changed_count += 1
-        updated_cells.append((cid, coord[1], val))
+        if len(updated_cells) < MAX_RECALC_UPDATED_CELLS:
+            updated_cells.append((cid, coord[1], val))
 
     return RecalcResult(
         overlay=draft.freeze(),
@@ -802,6 +887,193 @@ def recalculate_formulas_op(
         progress=progress,
     )
     return recalc, final_cols, final_ov
+
+
+def recalculate_stale_after_filter_change(
+    snapshot: TableSnapshot,
+    overlay: EditOverlay,
+    cur_formulas: Mapping[str, Mapping[int, str]],
+    stale_state: FilteredStaleState | None,
+    temp_store: TempStore,
+    *,
+    auto_limit: int | None = AUTO_RECALC_CELL_LIMIT,
+    formula_errors_out: dict[str, dict[int, str | None]] | None = None,
+    cancel: CancelToken | None = None,
+    progress: ProgressCallback = noop_progress,
+) -> tuple[RecalcResult | None, tuple[ColumnRef, ...] | None, EditOverlay | None]:
+    """Recalculate visible formulas invalidated by edits made while a filter was active.
+
+    Respects `auto_limit` (`AUTO_RECALC_CELL_LIMIT`) so removing a filter on a huge sheet
+    never blocks synchronously; when exceeded, `RecalcResult.limit_exceeded=True` signals
+    the caller/UI to defer full recalculation to `F9`.
+    """
+    if (
+        stale_state is None
+        or stale_state.is_empty
+        or not has_active_formulas(cur_formulas)
+        or snapshot.visible_rows <= 0
+    ):
+        return None, None, None
+
+    if stale_state.all_dirty:
+        formula_nodes = _build_formula_nodes(snapshot, cur_formulas, temp_store, cancel=cancel)
+        if not formula_nodes:
+            return None, None, None
+        if auto_limit is not None and len(formula_nodes) > auto_limit:
+            return (
+                RecalcResult(
+                    overlay=overlay,
+                    recalculated_count=0,
+                    changed_count=0,
+                    cycle_count=0,
+                    limit_exceeded=True,
+                    updated_cells=(),
+                ),
+                None,
+                None,
+            )
+        dep_index = _build_dependency_index(formula_nodes, len(snapshot.columns))
+        recalc = _evaluate_affected_set(
+            snapshot=snapshot,
+            overlay=overlay,
+            formula_nodes=formula_nodes,
+            dep_index=dep_index,
+            affected=set(formula_nodes.keys()),
+            temp_store=temp_store,
+            formula_errors_out=formula_errors_out,
+            cancel=cancel,
+            progress=progress,
+            report_progress=False,
+        )
+    else:
+        col_idx_map = {c.col_id: idx for idx, c in enumerate(snapshot.columns)}
+        last_row = snapshot.visible_rows - 1
+        changed_ranges = [
+            (col_idx_map[cid], 0, last_row)
+            for cid in stale_state.dirty_cols
+            if cid in col_idx_map
+        ]
+        if not changed_ranges:
+            return None, None, None
+        recalc = recalculate_dependent_formulas(
+            snapshot=snapshot,
+            overlay=overlay,
+            cur_formulas=cur_formulas,
+            temp_store=temp_store,
+            changed_ranges=changed_ranges,
+            include_changed_formulas=True,
+            auto_limit=auto_limit,
+            formula_errors_out=formula_errors_out,
+            cancel=cancel,
+            progress=progress,
+        )
+
+    if recalc.changed_count <= 0:
+        return recalc, None, None
+
+    final_cols, final_ov = promote_oversized_columns(
+        columns=snapshot.columns,
+        physical_row_count=snapshot.physical_row_count,
+        overlay=recalc.overlay,
+        temp_store=temp_store,
+        threshold=OVERLAY_PROMOTION_THRESHOLD,
+        cancel=cancel,
+        progress=progress,
+    )
+    return recalc, final_cols, final_ov
+
+
+def run_stale_recalc_on_filter_change(
+    prev_snap: TableSnapshot,
+    new_snap: TableSnapshot,
+    overlay: EditOverlay,
+    cur_formulas: Mapping[str, Mapping[int, str]],
+    prev_stale: FilteredStaleState | None,
+    temp_store: TempStore,
+    *,
+    cancel: CancelToken | None = None,
+    progress: ProgressCallback = noop_progress,
+) -> tuple[
+    RecalcResult | None,
+    tuple[ColumnRef, ...] | None,
+    EditOverlay | None,
+    dict[str, dict[int, str | None]],
+    FilteredStaleState | None,
+]:
+    """Coordinate stale-formula recalculation and next stale state on filter transitions."""
+    errs: dict[str, dict[int, str | None]] = {}
+    recalc: RecalcResult | None = None
+    final_cols: tuple[ColumnRef, ...] | None = None
+    final_ov: EditOverlay | None = None
+    if (
+        new_snap.active_filters != prev_snap.active_filters
+        and prev_stale is not None
+        and not prev_stale.is_empty
+        and has_active_formulas(cur_formulas)
+    ):
+        recalc, final_cols, final_ov = recalculate_stale_after_filter_change(
+            new_snap,
+            overlay,
+            cur_formulas,
+            prev_stale,
+            temp_store,
+            auto_limit=AUTO_RECALC_CELL_LIMIT,
+            formula_errors_out=errs,
+            cancel=cancel,
+            progress=progress,
+        )
+    next_stale = (
+        prev_stale
+        if (new_snap.active_filters or (recalc is not None and recalc.limit_exceeded))
+        else None
+    )
+    return recalc, final_cols, final_ov, errs, next_stale
+
+
+def merge_formula_errors_for_version(
+    formula_errors_by_ver: dict[int, dict[str, dict[int, str | None]]],
+    version: int,
+    new_errors: Mapping[str, Mapping[int, str | None]],
+) -> None:
+    """Merge newly diagnosed formula errors into a fresh copy for `version`."""
+    if not new_errors:
+        return
+    merged = {
+        cid: dict(pmap) for cid, pmap in formula_errors_by_ver.get(version, {}).items()
+    }
+    for cid, pmap in new_errors.items():
+        merged.setdefault(cid, {}).update(pmap)
+    formula_errors_by_ver[version] = merged
+
+
+def update_stale_map_after_push(
+    stale_by_snap: dict[int, FilteredStaleState],
+    *,
+    prev_snap: TableSnapshot | None,
+    new_snap: TableSnapshot,
+    prev_overlay: EditOverlay,
+    new_overlay: EditOverlay,
+    new_formulas: Mapping[str, Mapping[int, str]] | None,
+    prev_stale: FilteredStaleState | None,
+    stale_override: tuple[FilteredStaleState | None] | None,
+) -> None:
+    """Update `stale_by_snap` for `new_snap` after an atomic snapshot push."""
+    next_stale = (
+        stale_override[0]
+        if stale_override is not None
+        else detect_filtered_stale_state(
+            prev_snap=prev_snap,
+            new_snap=new_snap,
+            prev_overlay=prev_overlay,
+            new_overlay=new_overlay,
+            new_formulas=new_formulas,
+            prev_stale=prev_stale,
+        )
+    )
+    if next_stale is not None and not next_stale.is_empty:
+        stale_by_snap[id(new_snap)] = next_stale
+    else:
+        stale_by_snap.pop(id(new_snap), None)
 
 
 def recalc_summary_tuple(info: tuple[int, RecalcResult] | None) -> tuple[int, int, int, bool]:
