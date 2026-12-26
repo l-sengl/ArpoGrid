@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import re
 import struct
+import tomllib
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -162,3 +164,95 @@ def test_multi_os_github_actions_workflows() -> None:
         "actions/upload-artifact",
     ):
         assert token in linux_wf, f"Missing {token!r} in release-linux.yml"
+
+
+_PEP503_RE = re.compile(r"[-_.]+")
+_REQ_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
+
+
+def _normalize_pkg_name(name: str) -> str:
+    return _PEP503_RE.sub("-", name).lower()
+
+
+def _extract_req_names(specs: list[str]) -> set[str]:
+    names: set[str] = set()
+    for spec in specs:
+        m = _REQ_NAME_RE.match(spec)
+        assert m is not None, f"Could not parse requirement name from {spec!r}"
+        names.add(_normalize_pkg_name(m.group(1)))
+    return names
+
+
+def test_uv_lock_covers_all_pyproject_dependencies() -> None:
+    """Guard against stale uv.lock missing dependencies or dev extras from pyproject.toml."""
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    uv_lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
+
+    project = pyproject["project"]
+    expected_base = _extract_req_names(project.get("dependencies", []))
+    expected_dev = _extract_req_names(project.get("optional-dependencies", {}).get("dev", []))
+    assert expected_base, "Expected base dependencies in pyproject.toml"
+    assert "mypy" in expected_dev and "pytest" in expected_dev and "ruff" in expected_dev
+
+    packages = uv_lock.get("package", [])
+    locked_pkg_names = {_normalize_pkg_name(p["name"]) for p in packages if "name" in p}
+    root_pkg = next((p for p in packages if p.get("name") == project["name"]), None)
+    assert root_pkg is not None, f"Root package {project['name']!r} not found in uv.lock"
+
+    locked_base = {_normalize_pkg_name(d["name"]) for d in root_pkg.get("dependencies", [])}
+    locked_dev = {
+        _normalize_pkg_name(d["name"])
+        for d in root_pkg.get("optional-dependencies", {}).get("dev", [])
+    }
+
+    missing_base = expected_base - locked_base
+    missing_dev = expected_dev - locked_dev
+    missing_resolved = (expected_base | expected_dev) - locked_pkg_names
+    assert not missing_base, (
+        f"uv.lock is missing base dependencies from pyproject.toml: {sorted(missing_base)}. "
+        "Run `uv lock` and commit uv.lock."
+    )
+    assert not missing_dev, (
+        f"uv.lock is missing dev optional-dependencies from pyproject.toml: {sorted(missing_dev)}. "
+        "Run `uv lock` and commit uv.lock."
+    )
+    assert not missing_resolved, (
+        f"uv.lock has unresolved packages from pyproject.toml: {sorted(missing_resolved)}. "
+        "Run `uv lock` and commit uv.lock."
+    )
+
+
+def test_workflows_and_build_scripts_preserve_locked_dev_extra() -> None:
+    """Ensure workflows use `uv sync --locked` and never strip `dev` via bare `uv run`."""
+    wf_dir = REPO_ROOT / ".github" / "workflows"
+    wf_files = sorted(wf_dir.glob("*.yml"))
+    assert wf_files, "Expected GitHub Actions workflow files under .github/workflows/"
+
+    for wf in wf_files:
+        raw = wf.read_bytes()
+        assert b"\r\n" not in raw, f"{wf.name} must use LF line endings"
+        text = raw.decode("utf-8")
+        assert "uv sync --frozen" not in text, (
+            f"{wf.name} must use `uv sync --locked` instead of `--frozen` "
+            "so stale uv.lock fails fast"
+        )
+        for line_no, line in enumerate(text.splitlines(), start=1):
+            if "uv run " in line:
+                assert "--no-sync" in line or "--extra dev" in line, (
+                    f"{wf.name}:{line_no} uses bare `uv run` without `--no-sync` or `--extra dev`, "
+                    f"which uninstalls optional dev dependencies: {line.strip()!r}"
+                )
+
+    for rel in (
+        "packaging/windows/build_windows.ps1",
+        "packaging/linux/build_linux.sh",
+        "packaging/macos/build_dmg.sh",
+    ):
+        script_path = REPO_ROOT / rel
+        lines = script_path.read_text(encoding="utf-8").splitlines()
+        for line_no, line in enumerate(lines, start=1):
+            if "uv run " in line:
+                assert "--extra dev" in line or "--no-sync" in line, (
+                    f"{rel}:{line_no} uses bare `uv run` without `--extra dev` or `--no-sync`: "
+                    f"{line.strip()!r}"
+                )

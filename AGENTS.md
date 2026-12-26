@@ -76,7 +76,11 @@ Lies vor jeder Änderung gezielt die passende Phase in `IMPLEMENTATION_PLAN.md` 
 
 3. **Test-Reihenfolge (Fast-Fail) & volle Testsuite am Phasen-Ende:**
    - Während der Implementierung zuerst `ruff check` + `mypy` (auf betroffenen Modulen) + die in der Phase genannten **`Ziel-Tests`** grün bringen.
-   - **Am Ende jeder Phase/Teilphase** läuft immer einmalig die vollständige Verifikation: `uv run ruff check .`, `uv run mypy` und die **volle `pytest`-Testsuite** (`uv run pytest`).
+   - **Am Ende jeder Phase/Teilphase** läuft immer einmalig die vollständige Verifikation: `uv run --extra dev ruff check .`, `uv run --extra dev mypy` und die **volle `pytest`-Testsuite** (`uv run --extra dev pytest`) – bzw. mit `--no-sync` nach `uv sync --locked --extra dev`.
 
 4. **Phasen-Abschluss-Hygiene:**
    - Nach erfolgreicher Umsetzung und grüner Voll-Testsuite den **Status** der Phase/Teilphase in `IMPLEMENTATION_PLAN.md` auf **`abgeschlossen`** aktualisieren, damit Folge-Chats sofort den aktuellen Projektstand erkennen.
+
+5. **Abhängigkeits- & CI-Workflow-Hygiene (`pyproject.toml` ↔ `uv.lock`):**
+   - Nach jeder Änderung an `[project.dependencies]` oder `[project.optional-dependencies]` in `pyproject.toml` **immer** `uv lock` ausführen, `uv lock --check` prüfen und `uv.lock` mitcommitten.
+   - In `.github/workflows/*.yml` **immer** `uv sync --locked --extra dev` (niemals `--frozen`, da `--frozen` veraltete Lockfiles stillschweigend akzeptiert) sowie `uv run --no-sync ...` (bzw. `uv run --extra dev ...` in Packaging-Build-Skripten) verwenden, damit `uv run` das `dev`-Extra nicht deinstalliert. Abgesichert durch `tests/test_release_workflows.py`.
