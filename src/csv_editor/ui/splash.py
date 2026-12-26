@@ -139,20 +139,26 @@ class ArpoGridApplication(QApplication):
     file_open_requested = Signal(Path)
 
     def __init__(self, argv: list[str]) -> None:
+        self._file_open_controller: FileOpenEventController | None = None
         super().__init__(argv)
-        self._file_open_controller = FileOpenEventController(self)
-        self._file_open_controller.file_open_requested.connect(self.file_open_requested)
+        controller = FileOpenEventController(self)
+        controller.file_open_requested.connect(self.file_open_requested)
+        self._file_open_controller = controller
 
     @property
     def file_open_controller(self) -> FileOpenEventController:
+        assert self._file_open_controller is not None
         return self._file_open_controller
 
     def attach_main_window(self, window: _ExternalFileOpener) -> None:
-        self._file_open_controller.attach_main_window(window)
+        if self._file_open_controller is not None:
+            self._file_open_controller.attach_main_window(window)
 
     def event(self, event: QEvent) -> bool:
-        if self._file_open_controller.handle_event(event):
-            return True
+        if event.type() == QEvent.Type.FileOpen:
+            controller = getattr(self, "_file_open_controller", None)
+            if controller is not None and controller.handle_event(event):
+                return True
         return super().event(event)
 
 

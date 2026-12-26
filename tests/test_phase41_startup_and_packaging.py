@@ -313,6 +313,37 @@ def test_offscreen_platform_detection(monkeypatch: pytest.MonkeyPatch) -> None:
     assert is_offscreen_platform() is True
 
 
+def test_create_gui_application_instantiates_arpogrid_application_in_fresh_process(
+    tmp_path: Path,
+) -> None:
+    """Regression: `ArpoGridApplication.__init__` must handle ChildAdded events cleanly."""
+    sample = tmp_path / "sample.csv"
+    sample.write_text("a,b\n1,2\n", encoding="utf-8")
+    probe = (
+        "import os, sys; "
+        "os.environ['QT_QPA_PLATFORM'] = 'offscreen'; "
+        "from pathlib import Path; "
+        "from PySide6.QtGui import QFileOpenEvent; "
+        "from csv_editor.ui.splash import ArpoGridApplication, create_gui_application; "
+        "app, created = create_gui_application(['ArpoGrid']); "
+        "assert created is True; "
+        "assert isinstance(app, ArpoGridApplication); "
+        f"ev = QFileOpenEvent({str(sample)!r}); "
+        "assert app.event(ev) is True; "
+        f"assert app.file_open_controller.pending_files == (Path({str(sample)!r}),); "
+        "app.quit()"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    assert "SystemError" not in res.stderr
+    assert "AttributeError" not in res.stderr
+
+
 # ---------------------------------------------------------------------------
 # 5. Windows Packaging Spec, Build Script & run.ps1 Verification
 # ---------------------------------------------------------------------------
