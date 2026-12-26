@@ -1074,3 +1074,39 @@ def collect_referenced_paths(snapshots: Iterable[TableSnapshot]) -> set[Path]:
             if col.ipc_path is not None:
                 refs.add(col.ipc_path)
     return refs
+
+
+def arrow_to_string_series_with_batch_edits(
+    arr: pa.Array | None,
+    expected_rows: int,
+    physical_name: str,
+    batch_edits: list[tuple[int, Any]] | None,
+) -> pl.Series:
+    """Convert an Arrow column batch to `pl.String` and scatter pre-bucketed batch edits."""
+    if arr is None:
+        str_series = pl.repeat(None, expected_rows, dtype=pl.String, eager=True).alias(
+            physical_name
+        )
+    else:
+        if len(arr) > expected_rows:
+            arr = arr.slice(0, expected_rows)
+        s = pl.from_arrow(arr)
+        if not isinstance(s, pl.Series):
+            s = pl.Series(physical_name, arr.to_pylist())
+        str_series = s.cast(pl.String, strict=False).alias(physical_name)
+        if len(str_series) < expected_rows:
+            pad = pl.repeat(None, expected_rows - len(str_series), dtype=pl.String, eager=True)
+            str_series = pl.concat([str_series, pad], rechunk=False).alias(physical_name)
+
+    if batch_edits:
+        offs: list[int] = []
+        vals: list[str | None] = []
+        for off, val in batch_edits:
+            if 0 <= off < expected_rows:
+                offs.append(off)
+                vals.append(None if val is None else (val if isinstance(val, str) else str(val)))
+        if offs:
+            str_series = str_series.clone().scatter(
+                offs, pl.Series(physical_name, vals, dtype=pl.String)
+            )
+    return str_series

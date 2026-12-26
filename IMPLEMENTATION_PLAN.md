@@ -3322,7 +3322,7 @@ Aufgabe – Implementiere Teilpaket 39c (UI-, Clipboard-, OOC- & CI/Packaging-H�
 
 ### Phase 48 (Gezieltes Wartbarkeits- & Entschlackungs-Refactoring: Monolith-Zerlegung, Duplikat-Abbau, Recalc-Härtung & CI bei 100 % stabilen Verträgen, ~2,5–3,5 Tage)
 
-> **Status:** `offen` *(Teilpakete: 48a `abgeschlossen` · 48b `abgeschlossen` · 48c `offen` · 48d `offen` · 48e `offen`)*
+> **Status:** `offen` *(Teilpakete: 48a `abgeschlossen` · 48b `abgeschlossen` · 48c `abgeschlossen` · 48d `abgeschlossen` · 48e `offen`)*
 > **Relevante Dateien:**
 > * **48a (`_editing.py` & Duplikat-Bereinigung):** `src/csv_editor/engine/_editing.py`, `src/csv_editor/engine/_cell_shift.py` *(neu)*, `src/csv_editor/engine/_polars_bootstrap.py`, `src/csv_editor/engine/temp_store.py` *(nur Mount-/Tmpfs- & `mkdir_private`-Helfer)*, `src/csv_editor/engine/importers/__init__.py`, `src/csv_editor/engine/importers/json_importer.py`, `src/csv_editor/engine/importers/xml_importer.py`, `src/csv_editor/ui/dialogs/_widgets.py` *(oder `_presets.py`)*, `src/csv_editor/ui/dialogs/export_dialog.py`, `src/csv_editor/ui/dialogs/import_wizard.py`, `src/csv_editor/ui/dialogs/text_to_cols.py`, `src/csv_editor/ui/dialogs/settings_dialog.py`.
 > * **48b (`formulas.py`-Entkopplung):** `src/csv_editor/engine/formulas.py` *(bleibt stabile Fassade mit Re-Exports)*, `src/csv_editor/engine/_calc_compiler.py` *(neu)*, `src/csv_editor/engine/_expression_ops.py` *(neu)*.

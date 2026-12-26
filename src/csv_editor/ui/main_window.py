@@ -14,9 +14,7 @@ from PySide6.QtCore import (
     QItemSelectionModel,
     QLibraryInfo,
     QLocale,
-    QPointF,
     QProcess,
-    QRectF,
     QSettings,
     Qt,
     QThreadPool,
@@ -27,16 +25,8 @@ from PySide6.QtGui import (
     QAction,
     QActionGroup,
     QCloseEvent,
-    QColor,
     QDragEnterEvent,
     QDropEvent,
-    QIcon,
-    QKeySequence,
-    QPainter,
-    QPainterPath,
-    QPalette,
-    QPen,
-    QPixmap,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -45,10 +35,10 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QToolBar,
-    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -107,6 +97,12 @@ from csv_editor.i18n import (
     get_language,
     set_language,
     t,
+)
+from csv_editor.ui._main_window_actions import (
+    build_actions_and_menus,
+    create_file_action_icon,
+    create_history_arrow_icon,
+    create_standard_filter_icon,
 )
 from csv_editor.ui._text_safety import safe_plain_dialog_text, safe_tooltip
 from csv_editor.ui.dialogs.autofilter import AutoFilterDialog
@@ -184,222 +180,6 @@ def get_process_rss_mb() -> float:
     return 0.0
 
 
-def _render_arrow_pixmap(
-    direction: Literal["undo", "redo"],
-    color: QColor,
-    logical_size: int = 16,
-    dpr: float = 1.0,
-) -> QPixmap:
-    """Render a crisp anti-aliased curved undo/redo arrow pixmap."""
-    px_size = max(16, int(round(logical_size * dpr)))
-    pm = QPixmap(px_size, px_size)
-    pm.setDevicePixelRatio(dpr)
-    pm.fill(Qt.GlobalColor.transparent)
-
-    painter = QPainter(pm)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    pen = QPen(color)
-    pen.setWidthF(1.8)
-    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-    painter.setPen(pen)
-    painter.setBrush(Qt.BrushStyle.NoBrush)
-
-    scale = logical_size / 16.0
-    if direction == "redo":
-        painter.translate(logical_size, 0.0)
-        painter.scale(-scale, scale)
-    else:
-        painter.scale(scale, scale)
-
-    # Curved shaft from bottom-right up and across to top-left
-    arc = QPainterPath()
-    arc.moveTo(12.2, 12.2)
-    arc.cubicTo(13.8, 9.2, 12.4, 5.4, 8.2, 5.4)
-    arc.lineTo(3.4, 5.4)
-    painter.drawPath(arc)
-
-    # Arrowhead pointing left
-    head = QPainterPath()
-    head.moveTo(6.4, 2.6)
-    head.lineTo(3.0, 5.4)
-    head.lineTo(6.4, 8.2)
-    painter.drawPath(head)
-
-    painter.end()
-    return pm
-
-
-def _create_history_arrow_icon(
-    direction: Literal["undo", "redo"],
-    palette: QPalette,
-) -> QIcon:
-    """Create a theme-aware vector arrow icon with normal and disabled states."""
-    icon = QIcon()
-    normal_color = palette.color(QPalette.ColorGroup.Active, QPalette.ColorRole.ButtonText)
-    disabled_color = palette.color(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText)
-    for dpr in (1.0, 2.0):
-        icon.addPixmap(
-            _render_arrow_pixmap(direction, normal_color, 16, dpr),
-            QIcon.Mode.Normal,
-            QIcon.State.Off,
-        )
-        icon.addPixmap(
-            _render_arrow_pixmap(direction, disabled_color, 16, dpr),
-            QIcon.Mode.Disabled,
-            QIcon.State.Off,
-        )
-    return icon
-
-
-def _render_file_icon_pixmap(
-    kind: Literal["open", "save", "save_as"],
-    color: QColor,
-    logical_size: int = 16,
-    dpr: float = 1.0,
-    accent: QColor | None = None,
-    backdrop: QColor | None = None,
-) -> QPixmap:
-    """Render a crisp vector folder / floppy-disk (+ pencil badge) icon pixmap."""
-    px_size = max(16, int(round(logical_size * dpr)))
-    pm = QPixmap(px_size, px_size)
-    pm.setDevicePixelRatio(dpr)
-    pm.fill(Qt.GlobalColor.transparent)
-
-    accent = accent if accent is not None else color
-    backdrop = backdrop if backdrop is not None else QColor(Qt.GlobalColor.white)
-    painter = QPainter(pm)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    pen = QPen(color)
-    pen.setWidthF(1.4)
-    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-    painter.setPen(pen)
-    painter.setBrush(Qt.BrushStyle.NoBrush)
-    scale = logical_size / 16.0
-    painter.scale(scale, scale)
-
-    if kind == "open":
-        back = QPainterPath()
-        back.moveTo(1.5, 13.5)
-        back.lineTo(1.5, 3.5)
-        back.lineTo(6.0, 3.5)
-        back.lineTo(7.5, 5.2)
-        back.lineTo(12.5, 5.2)
-        back.lineTo(12.5, 7.0)
-        painter.drawPath(back)
-        front = QPainterPath()
-        front.moveTo(1.5, 13.5)
-        front.lineTo(3.8, 7.0)
-        front.lineTo(14.8, 7.0)
-        front.lineTo(12.5, 13.5)
-        front.closeSubpath()
-        painter.drawPath(front)
-    else:
-        body = QPainterPath()
-        body.moveTo(2.0, 2.0)
-        body.lineTo(11.5, 2.0)
-        body.lineTo(14.0, 4.5)
-        body.lineTo(14.0, 14.0)
-        body.lineTo(2.0, 14.0)
-        body.closeSubpath()
-        painter.drawPath(body)
-        painter.drawRect(QRectF(4.5, 2.0, 5.0, 3.6))
-        painter.drawRect(QRectF(4.5, 8.4, 7.0, 5.6))
-        if kind == "save_as":
-            # Large coloured "A" badge (Save **A**s) in the lower-right corner.
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(backdrop)
-            painter.drawRoundedRect(QRectF(6.0, 6.0, 10.0, 10.0), 2.5, 2.5)
-            # Vector "A" (font independent): two legs + crossbar.
-            a_pen = QPen(accent)
-            a_pen.setWidthF(2.0)
-            a_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-            a_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-            painter.setPen(a_pen)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            letter = QPainterPath()
-            letter.moveTo(7.6, 14.6)
-            letter.lineTo(11.0, 7.4)
-            letter.lineTo(14.4, 14.6)
-            painter.drawPath(letter)
-            painter.drawLine(QPointF(8.9, 12.2), QPointF(13.1, 12.2))
-
-    painter.end()
-    return pm
-
-
-def _create_file_action_icon(
-    kind: Literal["open", "save", "save_as"],
-    palette: QPalette,
-) -> QIcon:
-    """Create a theme-aware vector file icon with normal and disabled states."""
-    icon = QIcon()
-    normal_color = palette.color(QPalette.ColorGroup.Active, QPalette.ColorRole.ButtonText)
-    disabled_color = palette.color(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText)
-    window = palette.color(QPalette.ColorGroup.Active, QPalette.ColorRole.Window)
-    accent_on = QColor("#e8590c")
-    accent_off = disabled_color
-    for dpr in (1.0, 2.0):
-        icon.addPixmap(
-            _render_file_icon_pixmap(kind, normal_color, 16, dpr, accent_on, window),
-            QIcon.Mode.Normal,
-            QIcon.State.Off,
-        )
-        icon.addPixmap(
-            _render_file_icon_pixmap(kind, disabled_color, 16, dpr, accent_off, window),
-            QIcon.Mode.Disabled,
-            QIcon.State.Off,
-        )
-    return icon
-
-
-def _render_standard_filter_icon_pixmap(
-    color: QColor,
-    accent: QColor,
-    logical_size: int = 16,
-    dpr: float = 1.0,
-) -> QPixmap:
-    """Render a crisp LibreOffice Calc-style filter funnel + rule bars vector icon."""
-    px_size = max(16, int(round(logical_size * dpr)))
-    pm = QPixmap(px_size, px_size)
-    pm.setDevicePixelRatio(dpr)
-    pm.fill(Qt.GlobalColor.transparent)
-
-    painter = QPainter(pm)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    scale = logical_size / 16.0
-    painter.scale(scale, scale)
-
-    funnel_pen = QPen(color)
-    funnel_pen.setWidthF(1.35)
-    funnel_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-    funnel_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-    painter.setPen(funnel_pen)
-    painter.setBrush(Qt.BrushStyle.NoBrush)
-
-    funnel = QPainterPath()
-    funnel.moveTo(1.5, 2.5)
-    funnel.lineTo(11.5, 2.5)
-    funnel.lineTo(7.8, 7.6)
-    funnel.lineTo(7.8, 13.5)
-    funnel.lineTo(5.2, 12.2)
-    funnel.lineTo(5.2, 7.6)
-    funnel.closeSubpath()
-    painter.drawPath(funnel)
-
-    bar_pen = QPen(accent)
-    bar_pen.setWidthF(1.5)
-    bar_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-    painter.setPen(bar_pen)
-    painter.drawLine(QPointF(10.3, 7.2), QPointF(14.5, 7.2))
-    painter.drawLine(QPointF(10.3, 10.2), QPointF(14.5, 10.2))
-    painter.drawLine(QPointF(10.3, 13.2), QPointF(13.5, 13.2))
-
-    painter.end()
-    return pm
-
-
 def _dispose_modal_dialog(dialog: Any) -> None:
     """Schedule Qt cleanup for a short-lived modal dialog (safe with minimal test stubs)."""
     delete_later = getattr(dialog, "deleteLater", None)
@@ -407,25 +187,10 @@ def _dispose_modal_dialog(dialog: Any) -> None:
         delete_later()
 
 
-def _create_standard_filter_icon(palette: QPalette) -> QIcon:
-    """Create a theme-aware LibreOffice-style standard filter icon (Normal + Disabled)."""
-    icon = QIcon()
-    normal_color = palette.color(QPalette.ColorGroup.Active, QPalette.ColorRole.ButtonText)
-    disabled_color = palette.color(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText)
-    window = palette.color(QPalette.ColorGroup.Active, QPalette.ColorRole.Window)
-    accent_on = QColor("#7CC4FA") if window.lightness() < 128 else QColor("#1A5FB4")
-    for dpr in (1.0, 2.0):
-        icon.addPixmap(
-            _render_standard_filter_icon_pixmap(normal_color, accent_on, 16, dpr),
-            QIcon.Mode.Normal,
-            QIcon.State.Off,
-        )
-        icon.addPixmap(
-            _render_standard_filter_icon_pixmap(disabled_color, disabled_color, 16, dpr),
-            QIcon.Mode.Disabled,
-            QIcon.State.Off,
-        )
-    return icon
+# Backwards-compatible aliases for icon builders extracted into `_main_window_actions.py`.
+_create_history_arrow_icon = create_history_arrow_icon
+_create_file_action_icon = create_file_action_icon
+_create_standard_filter_icon = create_standard_filter_icon
 
 
 SUPPORTED_OPEN_EXTENSIONS: frozenset[str] = frozenset(
@@ -489,6 +254,58 @@ def _detect_concrete_eol(
 
 class MainWindow(QMainWindow):
     """Primary desktop window hosting menus, toolbar, virtual QTableView, and status bar."""
+
+    # Actions, menus, and toolbars populated by `_main_window_actions.build_actions_and_menus`.
+    action_new: QAction
+    action_open: QAction
+    action_save: QAction
+    action_export: QAction
+    action_run_template: QAction
+    action_exit: QAction
+    action_undo: QAction
+    action_redo: QAction
+    action_copy: QAction
+    action_cut: QAction
+    action_paste: QAction
+    action_clear: QAction
+    action_insert_rows: QAction
+    action_delete_rows: QAction
+    action_fill_down: QAction
+    action_fill_right: QAction
+    action_goto: QAction
+    action_find: QAction
+    action_replace: QAction
+    action_sort: QAction
+    action_standard_filter: QAction
+    action_reset_filters: QAction
+    action_delete_visible_filtered: QAction
+    action_keep_only_filtered: QAction
+    action_delete_every_nth: QAction
+    action_deduplicate: QAction
+    action_transform_text: QAction
+    action_text_to_cols: QAction
+    action_mojibake_repair: QAction
+    action_column_type: QAction
+    action_date_format: QAction
+    action_collapse_overlong: QAction
+    action_merge_newline_row: QAction
+    action_python_calc: QAction
+    action_recalculate_formulas: QAction
+    action_recipe_panel: QAction
+    action_mem_auto: QAction
+    action_mem_eco: QAction
+    action_mem_turbo: QAction
+    action_num_fmt_international: QAction
+    action_num_fmt_german: QAction
+    action_num_fmt_dot_only: QAction
+    action_num_fmt_comma_only: QAction
+    language_menu: QMenu
+    language_action_group: QActionGroup
+    language_actions: dict[str, QAction]
+    action_settings: QAction
+    action_about: QAction
+    main_toolbar: QToolBar
+    data_toolbar: QToolBar
 
     def __init__(
         self,
@@ -651,356 +468,7 @@ class MainWindow(QMainWindow):
         )
 
     def _build_actions_and_menus(self) -> None:
-        # Actions
-        self.action_new = QAction(t("menu.actions.new_csv"), self)
-        self.action_new.setShortcut(QKeySequence.StandardKey.New)
-        self.action_new.setToolTip(t("menu.actions.new_csv_tooltip"))
-        self.action_new.triggered.connect(lambda: self.new_document())
-
-        self.action_open = QAction(t("menu.actions.open"), self)
-        self.action_open.setShortcut(QKeySequence.StandardKey.Open)
-        self.action_open.setIcon(_create_file_action_icon("open", self.palette()))
-        self.action_open.setToolTip(t("menu.actions.open_tooltip"))
-        self.action_open.triggered.connect(self.open_file_dialog)
-
-        self.action_save = QAction(t("menu.actions.save"), self)
-        self.action_save.setShortcut(QKeySequence.StandardKey.Save)
-        self.action_save.setIcon(_create_file_action_icon("save", self.palette()))
-        self.action_save.setToolTip(t("menu.actions.save_tooltip"))
-        self.action_save.triggered.connect(lambda: self.save_current_file())
-
-        self.action_export = QAction(t("menu.actions.save_as"), self)
-        self.action_export.setShortcut(QKeySequence("Ctrl+Shift+S"))
-        self.action_export.setIcon(_create_file_action_icon("save_as", self.palette()))
-        self.action_export.setToolTip(t("menu.actions.save_as_tooltip"))
-        self.action_export.triggered.connect(lambda: self.export_file_dialog())
-
-        self.action_run_template = QAction(t("menu.actions.run_template"), self)
-        self.action_run_template.triggered.connect(self.run_template_file_dialog)
-
-        self.action_exit = QAction(t("menu.actions.exit"), self)
-        self.action_exit.setShortcut(QKeySequence.StandardKey.Quit)
-        self.action_exit.setMenuRole(QAction.MenuRole.QuitRole)
-        self.action_exit.triggered.connect(self.close)
-
-        self.action_undo = QAction(t("menu.actions.undo"), self)
-        self.action_undo.setIcon(_create_history_arrow_icon("undo", self.palette()))
-        self.action_undo.setIconText("↩")
-        self.action_undo.setToolTip(t("menu.actions.undo_tooltip"))
-        self.action_undo.setShortcut(QKeySequence.StandardKey.Undo)
-        self.action_undo.triggered.connect(self.perform_undo)
-
-        self.action_redo = QAction(t("menu.actions.redo"), self)
-        self.action_redo.setIcon(_create_history_arrow_icon("redo", self.palette()))
-        self.action_redo.setIconText("↪")
-        self.action_redo.setToolTip(t("menu.actions.redo_tooltip"))
-        self.action_redo.setShortcut(QKeySequence.StandardKey.Redo)
-        self.action_redo.triggered.connect(self.perform_redo)
-
-        self.action_copy = QAction(t("menu.actions.copy"), self)
-        self.action_copy.triggered.connect(self._table_view.copy_selection)
-
-        self.action_cut = QAction(t("menu.actions.cut"), self)
-        self.action_cut.triggered.connect(self._table_view.cut_selection)
-
-        self.action_paste = QAction(t("menu.actions.paste"), self)
-        self.action_paste.triggered.connect(self._table_view.paste_from_clipboard)
-
-        self.action_clear = QAction(t("menu.actions.clear_selection"), self)
-        self.action_clear.triggered.connect(self._table_view.clear_selection)
-
-        self.action_insert_rows = QAction(t("menu.actions.insert_rows"), self)
-        self.action_insert_rows.triggered.connect(self._table_view.insert_rows_above_selection)
-
-        self.action_delete_rows = QAction(t("menu.actions.delete_rows"), self)
-        self.action_delete_rows.triggered.connect(self._table_view.delete_selected_rows)
-
-        self.action_fill_down = QAction(t("menu.actions.fill_down"), self)
-        self.action_fill_down.triggered.connect(self._table_view.fill_down_selection)
-
-        self.action_fill_right = QAction(t("menu.actions.fill_right"), self)
-        self.action_fill_right.triggered.connect(self._table_view.fill_right_selection)
-
-        self.action_goto = QAction(t("menu.actions.goto"), self)
-        self.action_goto.setShortcut(QKeySequence("Ctrl+G"))
-        self.action_goto.triggered.connect(self.open_goto_dialog)
-
-        self.action_find = QAction(t("menu.actions.find"), self)
-        self.action_find.setShortcut(QKeySequence.StandardKey.Find)
-        self.action_find.triggered.connect(self.open_find_dialog)
-
-        self.action_replace = QAction(t("menu.actions.replace"), self)
-        self.action_replace.setShortcut(
-            QKeySequence("Alt+Ctrl+F") if sys.platform == "darwin" else QKeySequence("Ctrl+H")
-        )
-        self.action_replace.triggered.connect(self.open_replace_dialog)
-
-        self.action_sort = QAction(t("menu.actions.sort"), self)
-        self.action_sort.triggered.connect(self.open_sort_dialog)
-
-        self.action_standard_filter = QAction(t("menu.actions.standard_filter"), self)
-        self.action_standard_filter.setIcon(_create_standard_filter_icon(self.palette()))
-        self.action_standard_filter.setToolTip(t("menu.actions.standard_filter_tooltip"))
-        self.action_standard_filter.triggered.connect(self.open_standard_filter_dialog)
-
-        self.action_reset_filters = QAction(t("menu.actions.reset_filters"), self)
-        self.action_reset_filters.triggered.connect(self.reset_all_filters)
-
-        self.action_delete_visible_filtered = QAction(
-            t("menu.actions.delete_visible_filtered"), self
-        )
-        self.action_delete_visible_filtered.setIconText(
-            t("menu.actions.delete_visible_filtered_icon")
-        )
-        self.action_delete_visible_filtered.setToolTip(
-            t("menu.actions.delete_visible_filtered_tooltip")
-        )
-        self.action_delete_visible_filtered.triggered.connect(
-            lambda: self.delete_filtered_rows_action(keep_instead_of_delete=False)
-        )
-
-        self.action_keep_only_filtered = QAction(t("menu.actions.keep_only_filtered"), self)
-        self.action_keep_only_filtered.setIconText(t("menu.actions.keep_only_filtered_icon"))
-        self.action_keep_only_filtered.setToolTip(t("menu.actions.keep_only_filtered_tooltip"))
-        self.action_keep_only_filtered.triggered.connect(
-            lambda: self.delete_filtered_rows_action(keep_instead_of_delete=True)
-        )
-
-        self.action_delete_every_nth = QAction(t("menu.actions.delete_every_nth"), self)
-        self.action_delete_every_nth.triggered.connect(self.open_delete_every_nth_dialog)
-
-        self.action_deduplicate = QAction(t("menu.actions.deduplicate"), self)
-        self.action_deduplicate.triggered.connect(self.open_deduplicate_dialog)
-
-        self.action_transform_text = QAction(t("menu.actions.transform_text"), self)
-        self.action_transform_text.triggered.connect(self.open_text_transform_dialog)
-
-        self.action_text_to_cols = QAction(t("menu.actions.text_to_cols"), self)
-        self.action_text_to_cols.triggered.connect(self.open_text_to_columns_dialog)
-
-        self.action_mojibake_repair = QAction(t("menu.actions.mojibake_repair"), self)
-        self.action_mojibake_repair.triggered.connect(lambda: self.open_mojibake_dialog(None))
-
-        self.action_column_type = QAction(t("menu.actions.column_type"), self)
-        self.action_column_type.triggered.connect(lambda: self.open_column_type_dialog(None))
-
-        self.action_date_format = QAction(t("menu.actions.date_format"), self)
-        self.action_date_format.setShortcut(QKeySequence("Ctrl+1"))
-        self.action_date_format.triggered.connect(lambda: self.open_date_format_dialog(None))
-
-        self.action_collapse_overlong = QAction(t("menu.actions.collapse_overlong"), self)
-        self.action_collapse_overlong.triggered.connect(
-            lambda: self.open_collapse_overlong_dialog()
-        )
-
-        self.action_merge_newline_row = QAction(t("menu.actions.merge_newline_row"), self)
-        self.action_merge_newline_row.triggered.connect(
-            lambda: self.merge_next_unfiltered_row_at()
-        )
-
-        self.action_python_calc = QAction(t("menu.actions.python_calc"), self)
-        self.action_python_calc.setShortcut(QKeySequence("Ctrl+E"))
-        self.action_python_calc.setToolTip(t("menu.actions.python_calc_tooltip"))
-        self.action_python_calc.triggered.connect(self.open_python_calc_dialog)
-
-        self.action_recalculate_formulas = QAction(
-            t("menu.actions.recalculate_formulas"), self
-        )
-        self.action_recalculate_formulas.setShortcut(QKeySequence("F9"))
-        self.action_recalculate_formulas.setToolTip(
-            t("menu.actions.recalculate_formulas_tooltip")
-        )
-        self.action_recalculate_formulas.triggered.connect(self.recalculate_formulas)
-
-        self.action_recipe_panel = QAction(t("menu.actions.recipe_panel"), self)
-        self.action_recipe_panel.triggered.connect(lambda: self.open_recipe_panel(None))
-
-        # Menu bar
-        menu_bar = self.menuBar()
-        file_menu = menu_bar.addMenu(t("menu.file"))
-        file_menu.addAction(self.action_new)
-        file_menu.addAction(self.action_open)
-        file_menu.addAction(self.action_save)
-        file_menu.addAction(self.action_export)
-        file_menu.addSeparator()
-        file_menu.addAction(self.action_run_template)
-        file_menu.addSeparator()
-        file_menu.addAction(self.action_exit)
-
-        edit_menu = menu_bar.addMenu(t("menu.edit"))
-        edit_menu.addAction(self.action_undo)
-        edit_menu.addAction(self.action_redo)
-        edit_menu.addSeparator()
-        edit_menu.addAction(self.action_copy)
-        edit_menu.addAction(self.action_cut)
-        edit_menu.addAction(self.action_paste)
-        edit_menu.addAction(self.action_clear)
-        edit_menu.addSeparator()
-        edit_menu.addAction(self.action_insert_rows)
-        edit_menu.addAction(self.action_delete_rows)
-        edit_menu.addAction(self.action_fill_down)
-        edit_menu.addAction(self.action_fill_right)
-        edit_menu.addSeparator()
-        edit_menu.addAction(self.action_goto)
-        edit_menu.addAction(self.action_find)
-        edit_menu.addAction(self.action_replace)
-
-        data_menu = menu_bar.addMenu(t("menu.data"))
-        data_menu.addAction(self.action_sort)
-        data_menu.addAction(self.action_standard_filter)
-        data_menu.addAction(self.action_reset_filters)
-        data_menu.addSeparator()
-        data_menu.addAction(self.action_delete_visible_filtered)
-        data_menu.addAction(self.action_keep_only_filtered)
-        data_menu.addAction(self.action_delete_every_nth)
-        data_menu.addSeparator()
-        data_menu.addAction(self.action_deduplicate)
-        data_menu.addAction(self.action_transform_text)
-        data_menu.addAction(self.action_text_to_cols)
-        data_menu.addAction(self.action_mojibake_repair)
-        data_menu.addAction(self.action_column_type)
-        data_menu.addAction(self.action_date_format)
-        data_menu.addSeparator()
-        data_menu.addAction(self.action_collapse_overlong)
-        data_menu.addAction(self.action_merge_newline_row)
-        data_menu.addSeparator()
-        data_menu.addAction(self.action_python_calc)
-        data_menu.addAction(self.action_recalculate_formulas)
-        data_menu.addAction(self.action_recipe_panel)
-
-        view_menu = menu_bar.addMenu(t("menu.view"))
-        mem_menu = view_menu.addMenu(t("menu.memory_mode"))
-        mem_group = QActionGroup(self)
-        mem_group.setExclusive(True)
-
-        self.action_mem_auto = QAction(t("common.memory_modes.auto"), self)
-        self.action_mem_auto.setCheckable(True)
-        self.action_mem_auto.triggered.connect(lambda: self.apply_memory_mode("auto"))
-
-        self.action_mem_eco = QAction(t("common.memory_modes.eco"), self)
-        self.action_mem_eco.setCheckable(True)
-        self.action_mem_eco.triggered.connect(lambda: self.apply_memory_mode("eco"))
-
-        self.action_mem_turbo = QAction(t("common.memory_modes.turbo_menu"), self)
-        self.action_mem_turbo.setCheckable(True)
-        self.action_mem_turbo.triggered.connect(self.configure_turbo_memory_mode)
-
-        for act in (self.action_mem_auto, self.action_mem_eco, self.action_mem_turbo):
-            mem_group.addAction(act)
-            mem_menu.addAction(act)
-
-        num_fmt_menu = view_menu.addMenu(t("menu.number_format"))
-        num_fmt_group = QActionGroup(self)
-        num_fmt_group.setExclusive(True)
-
-        self.action_num_fmt_international = QAction(
-            t("common.number_formats.international"), self
-        )
-        self.action_num_fmt_international.setCheckable(True)
-        self.action_num_fmt_international.triggered.connect(
-            lambda: self.apply_number_display_format("international")
-        )
-
-        self.action_num_fmt_german = QAction(t("common.number_formats.german"), self)
-        self.action_num_fmt_german.setCheckable(True)
-        self.action_num_fmt_german.triggered.connect(
-            lambda: self.apply_number_display_format("german")
-        )
-
-        self.action_num_fmt_dot_only = QAction(t("common.number_formats.dot_only"), self)
-        self.action_num_fmt_dot_only.setCheckable(True)
-        self.action_num_fmt_dot_only.triggered.connect(
-            lambda: self.apply_number_display_format("dot_only")
-        )
-
-        self.action_num_fmt_comma_only = QAction(t("common.number_formats.comma_only"), self)
-        self.action_num_fmt_comma_only.setCheckable(True)
-        self.action_num_fmt_comma_only.triggered.connect(
-            lambda: self.apply_number_display_format("comma_only")
-        )
-
-        for act in (
-            self.action_num_fmt_international,
-            self.action_num_fmt_german,
-            self.action_num_fmt_dot_only,
-            self.action_num_fmt_comma_only,
-        ):
-            num_fmt_group.addAction(act)
-            num_fmt_menu.addAction(act)
-
-        # Dynamic language menu (auto-populated from locales/*.json)
-        self.language_menu = view_menu.addMenu(t("menu.language"))
-        self.language_action_group = QActionGroup(self)
-        self.language_action_group.setExclusive(True)
-        self.language_actions: dict[str, QAction] = {}
-        active_lang = get_language()
-        for lang_code, display_name in available_languages():
-            lang_action = QAction(display_name, self)
-            lang_action.setCheckable(True)
-            lang_action.setChecked(lang_code == active_lang)
-            lang_action.setData(lang_code)
-            lang_action.triggered.connect(
-                lambda _checked=False, code=lang_code: self.request_language_change(code)
-            )
-            self.language_action_group.addAction(lang_action)
-            self.language_menu.addAction(lang_action)
-            self.language_actions[lang_code] = lang_action
-
-        view_menu.addSeparator()
-        self.action_settings = QAction(t("menu.actions.settings"), self)
-        self.action_settings.setToolTip(t("menu.actions.settings_tooltip"))
-        self.action_settings.setMenuRole(QAction.MenuRole.PreferencesRole)
-        self.action_settings.setShortcut(QKeySequence.StandardKey.Preferences)
-        self.action_settings.triggered.connect(self.open_settings_dialog)
-        view_menu.addAction(self.action_settings)
-
-        self.action_about = QAction(t("menu.actions.about"), self)
-        self.action_about.setMenuRole(QAction.MenuRole.AboutRole)
-        self.action_about.triggered.connect(self.open_about_dialog)
-        view_menu.addAction(self.action_about)
-
-        # Toolbars (two permanently expanded rows so no buttons hide behind overflow '>>')
-        self.main_toolbar = QToolBar(t("toolbar.main"), self)
-        self.main_toolbar.setMovable(False)
-        self.main_toolbar.setFloatable(False)
-        self.main_toolbar.addAction(self.action_open)
-        self.main_toolbar.addAction(self.action_save)
-        self.main_toolbar.addAction(self.action_export)
-        self.main_toolbar.addSeparator()
-        self.main_toolbar.addAction(self.action_undo)
-        self.main_toolbar.addAction(self.action_redo)
-        for hist_action in (
-            self.action_open,
-            self.action_save,
-            self.action_export,
-            self.action_undo,
-            self.action_redo,
-        ):
-            btn = self.main_toolbar.widgetForAction(hist_action)
-            if isinstance(btn, QToolButton):
-                btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
-        self.main_toolbar.addSeparator()
-        self.main_toolbar.addAction(self.action_sort)
-        self.main_toolbar.addAction(self.action_standard_filter)
-        std_flt_btn = self.main_toolbar.widgetForAction(self.action_standard_filter)
-        if isinstance(std_flt_btn, QToolButton):
-            std_flt_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
-        self.main_toolbar.addAction(self.action_reset_filters)
-        self.main_toolbar.addAction(self.action_delete_visible_filtered)
-        self.main_toolbar.addAction(self.action_keep_only_filtered)
-        self.main_toolbar.addAction(self.action_find)
-        self.addToolBar(self.main_toolbar)
-
-        self.addToolBarBreak()
-
-        self.data_toolbar = QToolBar(t("toolbar.data"), self)
-        self.data_toolbar.setMovable(False)
-        self.data_toolbar.setFloatable(False)
-        self.data_toolbar.addAction(self.action_deduplicate)
-        self.data_toolbar.addAction(self.action_text_to_cols)
-        self.data_toolbar.addAction(self.action_python_calc)
-        self.data_toolbar.addAction(self.action_recipe_panel)
-        self.addToolBar(self.data_toolbar)
+        build_actions_and_menus(self)
 
     def _build_status_bar(self) -> None:
         sb = self.statusBar()
