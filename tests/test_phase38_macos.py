@@ -425,7 +425,7 @@ def test_macos_pyinstaller_spec_and_build_scripts() -> None:
     assert b"\r\n" not in wf_raw, "release-macos.yml must use LF line endings"
     wf_text = wf_raw.decode("utf-8")
     for token in (
-        "macos-14",
+        "macos-latest",
         "workflow_dispatch",
         "ruff check",
         "pytest",
