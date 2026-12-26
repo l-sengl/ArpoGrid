@@ -39,21 +39,22 @@ jobs:
         run: uv sync --frozen --extra dev
 
       - name: Run ruff linter
-        run: uv run ruff check .
+        run: uv run --no-sync ruff check .
 
       - name: Run mypy type check (engine)
-        run: uv run mypy
+        run: uv run --no-sync mypy
 
       - name: Run pytest suite
         env:
           QT_QPA_PLATFORM: offscreen
-        run: uv run pytest -q
+        run: uv run --no-sync pytest -q
 
       - name: Build Windows portable bundle (.zip)
         shell: pwsh
         env:
           ARPOGRID_RELEASE_VERSION: ${{ inputs.release_version }}
           ARPOGRID_WINDOWS_ARCH: x64
+          UV_NO_SYNC: "1"
         run: ./packaging/windows/build_windows.ps1
 
       - name: Upload Windows ZIP artifact

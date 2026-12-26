@@ -50,20 +50,21 @@ jobs:
         run: uv sync --frozen --extra dev
 
       - name: Run ruff linter
-        run: uv run ruff check .
+        run: uv run --no-sync ruff check .
 
       - name: Run mypy type check (engine)
-        run: uv run mypy
+        run: uv run --no-sync mypy
 
       - name: Run pytest suite
         env:
           QT_QPA_PLATFORM: offscreen
-        run: uv run pytest -q
+        run: uv run --no-sync pytest -q
 
       - name: Build Linux portable bundle (.tar.gz)
         env:
           ARPOGRID_RELEASE_VERSION: ${{ inputs.release_version }}
           ARPOGRID_LINUX_ARCH: x86_64
+          UV_NO_SYNC: "1"
         run: bash packaging/linux/build_linux.sh
 
       - name: Upload Linux archive artifact

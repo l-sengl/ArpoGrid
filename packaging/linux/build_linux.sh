@@ -16,8 +16,8 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 cd "${REPO_ROOT}"
 
 if command -v uv >/dev/null 2>&1; then
-    PYTHON_RUN=(uv run python)
-    PYINSTALLER_RUN=(uv run pyinstaller)
+    PYTHON_RUN=(uv run --extra dev python)
+    PYINSTALLER_RUN=(uv run --extra dev pyinstaller)
 else
     PYTHON_RUN=(python3)
     PYINSTALLER_RUN=(pyinstaller)

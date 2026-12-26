@@ -64,15 +64,15 @@ jobs:
         run: uv sync --frozen --extra dev
 
       - name: Run ruff linter
-        run: uv run ruff check .
+        run: uv run --no-sync ruff check .
 
       - name: Run mypy type check (engine)
-        run: uv run mypy
+        run: uv run --no-sync mypy
 
       - name: Run pytest suite
         env:
           QT_QPA_PLATFORM: offscreen
-        run: uv run pytest -q
+        run: uv run --no-sync pytest -q
 
       - name: Import Apple Developer signing certificate (optional)
         id: import-cert
@@ -115,6 +115,7 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          UV_NO_SYNC: "1"
         run: bash packaging/macos/build_dmg.sh
 
       - name: Clean up temporary signing keychain

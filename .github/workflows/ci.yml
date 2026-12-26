@@ -44,12 +44,12 @@ jobs:
         run: uv sync --frozen --extra dev
 
       - name: Run ruff linter
-        run: uv run ruff check .
+        run: uv run --no-sync ruff check .
 
       - name: Run mypy type check (engine)
-        run: uv run mypy
+        run: uv run --no-sync mypy
 
       - name: Run pytest suite
         env:
           QT_QPA_PLATFORM: offscreen
-        run: uv run pytest -q
+        run: uv run --no-sync pytest -q

@@ -18,7 +18,7 @@ $UseUv = [bool](Get-Command uv -ErrorAction SilentlyContinue)
 function Invoke-Py {
     param([string[]]$ArgsList)
     if ($UseUv) {
-        & uv run python @ArgsList
+        & uv run --extra dev python @ArgsList
     } else {
         & python @ArgsList
     }
@@ -30,7 +30,7 @@ function Invoke-Py {
 function Invoke-PyInstaller {
     param([string[]]$ArgsList)
     if ($UseUv) {
-        & uv run pyinstaller @ArgsList
+        & uv run --extra dev pyinstaller @ArgsList
     } else {
         & pyinstaller @ArgsList
     }
