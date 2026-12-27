@@ -1902,6 +1902,13 @@ class TempStore:
 
         with self._lock:
             for path, _entry, was_spilled, was_tracked_or_on_disk in to_close:
+                if (
+                    path in self._active_writers
+                    or path in self._protected_paths
+                    or path in self._spilling_paths
+                    or path in self._in_memory_files
+                ):
+                    continue
                 closed_now = closed_map.get(path, True)
                 still_reading = (not closed_now) or self._has_active_reader_for_path_locked(path)
                 if path.parent == self._session_dir:

@@ -23,6 +23,7 @@ dependencies = [
 dev = [
     "pytest>=8.2.0",
     "pytest-qt>=4.4.0",
+    "hypothesis>=6.100.0",
     "openpyxl>=3.1.0",
     "xlsxwriter>=3.1.0",
     "ruff>=0.6.0",

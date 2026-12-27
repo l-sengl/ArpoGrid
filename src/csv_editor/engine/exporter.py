@@ -19,6 +19,7 @@ import time
 import uuid
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -348,6 +349,9 @@ def _arrow_columns_to_polars_series(
     return out
 
 
+_MAX_SAFE_FLOAT_INT: int = 1 << 53
+
+
 def _apply_sparse_overlay_to_series(
     series: pl.Series,
     col_edits: Mapping[int, Any],
@@ -406,6 +410,11 @@ def _apply_sparse_overlay_to_series(
     try:
         if series.dtype.is_numeric() and any(isinstance(v, bool) for v in hit_values):
             raise TypeError("Boolean edit in numeric column requires String fallback")
+        if series.dtype.is_float() and any(
+            isinstance(v, int) and not isinstance(v, bool) and abs(v) > _MAX_SAFE_FLOAT_INT
+            for v in hit_values
+        ):
+            raise OverflowError("Integer edit > 2^53 in Float64 column requires String fallback")
         patch = pl.Series(series.name, hit_values, dtype=series.dtype, strict=True)
         return series.clone().scatter(hit_positions, patch)
     except (pl.exceptions.PolarsError, TypeError, ValueError, OverflowError):
@@ -1017,7 +1026,7 @@ def read_columns_for_physical_ids(
     return result
 
 
-_FORMULA_TRIGGER_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_FORMULA_TRIGGER_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
 _FORMULA_TRIGGER_LIST = list(_FORMULA_TRIGGER_PREFIXES)
 _CSV_WRITE_BUFFER_BYTES = 4 * 1024 * 1024
 _SPILL_EXPORT_MAX_BUCKETS_PER_PASS = 32
@@ -1039,9 +1048,15 @@ _FSYNC_IGNORABLE_ERRNOS = frozenset(
 def _format_csv_cell(value: Any, *, sanitize_formulas: bool = False) -> str:
     if value is None:
         return ""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(value)
     text = value if isinstance(value, str) else str(value)
-    if sanitize_formulas and text and text[0] in _FORMULA_TRIGGER_PREFIXES:
-        return f"'{text}"
+    if sanitize_formulas and text:
+        if text[0] in _FORMULA_TRIGGER_PREFIXES:
+            return f"'{text}"
+        stripped = text.lstrip()
+        if stripped and stripped[0] in _FORMULA_TRIGGER_PREFIXES:
+            return f"'{text}"
     return text
 
 
@@ -1136,6 +1151,14 @@ def _can_use_polars_csv_fast_path(cfg: CsvExportConfig, num_cols: int) -> bool:
     )
 
 
+def _sanitize_formula_str_expr(expr: pl.Expr) -> pl.Expr:
+    """Prefix text cells that start with (or have leading whitespace before) a formula trigger."""
+    needs_escape = expr.str.slice(0, 1).is_in(_FORMULA_TRIGGER_LIST) | (
+        expr.str.strip_chars_start().str.slice(0, 1).is_in(_FORMULA_TRIGGER_LIST)
+    )
+    return pl.when(needs_escape).then(pl.concat_str([pl.lit("'"), expr])).otherwise(expr)
+
+
 def _prepare_polars_frame_for_csv(
     df: pl.DataFrame,
     *,
@@ -1179,11 +1202,7 @@ def _prepare_polars_frame_for_csv(
             cur = c
             changed = False
             if sanitize_formulas:
-                cur = (
-                    pl.when(cur.str.slice(0, 1).is_in(_FORMULA_TRIGGER_LIST))
-                    .then(pl.concat_str([pl.lit("'"), cur]))
-                    .otherwise(cur)
-                )
+                cur = _sanitize_formula_str_expr(cur)
                 changed = True
             if single_col:
                 if changed or df[name].null_count() > 0:
@@ -1197,46 +1216,26 @@ def _prepare_polars_frame_for_csv(
         elif dtype.is_float():
             s = df[name]
             has_nan = bool(s.is_nan().any())
-            has_neg = sanitize_formulas and bool((s < 0).any())
             need_single_null = single_col and s.null_count() > 0
-            if has_nan or has_neg or need_single_null:
+            if has_nan or need_single_null:
                 str_c = (
                     pl.when(c.is_nan()).then(pl.lit("nan")).otherwise(c.cast(pl.String))
                     if has_nan
                     else c.cast(pl.String)
                 )
-                if has_neg:
-                    str_c = (
-                        pl.when(str_c.str.starts_with("-"))
-                        .then(pl.concat_str([pl.lit("'"), str_c]))
-                        .otherwise(str_c)
-                    )
                 if single_col:
                     str_c = str_c.fill_null("")
                 exprs.append(str_c.alias(name))
         elif dtype.is_numeric():
             s = df[name]
-            has_neg = sanitize_formulas and bool((s < 0).any())
             need_single_null = single_col and s.null_count() > 0
-            if has_neg or need_single_null:
-                str_c = c.cast(pl.String)
-                if has_neg:
-                    str_c = (
-                        pl.when(str_c.str.starts_with("-"))
-                        .then(pl.concat_str([pl.lit("'"), str_c]))
-                        .otherwise(str_c)
-                    )
-                if single_col:
-                    str_c = str_c.fill_null("")
+            if need_single_null:
+                str_c = c.cast(pl.String).fill_null("")
                 exprs.append(str_c.alias(name))
         else:
             str_c = c.cast(pl.String, strict=False)
             if sanitize_formulas:
-                str_c = (
-                    pl.when(str_c.str.slice(0, 1).is_in(_FORMULA_TRIGGER_LIST))
-                    .then(pl.concat_str([pl.lit("'"), str_c]))
-                    .otherwise(str_c)
-                )
+                str_c = _sanitize_formula_str_expr(str_c)
             if single_col:
                 str_c = str_c.fill_null("")
             else:
@@ -1412,6 +1411,7 @@ def _export_bucketed_spill_passes(
         num_win_buckets = (win_len + batch_size - 1) // batch_size
         bucket_paths: dict[int, Path] = {}
         bucket_writers: dict[int, ManagedIpcWriter] = {}
+        bucket_pins: dict[int, AbstractContextManager[None]] = {}
 
         try:
             base_mask = win_pids < np.uint32(INSERTED_ROW_BIT)
@@ -1488,6 +1488,9 @@ def _export_bucketed_spill_passes(
                         writer = bucket_writers.get(k)
                         if writer is None:
                             b_path = temp_store.next_path("export_bkt")
+                            pin_cm = temp_store.pin_paths(b_path)
+                            pin_cm.__enter__()
+                            bucket_pins[k] = pin_cm
                             writer = temp_store.create_writer(
                                 b_path, bucket_schema, force_disk=True
                             )
@@ -1526,6 +1529,9 @@ def _export_bucketed_spill_passes(
                                 col_parts[ci].append(rb.column(ci + 1))
                     finally:
                         temp_store.remove_file(b_path_opt)
+                        pin_cm_opt = bucket_pins.pop(k, None)
+                        if pin_cm_opt is not None:
+                            pin_cm_opt.__exit__(None, None, None)
 
                     if pos_parts:
                         all_pos_arr = (
@@ -1581,6 +1587,9 @@ def _export_bucketed_spill_passes(
             for rem_path in list(bucket_paths.values()):
                 temp_store.remove_file(rem_path)
             bucket_paths.clear()
+            for rem_pin in list(bucket_pins.values()):
+                rem_pin.__exit__(None, None, None)
+            bucket_pins.clear()
 
     return written_rows
 
@@ -1819,10 +1828,12 @@ def export_snapshot_to_csv(
                             lineterminator=cfg.line_terminator,
                         )
                     else:
-                        # Parity with importer QUOTE_NONE (no backslash escaping on paths)
+                        # Parity with importer QUOTE_NONE (no backslash escaping on paths;
+                        # quotechar=None so literal '"' in text like '24" Monitor' exports cleanly)
                         writer = csv.writer(
                             fh,
                             delimiter=cfg.delimiter,
+                            quotechar=None,
                             quoting=csv.QUOTE_NONE,
                             escapechar=None,
                             lineterminator=cfg.line_terminator,

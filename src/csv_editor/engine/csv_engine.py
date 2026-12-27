@@ -375,7 +375,7 @@ class CsvEngine:
         cancel: CancelToken | None = None, progress: ProgressCallback = noop_progress,
         *, expected_fingerprint: Any | None = None,
     ) -> None:
-        with self._pin_snapshot() as (snapshot, overlay):
+        with self._pin_snapshot() as (snapshot, overlay), self._staging_op():
             exporter.export_snapshot_to_csv(
                 snapshot=snapshot, cfg=cfg, temp_store=self._temp_store,
                 only_visible=only_visible, overlay=overlay, cancel=cancel, progress=progress,

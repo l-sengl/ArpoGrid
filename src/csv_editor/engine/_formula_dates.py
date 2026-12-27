@@ -27,6 +27,7 @@ from csv_editor.engine.calc_parser import (
 from csv_editor.engine.dates import (
     apply_tz_utc_normalization,
     build_parse_datetime_expr,
+    coalesce_datetime_formats_expr,
     parse_datetime_series_adaptive,
 )
 from csv_editor.engine.numbers import parse_number_scalar
@@ -42,6 +43,7 @@ _MIN_DATE32 = (datetime.date(1, 1, 1) - datetime.date(1970, 1, 1)).days
 _MAX_DATE32 = (datetime.date(9999, 12, 31) - datetime.date(1970, 1, 1)).days
 
 _FRAC_SEC_RE = re.compile(r"(\d{2}:\d{2}:\d{2})\.\d+")
+_TZ_OFFSET_EXTRACT_RE = re.compile(r"\d{2}:\d{2}(?::\d{2})?([+-])(\d{2}):?(\d{2})$")
 _TZ_SUFFIX_RE = re.compile(r"(\d{2}:\d{2}(?::\d{2})?)(?:[Zz]|[+-]\d{2}:?\d{2})$")
 _COMPACT_YMD_RE = re.compile(r"^\d{8}$")
 
@@ -67,23 +69,33 @@ _SCALAR_DATE_FORMATS: tuple[str, ...] = (
     "%d/%m/%Y %H:%M:%S",
     "%d/%m/%Y %H:%M",
     "%d/%m/%Y",
+    "%d/%m/%y %H:%M:%S",
+    "%d/%m/%y %H:%M",
     "%d/%m/%y",
     "%d-%m-%Y %H:%M:%S",
     "%d-%m-%Y %H:%M",
     "%d-%m-%Y",
+    "%d-%m-%y %H:%M:%S",
+    "%d-%m-%y %H:%M",
     "%d-%m-%y",
     "%m/%d/%Y %H:%M:%S",
     "%m/%d/%Y %H:%M",
     "%m/%d/%Y",
+    "%m/%d/%y %H:%M:%S",
     "%m/%d/%y %H:%M",
     "%m/%d/%y",
     "%m-%d-%Y %H:%M:%S",
     "%m-%d-%Y %H:%M",
     "%m-%d-%Y",
+    "%m-%d-%y %H:%M:%S",
+    "%m-%d-%y %H:%M",
     "%m-%d-%y",
     "%m.%d.%Y %H:%M:%S",
     "%m.%d.%Y %H:%M",
     "%m.%d.%Y",
+    "%m.%d.%y %H:%M:%S",
+    "%m.%d.%y %H:%M",
+    "%m.%d.%y",
 )
 
 VALID_WEEKDAY_TYPES: frozenset[int] = frozenset({1, 2, 3, 11, 12, 13, 14, 15, 16, 17})
@@ -156,7 +168,7 @@ def parse_calc_date_scalar(val: Any) -> datetime.date | None:
         if not s:
             return None
         cleaned = _FRAC_SEC_RE.sub(r"\1", s)
-        tz_match = re.search(r"([+-])(\d{2}):?(\d{2})$", cleaned)
+        tz_match = _TZ_OFFSET_EXTRACT_RE.search(cleaned)
         tz_offset_min = 0
         if tz_match is not None:
             sign = 1 if tz_match.group(1) == "+" else -1
@@ -168,7 +180,7 @@ def parse_calc_date_scalar(val: Any) -> datetime.date | None:
                 if tz_offset_min != 0:
                     parsed_dt = parsed_dt - datetime.timedelta(minutes=tz_offset_min)
                 return parsed_dt.date()
-            except ValueError:
+            except (ValueError, OverflowError):
                 continue
         if _COMPACT_YMD_RE.match(cleaned):
             try:
@@ -223,12 +235,7 @@ def build_parse_calc_date_expr(val_expr: pl.Expr, kind: str) -> pl.Expr:
     cleaned = cleaned.str.replace(r"(\d{2}:\d{2}(?::\d{2})?)(?:[Zz]|[+-]\d{2}:?\d{2})$", "$1")
     cleaned = pl.when(cleaned.str.len_chars() == 0).then(None).otherwise(cleaned)
 
-    dt_parsed = pl.coalesce(
-        [
-            cleaned.str.to_datetime(fmt, strict=False, time_unit="us")
-            for fmt in _SCALAR_DATE_FORMATS
-        ]
-    )
+    dt_parsed = coalesce_datetime_formats_expr(cleaned, _SCALAR_DATE_FORMATS)
     dt_candidates: list[pl.Expr] = [
         apply_tz_utc_normalization(dt_parsed, raw_str).cast(pl.Date),
         pl.when(cleaned.str.contains(r"^\d{8}$"))

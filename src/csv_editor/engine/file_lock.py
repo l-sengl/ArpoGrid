@@ -273,9 +273,13 @@ def _is_lock_stale(
     """Return True if an existing lock belongs to a dead local PID or expired heartbeat."""
     now = time.time()
     if info is None:
-        # Corrupt or half-written lockfile: only treat as stale if older than 5 seconds
+        # Corrupt or half-written lockfile: only treat as stale if older than 5 seconds.
+        # Use os.lstat() so symlinks are never followed or mistaken for stale regular lockfiles.
         try:
-            age = now - lock_path.stat().st_mtime
+            st = os.lstat(lock_path)
+            if stat.S_ISLNK(st.st_mode):
+                return False
+            age = now - st.st_mtime
             return age > 5.0
         except OSError:
             return True
@@ -585,24 +589,42 @@ class DocumentLockManager:
         return LockAcquireResult(acquired=False, lock_path=lpath)
 
     def refresh_heartbeat(self) -> None:
-        """Atomically update `heartbeat_at` if we still own the lockfile, else invalidate."""
+        """Atomically update `heartbeat_at` if we still own the lockfile, else invalidate.
+
+        Serializes with concurrent stale-lock takeover via `_takeover_guard_path` and verifies
+        on-disk ownership after writing so a resumed session never overwrites a taken-over lock.
+        """
         with self._lock:
             lpath = self._lock_path
             if lpath is None:
                 return
-            info = _read_lock_info(lpath)
-            if (
-                info is None
-                or not info.token
-                or info.token != self._token
-                or info.pid != self._pid
-            ):
-                self._invalidate_local_state()
+            guard_path = _takeover_guard_path(lpath)
+            if not _try_acquire_takeover_guard(guard_path):
+                # Takeover is concurrently in progress (or dir unavailable); never blindly clobber.
+                if not self._owns_disk_lock(lpath):
+                    self._invalidate_local_state()
                 return
             try:
-                _write_lock_file_atomic(lpath, self._serialize_payload(time.time()))
-            except OSError:
-                pass
+                info = _read_lock_info(lpath)
+                if (
+                    info is None
+                    or not info.token
+                    or info.token != self._token
+                    or info.pid != self._pid
+                ):
+                    self._invalidate_local_state()
+                    return
+                try:
+                    _write_lock_file_atomic(lpath, self._serialize_payload(time.time()))
+                except OSError:
+                    return
+                if not self._owns_disk_lock(lpath):
+                    self._invalidate_local_state()
+            finally:
+                try:
+                    guard_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def release(self) -> None:
         """Release the currently held lockfile, verifying ownership token/PID first."""

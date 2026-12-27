@@ -138,7 +138,7 @@ class MojibakeRepairDialog(QDialog):
 
         preset_labels = get_charset_preset_labels()
         self.preset_combo = QComboBox(self)
-        for key in ("de", "fr", "es"):
+        for key in CHARSET_PRESETS:
             self.preset_combo.addItem(preset_labels[key], key)
         self.preset_combo.addItem(t("dialogs.mojibake.preset_custom"), "custom")
         cfg_form.addRow(t("dialogs.mojibake.expected_language"), self.preset_combo)

@@ -165,10 +165,14 @@ _DMY_DATETIME_FORMATS: tuple[str, ...] = (
     "%d/%m/%Y %H:%M:%S",
     "%d/%m/%Y %H:%M",
     "%d/%m/%Y",
+    "%d/%m/%y %H:%M:%S",
+    "%d/%m/%y %H:%M",
     "%d/%m/%y",
     "%d-%m-%Y %H:%M:%S",
     "%d-%m-%Y %H:%M",
     "%d-%m-%Y",
+    "%d-%m-%y %H:%M:%S",
+    "%d-%m-%y %H:%M",
     "%d-%m-%y",
 )
 
@@ -176,15 +180,21 @@ _MDY_DATETIME_FORMATS: tuple[str, ...] = (
     "%m/%d/%Y %H:%M:%S",
     "%m/%d/%Y %H:%M",
     "%m/%d/%Y",
+    "%m/%d/%y %H:%M:%S",
     "%m/%d/%y %H:%M",
     "%m/%d/%y",
     "%m-%d-%Y %H:%M:%S",
     "%m-%d-%Y %H:%M",
     "%m-%d-%Y",
+    "%m-%d-%y %H:%M:%S",
+    "%m-%d-%y %H:%M",
     "%m-%d-%y",
     "%m.%d.%Y %H:%M:%S",
     "%m.%d.%Y %H:%M",
     "%m.%d.%Y",
+    "%m.%d.%y %H:%M:%S",
+    "%m.%d.%y %H:%M",
+    "%m.%d.%y",
 )
 
 _MDY_DATETIME_FORMATS_SET: frozenset[str] = frozenset(_MDY_DATETIME_FORMATS)
@@ -205,12 +215,46 @@ _QUARTER_SENTINEL = "__CSV_ED_Q__"
 # Regex to pre-screen non-empty strings for chronological date sort detection
 _SORT_DATE_RE = re.compile(
     r"^(?:"
-    r"\d{1,2}\.\d{1,2}\.\d{2,4}(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?"
+    r"\d{1,2}\.\d{1,2}\.(?:\d{2}|\d{4})(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?"
     r"|\d{4}-\d{1,2}-\d{1,2}(?:[ T]\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?"
-    r"|\d{1,2}/\d{1,2}/\d{2,4}(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?"
+    r"|\d{1,2}/\d{1,2}/(?:\d{2}|\d{4})(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?"
+    r"|\d{1,2}-\d{1,2}-(?:\d{2}|\d{4})(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?"
     r")$",
     re.IGNORECASE,
 )
+
+# Year-width guard patterns so Polars/chrono '%Y' never silently accepts 2-digit years (e.g.
+# '01.02.24' -> year 0024 or 0001) and '%y' only matches 2-digit years.
+_YMD_FMT_HEAD_RE = re.compile(r"^%Y([./-])%m\1%d")
+_DMY_OR_MDY_4Y_HEAD_RE = re.compile(r"^%(?:d|m)([./-])%(?:m|d)\1%Y")
+_DMY_OR_MDY_2Y_HEAD_RE = re.compile(r"^%(?:d|m)([./-])%(?:m|d)\1%y")
+_YEAR_GUARD_CACHE: dict[str, str | None] = {}
+
+
+def _get_year_width_guard_regex(fmt: str) -> str | None:
+    """Return a Rust-compatible regex enforcing 4-digit `%Y` vs 2-digit `%y` for `fmt`."""
+    if fmt in _YEAR_GUARD_CACHE:
+        return _YEAR_GUARD_CACHE[fmt]
+    guard: str | None = None
+    m = _YMD_FMT_HEAD_RE.match(fmt)
+    if m is not None:
+        sep = re.escape(m.group(1))
+        guard = rf"^\d{{4}}{sep}\d{{1,2}}{sep}\d{{1,2}}(?:[ T]|$)"
+    else:
+        m = _DMY_OR_MDY_4Y_HEAD_RE.match(fmt)
+        if m is not None:
+            sep = re.escape(m.group(1))
+            guard = rf"^\d{{1,2}}{sep}\d{{1,2}}{sep}\d{{4}}(?:[ T]|$)"
+        else:
+            m = _DMY_OR_MDY_2Y_HEAD_RE.match(fmt)
+            if m is not None:
+                sep = re.escape(m.group(1))
+                guard = rf"^\d{{1,2}}{sep}\d{{1,2}}{sep}\d{{2}}(?:[ T]|$)"
+            elif "%Y" in fmt and "%y" not in fmt and "%Y%" not in fmt:
+                # Custom format with separated 4-digit year (e.g. '%d. %b %Y')
+                guard = r"(?:^|\D)\d{4}(?:\D|$)"
+    _YEAR_GUARD_CACHE[fmt] = guard
+    return guard
 
 # Excel serial epoch: 1899-12-30 accounts for Excel's 1900 leap-year bug (serial >= 61)
 _EXCEL_EPOCH_US = int(
@@ -356,16 +400,22 @@ def apply_tz_utc_normalization(dt_expr: pl.Expr, raw_col: pl.Expr) -> pl.Expr:
     return (dt_expr.cast(pl.Int64) - offset_us).cast(pl.Datetime("us"))
 
 
-def _coalesce_datetime_formats(
+def coalesce_datetime_formats_expr(
     cleaned: pl.Expr,
     formats: tuple[str, ...],
     *,
     include_compact_ymd: bool = False,
 ) -> pl.Expr:
-    """Build a single `pl.coalesce(...)` expression across candidate `strftime` formats."""
-    exprs: list[pl.Expr] = [
-        cleaned.str.to_datetime(fmt, strict=False, time_unit="us") for fmt in formats
-    ]
+    """Build a `pl.coalesce(...)` expression across candidate formats with `%Y`/`%y` guards."""
+    exprs: list[pl.Expr] = []
+    for fmt in formats:
+        parsed_fmt = cleaned.str.to_datetime(fmt, strict=False, time_unit="us")
+        guard_re = _get_year_width_guard_regex(fmt)
+        if guard_re is not None:
+            parsed_fmt = (
+                pl.when(cleaned.str.contains(guard_re)).then(parsed_fmt).otherwise(None)
+            )
+        exprs.append(parsed_fmt)
     if include_compact_ymd:
         exprs.append(
             pl.when(cleaned.str.contains(r"^\d{8}$"))
@@ -373,6 +423,18 @@ def _coalesce_datetime_formats(
             .otherwise(None)
         )
     return pl.coalesce(exprs)
+
+
+def _coalesce_datetime_formats(
+    cleaned: pl.Expr,
+    formats: tuple[str, ...],
+    *,
+    include_compact_ymd: bool = False,
+) -> pl.Expr:
+    """Build a single `pl.coalesce(...)` expression across candidate `strftime` formats."""
+    return coalesce_datetime_formats_expr(
+        cleaned, formats, include_compact_ymd=include_compact_ymd
+    )
 
 
 def build_parse_datetime_expr(
@@ -458,6 +520,9 @@ def build_parse_datetime_expr(
         dt_expr = cleaned.str.to_datetime(fmt, strict=False, time_unit="us")
         d_expr = cleaned.str.to_date(fmt, strict=False).cast(pl.Datetime("us"))
         parsed = pl.coalesce([dt_expr, d_expr])
+        guard_re = _get_year_width_guard_regex(fmt)
+        if guard_re is not None:
+            parsed = pl.when(cleaned.str.contains(guard_re)).then(parsed).otherwise(None)
         return apply_tz_utc_normalization(parsed, raw_col) if normalize_tz else parsed
 
     parsed = _coalesce_datetime_formats(
@@ -500,7 +565,7 @@ def format_datetime_expr(
     return formatted
 
 
-def _try_parse_single_format(
+def _try_parse_single_format_unguarded(
     s_sub: pl.Series,
     fmt: str,
     *,
@@ -545,6 +610,32 @@ def _try_parse_single_format(
     if ":" not in fmt:
         return s_sub.str.to_date(fmt, strict=False).cast(pl.Datetime("us"))
     return s_sub.str.to_datetime(fmt, strict=False, time_unit="us")
+
+
+def _try_parse_single_format(
+    s_sub: pl.Series,
+    fmt: str,
+    *,
+    is_custom: bool = False,
+) -> pl.Series:
+    """Parse a string Series with one format, strictly separating 4-digit `%Y` from 2-digit `%y`."""
+    if fmt != _COMPACT_YMD_TOKEN:
+        guard_re = _get_year_width_guard_regex(fmt)
+        if guard_re is not None:
+            mask = s_sub.str.contains(guard_re)
+            if not bool(mask.any()):
+                return pl.repeat(None, len(s_sub), dtype=pl.Datetime("us"), eager=True)
+            if not bool(mask.all()):
+                idx = mask.arg_true()
+                sub_parsed = _try_parse_single_format_unguarded(
+                    s_sub.gather(idx), fmt, is_custom=is_custom
+                )
+                hit = sub_parsed.is_not_null()
+                out = pl.repeat(None, len(s_sub), dtype=pl.Datetime("us"), eager=True)
+                if bool(hit.any()):
+                    return out.scatter(idx.filter(hit), sub_parsed.filter(hit))
+                return out
+    return _try_parse_single_format_unguarded(s_sub, fmt, is_custom=is_custom)
 
 
 def parse_datetime_series_adaptive(

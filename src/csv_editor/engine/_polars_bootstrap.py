@@ -233,12 +233,15 @@ def compute_polars_ooc_budget_mb(mode: str, custom_budget_mb: int | None = None)
     return 256
 
 
+_BOOTSTRAP_DIR_PREFIX = "arpogrid_polars_ooc_"
+
+
 def _cleanup_bootstrap_spill_dir() -> None:
     global _BOOTSTRAP_SPILL_DIR
     with _BOOTSTRAP_LOCK:
         target = _BOOTSTRAP_SPILL_DIR
         _BOOTSTRAP_SPILL_DIR = None
-    if target is not None:
+    if target is not None and target.name.startswith(_BOOTSTRAP_DIR_PREFIX):
         shutil.rmtree(target, ignore_errors=True)
 
 
@@ -270,23 +273,36 @@ def bootstrap_polars_ooc_env(
         with _BOOTSTRAP_LOCK:
             if _BOOTSTRAP_SPILL_DIR is None or not _BOOTSTRAP_SPILL_DIR.exists() or force:
                 base_root = resolve_disk_temp_root_stdlib(temp_root=temp_root)
+                created_dir: Path | None = None
                 try:
                     base_root.mkdir(parents=True, exist_ok=True)
                     candidate = (
                         base_root
-                        / f"arpogrid_polars_ooc_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+                        / f"{_BOOTSTRAP_DIR_PREFIX}{os.getpid()}_{uuid.uuid4().hex[:8]}"
                     )
                     mkdir_private(candidate)
-                    prev_dir = _BOOTSTRAP_SPILL_DIR
-                    _BOOTSTRAP_SPILL_DIR = candidate.resolve()
-                    if prev_dir is not None and prev_dir != _BOOTSTRAP_SPILL_DIR:
-                        shutil.rmtree(prev_dir, ignore_errors=True)
+                    created_dir = candidate.resolve()
                 except OSError:
-                    _BOOTSTRAP_SPILL_DIR = base_root
-                if not _ATEXIT_REGISTERED:
-                    atexit.register(_cleanup_bootstrap_spill_dir)
-                    _ATEXIT_REGISTERED = True
-            spill_dir_str = str(_BOOTSTRAP_SPILL_DIR)
+                    created_dir = None
+
+                if created_dir is not None:
+                    prev_dir = _BOOTSTRAP_SPILL_DIR
+                    _BOOTSTRAP_SPILL_DIR = created_dir
+                    if (
+                        prev_dir is not None
+                        and prev_dir != _BOOTSTRAP_SPILL_DIR
+                        and prev_dir.name.startswith(_BOOTSTRAP_DIR_PREFIX)
+                    ):
+                        shutil.rmtree(prev_dir, ignore_errors=True)
+                    if not _ATEXIT_REGISTERED:
+                        atexit.register(_cleanup_bootstrap_spill_dir)
+                        _ATEXIT_REGISTERED = True
+                    spill_dir_str = str(_BOOTSTRAP_SPILL_DIR)
+                else:
+                    # Never register `base_root` (e.g. %TEMP% or /var/tmp) for atexit rmtree!
+                    spill_dir_str = str(base_root)
+            else:
+                spill_dir_str = str(_BOOTSTRAP_SPILL_DIR)
 
     if force:
         if spill_dir_str is not None:

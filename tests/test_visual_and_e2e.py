@@ -288,7 +288,7 @@ def test_main_window_end_to_end_load_mojibake_export_title_and_undo(
                 decode_as="utf-8",
                 passes=1,
                 only_suspicious=True,
-                target_chars=CHARSET_PRESETS["de"],
+                target_chars=CHARSET_PRESETS["de"] + CHARSET_PRESETS["tr"],
                 in_place=True,
             )
         )

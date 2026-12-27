@@ -741,4 +741,6 @@ def import_json_to_ipc(
     try:
         return _run_single_pass(use_float=True)
     except _JsonIntegerOverflowError:
+        if unparsable_overrides_out is not None:
+            unparsable_overrides_out.clear()
         return _run_single_pass(use_float=False)

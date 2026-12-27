@@ -31,17 +31,33 @@ from csv_editor.i18n import t
 if TYPE_CHECKING:
     from csv_editor.engine.csv_engine import CsvEngine
 
-# Top-3 most common special character sets + custom user support
+# Common European special character sets + custom user support
 CHARSET_PRESETS: dict[str, str] = {
     "de": "äöüßÄÖÜ€",
     "fr": "éèêëàâçùûüîïôœæÉÈÊËÀÂÇÙÛÜÎÏÔŒÆ€",
     "es": "áéíóúüñ¿¡ÁÉÍÓÚÜÑ€",
+    "tr": "çğıöşüÇĞİÖŞÜâîûÂÎÛ₺€",
+    "da_no": "æøåÆØÅéÉ€",
+    "sv_fi": "åäöÅÄÖéÉ€",
+    "pl": "ąćęłńóśźżĄĆĘŁŃÓŚŹŻ€",
+    "cs_sk": "áčďéěíňóřšťúůýžĺľŕôäÁČĎÉĚÍŇÓŘŠŤÚŮÝŽĹĽŔÔÄ€",
+    "pt": "áàâãçéêíóôõúüÁÀÂÃÇÉÊÍÓÔÕÚÜ€",
+    "it": "àèéìíîòóùúÀÈÉÌÍÎÒÓÙÚ€",
+    "nl": "áéíóúàèëïöüĳÁÉÍÓÚÀÈËÏÖÜĲ€",
 }
 
 CHARSET_PRESET_LABELS: dict[str, str] = {
     "de": "Deutsch (äöüßÄÖÜ€)",
     "fr": "Französisch (éèêëàâçùûüîïôœæ…)",
     "es": "Spanisch (áéíóúüñ¿¡…)",
+    "tr": "Türkisch (çğıöşüÇĞİÖŞÜ…)",
+    "da_no": "Dänisch / Norwegisch (æøåÆØÅ…)",
+    "sv_fi": "Schwedisch / Finnisch (åäöÅÄÖ…)",
+    "pl": "Polnisch (ąćęłńóśźż…)",
+    "cs_sk": "Tschechisch / Slowakisch (áčďéěíňóřšťúůýž…)",
+    "pt": "Portugiesisch (áàâãçéêíóôõú…)",
+    "it": "Italienisch (àèéìíîòóùú…)",
+    "nl": "Niederländisch (áéíóúàèëïöü…)",
 }
 
 
@@ -51,6 +67,14 @@ def get_charset_preset_labels() -> dict[str, str]:
         "de": t("engine.mojibake.charset_de"),
         "fr": t("engine.mojibake.charset_fr"),
         "es": t("engine.mojibake.charset_es"),
+        "tr": t("engine.mojibake.charset_tr"),
+        "da_no": t("engine.mojibake.charset_da_no"),
+        "sv_fi": t("engine.mojibake.charset_sv_fi"),
+        "pl": t("engine.mojibake.charset_pl"),
+        "cs_sk": t("engine.mojibake.charset_cs_sk"),
+        "pt": t("engine.mojibake.charset_pt"),
+        "it": t("engine.mojibake.charset_it"),
+        "nl": t("engine.mojibake.charset_nl"),
     }
 
 SUPPORTED_ENCODINGS: tuple[str, ...] = (
@@ -225,21 +249,21 @@ def _is_improvement(
         return True
     if new_ctrl < orig_ctrl and new_unexp <= orig_unexp and new_exp >= orig_exp:
         return True
-    # Multi-byte UTF-8 mojibake collapse (e.g. 'Ã‡aÄŸlar' -> 'Çağlar', 'Ä°stanbul' -> 'İstanbul'):
-    # only accept when length shrinks, unexpected chars do not increase, and either expected chars
-    # are preserved or the original had unexpected non-ASCII chars and all new chars are plausible
-    # Latin/target characters (non-Latin garbage like NKo from 'ß“' is already rejected above).
-    if new_len > 0 and new_len < orig_len and new_unexp <= orig_unexp:
-        if new_exp >= orig_exp:
-            return True
-        if (
-            orig_unexp > 0
-            and orig_text is not None
-            and new_text is not None
-            and target_set is not None
-            and not _has_implausible_new_chars(orig_text, new_text, target_set)
-        ):
-            return True
+    # Multi-byte UTF-8 mojibake collapse when a broken sequence happens to contain a target char
+    # as a lead byte (e.g. 'Ã‡aÄŸlar Åžahin' -> 'Çağlar Şahin'): require a strict net drop in
+    # unexpected characters exceeding any lost expected characters so valid CP1252 typography
+    # like 'Ä–', 'Ä…', 'Ä†' (1:1 unexpected with lost 'Ä') is never corrupted into 'Ė', 'ą', 'Ć'.
+    if (
+        new_len > 0
+        and new_len < orig_len
+        and new_unexp < orig_unexp
+        and (orig_unexp - new_unexp) > (orig_exp - new_exp)
+        and orig_text is not None
+        and new_text is not None
+        and target_set is not None
+        and not _has_implausible_new_chars(orig_text, new_text, target_set)
+    ):
+        return True
     return False
 
 

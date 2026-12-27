@@ -272,10 +272,12 @@ def _infer_column_type(values: list[str | None]) -> pa.DataType:
     """Infer Int64, Float64, or String for a column batch without data loss."""
     if len(values) >= _VECTORIZED_COL_THRESHOLD:
         s_raw = pl.Series("_c", values, dtype=pl.String)
-        if s_raw.filter(s_raw.is_not_null() & (s_raw != "")).len() == 0:
-            return pa.string()
         s_trim = s_raw.str.strip_chars()
+        if bool((s_raw.is_not_null() & (s_raw != "") & (s_trim == "")).any()):
+            return pa.string()
         non_empty = s_trim.filter(s_trim.is_not_null() & (s_trim != ""))
+        if non_empty.len() == 0:
+            return pa.string()
         if _can_parse_series_as_int64(non_empty):
             return pa.int64()
         if _can_parse_series_as_float64(non_empty):
@@ -290,10 +292,10 @@ def _infer_column_type(values: list[str | None]) -> pa.DataType:
     for val in values:
         if val is None or val == "":
             continue
-        saw_non_empty = True
         s = val.strip()
         if not s:
-            continue
+            return pa.string()
+        saw_non_empty = True
 
         if _INT_RE.match(s):
             iv = int(s)
@@ -345,6 +347,8 @@ def _convert_column_values(
     ):
         s_raw = pl.Series("_c", values, dtype=pl.String)
         s_trim = s_raw.str.strip_chars()
+        if bool((s_raw.is_not_null() & (s_raw != "") & (s_trim == "")).any()):
+            return None, pa.string()
         non_empty = s_trim.filter(s_trim.is_not_null() & (s_trim != ""))
         if pa.types.is_int64(target_type):
             if _can_parse_series_as_int64(non_empty):
@@ -370,8 +374,7 @@ def _convert_column_values(
                 continue
             s = val.strip()
             if not s:
-                out_int.append(None)
-                continue
+                return None, pa.string()
             if _INT_RE.match(s):
                 iv = int(s)
                 if _INT64_MIN <= iv <= _INT64_MAX:
@@ -392,8 +395,7 @@ def _convert_column_values(
                 continue
             s = val.strip()
             if not s:
-                out_float.append(None)
-                continue
+                return None, pa.string()
             if _FLOAT_RE.match(s):
                 if _INT_RE.match(s) and abs(int(s)) > _MAX_EXACT_FLOAT_INT:
                     return None, pa.string()
@@ -1482,7 +1484,7 @@ def _try_polars_fast_import(
                 delimiter=cfg.delimiter,
                 quote_char=False if cfg.quote_char is None else cfg.quote_char,
                 double_quote=cfg.quote_char is not None,
-                newlines_in_values=(cfg.quote_char is not None and has_quoted_newline),
+                newlines_in_values=(cfg.quote_char is not None),
                 ignore_empty_lines=False,
             )
             convert_opts = pa_csv.ConvertOptions(
@@ -1577,6 +1579,36 @@ def _try_polars_fast_import(
                 try_parse_dates=False,
             )
             pl_schema = dict(lf.collect_schema())
+
+            # Preserve exact Boolean-like string casing ("TRUE", "FALSE", "True", "False"):
+            # Polars infers pl.Boolean and cast(pl.String) would lowercase to "true"/"false".
+            if not cfg.all_as_text:
+                bool_cols = [
+                    orig_name
+                    for orig_name, dt in pl_schema.items()
+                    if dt == pl.Boolean
+                ]
+                if bool_cols:
+                    merged_overrides = dict(schema_overrides) if schema_overrides else {}
+                    for col_name in bool_cols:
+                        merged_overrides[col_name] = pl.String()
+                    schema_overrides = merged_overrides
+                    lf = pl.scan_csv(
+                        file_path,
+                        separator=cfg.delimiter,
+                        quote_char=cfg.quote_char,
+                        has_header=cfg.has_header,
+                        skip_rows=cfg.skip_rows,
+                        encoding="utf8",
+                        infer_schema_length=65_536,
+                        schema_overrides=schema_overrides,
+                        truncate_ragged_lines=False,
+                        ignore_errors=False,
+                        try_parse_dates=False,
+                    )
+                    pl_schema = dict(lf.collect_schema())
+                    if any(dt == pl.Boolean for dt in pl_schema.values()):
+                        return None
         except (pl.exceptions.PolarsError, OSError, ValueError):
             return None
 
@@ -1670,9 +1702,7 @@ def _try_polars_fast_import(
     suspicious_multiline_count = 0
     nul_byte_count = header_nul_count
     est_rows = max(batch_size, total_bytes // 48)
-    can_have_multiline = (cfg.quote_char is not None) and (
-        backend != "pyarrow" or has_quoted_newline
-    )
+    can_have_multiline = cfg.quote_char is not None
     direct_pa_text = (
         pa_reader is not None
         and cfg.all_as_text

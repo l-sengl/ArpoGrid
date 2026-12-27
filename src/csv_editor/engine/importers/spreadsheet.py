@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import datetime as dt
 import math
+import posixpath
 import re
 import threading
+import xml.etree.ElementTree as ET
 import zipfile
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Sequence
@@ -53,6 +55,8 @@ MAX_ZIP_TOTAL_BYTES = 1024 * 1024 * 1024  # 1 GiB total uncompressed
 MAX_ZIP_COMPRESSION_RATIO = 200.0
 _ZIP_RATIO_MIN_UNCOMPRESSED = 10 * 1024 * 1024  # Check ratio above 10 MiB
 MAX_SPREADSHEET_CELLS = 50_000_000  # Protects against dense-grid OOM (e.g. A1:XFD1048576)
+_MAX_ODS_EMPTY_ROW_REPEAT = 2_000_000  # Exceeds Calc's 1,048,576 max rows
+_MAX_ODS_EMPTY_COL_REPEAT = 100_000  # Exceeds Calc's 16,384 max columns
 _SHEET_HEAD_SCAN_BYTES = 65_536
 _SHEET_CELL_SCAN_MAX_BYTES = 2 * 1024 * 1024
 
@@ -60,6 +64,30 @@ _DIMENSION_REF_RE = re.compile(
     rb"<(?:[A-Za-z0-9_]+:)?dimension\b[^>]*\bref=[\"']([A-Za-z]{1,4})(\d+)(?::([A-Za-z]{1,4})(\d+))?[\"']"
 )
 _CELL_REF_RE = re.compile(rb'\br=["\']([A-Za-z]{1,4})(\d+)["\']')
+_WORKSHEET_ROOT_RE = re.compile(rb"<(?:[A-Za-z0-9_]+:)?worksheet\b")
+_RELS_TAG_RE = re.compile(rb"<(?:[A-Za-z0-9_]+:)?Relationship\b[^>]*>")
+_RELS_TYPE_RE = re.compile(rb'\bType=["\']([^"\']+)["\']')
+_RELS_TARGET_RE = re.compile(rb'\bTarget=["\']([^"\']+)["\']')
+_ODS_TABLE_NS = "urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+_ODS_OFFICE_NS = "urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+_ODS_TABLE_TAG = f"{{{_ODS_TABLE_NS}}}table"
+_ODS_ROW_TAG = f"{{{_ODS_TABLE_NS}}}table-row"
+_ODS_CELL_TAGS: frozenset[str] = frozenset(
+    {f"{{{_ODS_TABLE_NS}}}table-cell", f"{{{_ODS_TABLE_NS}}}covered-table-cell"}
+)
+_ODS_ROWS_REPEATED_ATTR = f"{{{_ODS_TABLE_NS}}}number-rows-repeated"
+_ODS_COLS_REPEATED_ATTR = f"{{{_ODS_TABLE_NS}}}number-columns-repeated"
+_ODS_CELL_VALUE_ATTRS: frozenset[str] = frozenset(
+    {
+        f"{{{_ODS_OFFICE_NS}}}value-type",
+        f"{{{_ODS_OFFICE_NS}}}value",
+        f"{{{_ODS_OFFICE_NS}}}date-value",
+        f"{{{_ODS_OFFICE_NS}}}string-value",
+        f"{{{_ODS_OFFICE_NS}}}boolean-value",
+        f"{{{_ODS_OFFICE_NS}}}time-value",
+        f"{{{_ODS_TABLE_NS}}}formula",
+    }
+)
 _LEADING_COL_PROBE_ROWS = 1_024
 _EXCEL_ERROR_TOKENS: frozenset[str] = frozenset(
     {"#DIV/0!", "#N/A", "#NAME?", "#NULL!", "#NUM!", "#REF!", "#VALUE!", "#GETTING_DATA"}
@@ -72,14 +100,214 @@ class SpreadsheetImportError(ValueError):
     """Raised for unreadable, encrypted, corrupt or non-tabular spreadsheet files."""
 
 
-def _validate_zip_spreadsheet_safety(file_path: Path) -> None:
-    """Reject ZIP bombs and sparse-matrix bombs before `CalamineWorkbook.from_path()`."""
-    try:
-        with open(file_path, "rb") as fh:
-            magic = fh.read(4)
-    except OSError:
+def _collect_rels_worksheet_targets(
+    zf: zipfile.ZipFile, infos: list[zipfile.ZipInfo]
+) -> set[str]:
+    """Collect normalized ZIP member paths referenced as OOXML worksheets in `*.rels`."""
+    targets: set[str] = set()
+    for info in infos:
+        norm = info.filename.replace("\\", "/").lstrip("/")
+        if not norm.lower().endswith(".rels"):
+            continue
+        try:
+            with zf.open(info, "r") as member:
+                head = member.read(_SHEET_HEAD_SCAN_BYTES)
+        except (zipfile.BadZipFile, OSError, ValueError):
+            continue
+        # Resolve relative targets against the parent of `_rels/`
+        # (e.g. `xl/_rels/workbook.xml.rels` -> `xl`)
+        rels_dir = posixpath.dirname(norm)
+        base_dir = (
+            posixpath.dirname(rels_dir)
+            if posixpath.basename(rels_dir).lower() == "_rels"
+            else rels_dir
+        )
+        for tag_m in _RELS_TAG_RE.finditer(head):
+            tag = tag_m.group(0)
+            type_m = _RELS_TYPE_RE.search(tag)
+            if type_m is None or not type_m.group(1).lower().endswith(b"/worksheet"):
+                continue
+            tgt_m = _RELS_TARGET_RE.search(tag)
+            if tgt_m is None:
+                continue
+            raw_tgt = tgt_m.group(1).decode("utf-8", errors="ignore").replace("\\", "/")
+            if not raw_tgt:
+                continue
+            if raw_tgt.startswith("/"):
+                resolved = posixpath.normpath(raw_tgt.lstrip("/"))
+            elif base_dir:
+                resolved = posixpath.normpath(posixpath.join(base_dir, raw_tgt))
+            else:
+                resolved = posixpath.normpath(raw_tgt)
+            targets.add(resolved.lstrip("/").lower())
+    return targets
+
+
+def _validate_ooxml_worksheet_safety(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    head: bytes,
+    file_name: str,
+) -> None:
+    """Reject OOXML worksheets with extreme `<dimension>` or sparse cell-coordinate spans."""
+    m = _DIMENSION_REF_RE.search(head)
+    if m is not None:
+        c1 = parse_excel_col_name(m.group(1).decode("ascii"))
+        r1 = int(m.group(2))
+        if m.group(3) is not None and m.group(4) is not None:
+            c2 = parse_excel_col_name(m.group(3).decode("ascii"))
+            r2 = int(m.group(4))
+        else:
+            c2, r2 = c1, r1
+        col_span = max(1, abs(c2 - c1) + 1)
+        row_span = max(1, abs(r2 - r1) + 1)
+        if col_span * row_span > MAX_SPREADSHEET_CELLS:
+            raise SpreadsheetImportError(
+                t("engine.importer.spreadsheet_unreadable", name=file_name)
+            )
         return
-    if not magic.startswith(b"PK\x03\x04"):
+
+    if info.file_size <= _SHEET_CELL_SCAN_MAX_BYTES:
+        # Dimension omitted -> bounded scan for extreme sparse coordinates with
+        # early exit and memoized column-letter parsing.
+        if info.file_size <= _SHEET_HEAD_SCAN_BYTES:
+            data = head
+        else:
+            with zf.open(info, "r") as member:
+                data = member.read(_SHEET_CELL_SCAN_MAX_BYTES)
+        min_c = 1 << 30
+        max_c = -1
+        min_r = 1 << 30
+        max_r = -1
+        col_cache: dict[bytes, int] = {}
+        for cm in _CELL_REF_RE.finditer(data):
+            col_raw = cm.group(1)
+            ci = col_cache.get(col_raw)
+            if ci is None:
+                ci = parse_excel_col_name(col_raw.decode("ascii"))
+                col_cache[col_raw] = ci
+            ri = int(cm.group(2))
+            changed = False
+            if ci < min_c:
+                min_c = ci
+                changed = True
+            if ci > max_c:
+                max_c = ci
+                changed = True
+            if ri < min_r:
+                min_r = ri
+                changed = True
+            if ri > max_r:
+                max_r = ri
+                changed = True
+            if changed and (max_c - min_c + 1) * (max_r - min_r + 1) > MAX_SPREADSHEET_CELLS:
+                raise SpreadsheetImportError(
+                    t("engine.importer.spreadsheet_unreadable", name=file_name)
+                )
+
+
+def _parse_ods_repeat(
+    elem: ET.Element, attr_name: str, hard_limit: int, file_name: str
+) -> int:
+    raw = elem.attrib.get(attr_name)
+    if raw is None:
+        return 1
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        return 1
+    if val < 1:
+        return 1
+    if val > hard_limit:
+        raise SpreadsheetImportError(
+            t("engine.importer.spreadsheet_unreadable", name=file_name)
+        )
+    return val
+
+
+def _validate_ods_content_xml_safety(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    file_name: str,
+) -> None:
+    """Stream-inspect ODS `content.xml` against `table:number-rows/columns-repeated` bombs."""
+    with zf.open(info, "r") as probe:
+        head = probe.read(_SHEET_HEAD_SCAN_BYTES)
+    if b"<!ENTITY" in head.upper():
+        raise SpreadsheetImportError(
+            t("engine.importer.spreadsheet_unreadable", name=file_name)
+        )
+
+    cur_row = 0
+    max_used_row = -1
+    max_used_col = -1
+    total_non_empty_cells = 0
+    row_rep = 1
+    cur_col = 0
+    row_has_data = False
+
+    try:
+        with zf.open(info, "r") as member:
+            for event, elem in ET.iterparse(member, events=("start", "end")):
+                tag = elem.tag
+                if event == "start":
+                    if tag == _ODS_TABLE_TAG:
+                        cur_row = 0
+                        max_used_row = -1
+                        max_used_col = -1
+                        total_non_empty_cells = 0
+                    elif tag == _ODS_ROW_TAG:
+                        row_rep = _parse_ods_repeat(
+                            elem, _ODS_ROWS_REPEATED_ATTR, _MAX_ODS_EMPTY_ROW_REPEAT, file_name
+                        )
+                        cur_col = 0
+                        row_has_data = False
+                else:
+                    if tag in _ODS_CELL_TAGS:
+                        col_rep = _parse_ods_repeat(
+                            elem, _ODS_COLS_REPEATED_ATTR, _MAX_ODS_EMPTY_COL_REPEAT, file_name
+                        )
+                        has_content = (
+                            bool(_ODS_CELL_VALUE_ATTRS.intersection(elem.attrib.keys()))
+                            or len(elem) > 0
+                            or bool(elem.text and elem.text.strip())
+                        )
+                        if has_content:
+                            row_has_data = True
+                            total_non_empty_cells += row_rep * col_rep
+                            max_used_col = max(max_used_col, cur_col + col_rep - 1)
+                            if total_non_empty_cells > MAX_SPREADSHEET_CELLS:
+                                raise SpreadsheetImportError(
+                                    t("engine.importer.spreadsheet_unreadable", name=file_name)
+                                )
+                        cur_col += col_rep
+                        elem.clear()
+                    elif tag == _ODS_ROW_TAG:
+                        if row_has_data:
+                            max_used_row = max(max_used_row, cur_row + row_rep - 1)
+                            if (
+                                max_used_col >= 0
+                                and (max_used_row + 1) * (max_used_col + 1)
+                                > MAX_SPREADSHEET_CELLS
+                            ):
+                                raise SpreadsheetImportError(
+                                    t("engine.importer.spreadsheet_unreadable", name=file_name)
+                                )
+                        cur_row += row_rep
+                        elem.clear()
+                    elif tag == _ODS_TABLE_TAG:
+                        elem.clear()
+    except ET.ParseError:
+        # Let calamine produce its standard unreadable error for malformed XML
+        return
+
+
+def _validate_zip_spreadsheet_safety(file_path: Path) -> None:
+    """Reject ZIP bombs, sparse-matrix bombs, and ODS repeat bombs before calamine opens."""
+    try:
+        if not zipfile.is_zipfile(file_path):
+            return
+    except OSError:
         return
 
     try:
@@ -107,70 +335,26 @@ def _validate_zip_spreadsheet_safety(file_path: Path) -> None:
                             t("engine.importer.spreadsheet_unreadable", name=file_path.name)
                         )
 
-            # Inspect OOXML worksheet dimensions & sparse cell coordinates against OOM bombs
+            rels_worksheets = _collect_rels_worksheet_targets(zf, infos)
+
+            # Inspect ALL OOXML worksheet XMLs (including custom rels targets / non-sheet* names)
+            # as well as ODS `content.xml` repeat-attribute bombs.
             for info in infos:
-                norm_name = info.filename.replace("\\", "/").lower()
-                if not (
-                    norm_name.startswith("xl/worksheets/sheet") and norm_name.endswith(".xml")
-                ):
+                norm_name = info.filename.replace("\\", "/").lstrip("/").lower()
+                if not norm_name.endswith(".xml"):
+                    continue
+                if norm_name == "content.xml" or norm_name.endswith("/content.xml"):
+                    _validate_ods_content_xml_safety(zf, info, file_path.name)
                     continue
                 with zf.open(info, "r") as member:
                     head = member.read(_SHEET_HEAD_SCAN_BYTES)
-                m = _DIMENSION_REF_RE.search(head)
-                if m is not None:
-                    c1 = parse_excel_col_name(m.group(1).decode("ascii"))
-                    r1 = int(m.group(2))
-                    if m.group(3) is not None and m.group(4) is not None:
-                        c2 = parse_excel_col_name(m.group(3).decode("ascii"))
-                        r2 = int(m.group(4))
-                    else:
-                        c2, r2 = c1, r1
-                    col_span = max(1, abs(c2 - c1) + 1)
-                    row_span = max(1, abs(r2 - r1) + 1)
-                    if col_span * row_span > MAX_SPREADSHEET_CELLS:
-                        raise SpreadsheetImportError(
-                            t("engine.importer.spreadsheet_unreadable", name=file_path.name)
-                        )
-                elif info.file_size <= _SHEET_CELL_SCAN_MAX_BYTES:
-                    # Dimension omitted -> bounded scan for extreme sparse coordinates with
-                    # early exit and memoized column-letter parsing.
-                    if info.file_size <= _SHEET_HEAD_SCAN_BYTES:
-                        data = head
-                    else:
-                        with zf.open(info, "r") as member:
-                            data = member.read(_SHEET_CELL_SCAN_MAX_BYTES)
-                    min_c = 1 << 30
-                    max_c = -1
-                    min_r = 1 << 30
-                    max_r = -1
-                    col_cache: dict[bytes, int] = {}
-                    for cm in _CELL_REF_RE.finditer(data):
-                        col_raw = cm.group(1)
-                        ci = col_cache.get(col_raw)
-                        if ci is None:
-                            ci = parse_excel_col_name(col_raw.decode("ascii"))
-                            col_cache[col_raw] = ci
-                        ri = int(cm.group(2))
-                        changed = False
-                        if ci < min_c:
-                            min_c = ci
-                            changed = True
-                        if ci > max_c:
-                            max_c = ci
-                            changed = True
-                        if ri < min_r:
-                            min_r = ri
-                            changed = True
-                        if ri > max_r:
-                            max_r = ri
-                            changed = True
-                        if (
-                            changed
-                            and (max_c - min_c + 1) * (max_r - min_r + 1) > MAX_SPREADSHEET_CELLS
-                        ):
-                            raise SpreadsheetImportError(
-                                t("engine.importer.spreadsheet_unreadable", name=file_path.name)
-                            )
+                is_worksheet = (
+                    norm_name in rels_worksheets
+                    or norm_name.startswith("xl/worksheets/")
+                    or _WORKSHEET_ROOT_RE.search(head) is not None
+                )
+                if is_worksheet:
+                    _validate_ooxml_worksheet_safety(zf, info, head, file_path.name)
     except SpreadsheetImportError:
         raise
     except (zipfile.BadZipFile, OSError, ValueError):
@@ -694,6 +878,8 @@ def import_spreadsheet_to_ipc(
                 )
                 break
             except _LeadingColShiftError as shift_exc:
+                if unparsable_overrides_out is not None:
+                    unparsable_overrides_out.clear()
                 forced_fc = shift_exc.new_first_col
         if diagnostics_out is not None:
             from dataclasses import replace
