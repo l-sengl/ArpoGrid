@@ -5,6 +5,9 @@ from __future__ import annotations
 import html
 from typing import Any
 
+# Safe upper limit for single-line Qt editors (Qt's default QLineEdit maxLength is only 32,767).
+MAX_EDITOR_TEXT_LENGTH: int = 2_000_000
+
 
 def escape_html(value: Any) -> str:
     """HTML-escape untrusted dynamic text before interpolating into RichText labels."""

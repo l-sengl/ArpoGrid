@@ -82,6 +82,7 @@ class SettingsDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self._config_path = config_path if config_path is not None else default_config_path()
+        self._formula_manual_recalc_notice_shown: bool = False
 
         self.setWindowTitle(t("dialogs.settings.title"))
         self.resize(820, 520)
@@ -227,6 +228,11 @@ class SettingsDialog(QDialog):
             self.date_locale_combo.addItem(label, loc)
         tools_form.addRow(t("dialogs.settings.date_dialog_locale"), self.date_locale_combo)
 
+        self.enable_python_code_check = QCheckBox(
+            t("dialogs.settings.enable_python_code"), tools_group
+        )
+        tools_form.addRow("", self.enable_python_code_check)
+
         grid.addWidget(tools_group, 1, 1)
 
         grid.setColumnStretch(0, 1)
@@ -359,6 +365,8 @@ class SettingsDialog(QDialog):
         loc_idx = self.date_locale_combo.findData(cfg.date_dialog_locale)
         if loc_idx >= 0:
             self.date_locale_combo.setCurrentIndex(loc_idx)
+        self.enable_python_code_check.setChecked(cfg.enable_python_code_expressions)
+        self._formula_manual_recalc_notice_shown = bool(cfg.formula_manual_recalc_notice_shown)
 
     def reset_to_defaults(self) -> UserConfig:
         """Reset all controls in the dialog to factory `UserConfig` defaults."""
@@ -489,4 +497,6 @@ class SettingsDialog(QDialog):
             text_to_cols_trim_whitespace=self.text_to_cols_trim_check.isChecked(),
             date_dialog_target_format=date_target,
             date_dialog_locale=date_locale,
+            formula_manual_recalc_notice_shown=self._formula_manual_recalc_notice_shown,
+            enable_python_code_expressions=self.enable_python_code_check.isChecked(),
         )

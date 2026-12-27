@@ -152,6 +152,7 @@ from csv_editor.ui.table_view import SpreadsheetTableView
 from csv_editor.ui.workers import ProgressDialog, TaskCallable, TaskWorker
 
 _PSUTIL_PROC: Any | None = None
+_DIRTY_SENTINEL: object = object()
 
 
 def get_process_rss_mb() -> float:
@@ -294,6 +295,7 @@ class MainWindow(QMainWindow):
     action_date_format: QAction
     action_collapse_overlong: QAction
     action_merge_newline_row: QAction
+    action_enable_python_code: QAction
     action_python_calc: QAction
     action_recalculate_formulas: QAction
     action_recipe_panel: QAction
@@ -318,6 +320,7 @@ class MainWindow(QMainWindow):
         parent: QWidget | None = None,
         confirm_unsaved_on_close: bool | None = None,
         config_path: Path | None = None,
+        show_formula_recalc_notice: bool | None = None,
     ) -> None:
         super().__init__(parent)
         self._engine = engine if engine is not None else CsvEngine()
@@ -326,7 +329,9 @@ class MainWindow(QMainWindow):
         self._current_file: Path | None = None
         self._last_open_dir: Path | None = None
         self._source_is_non_csv: bool = False
-        self._clean_snapshot: TableSnapshot | None = None
+        self._clean_snapshot: object | None = None
+        self._snapshot_header_modes: dict[int, bool] = {}
+        self._in_history_step: bool = False
         self._active_export_template: CsvExportConfig | None = None
         self._lock_manager = DocumentLockManager()
         self._doc_open_mode: Literal["normal", "read_only", "working_copy"] = "normal"
@@ -341,6 +346,11 @@ class MainWindow(QMainWindow):
         self._confirm_unsaved_on_close: bool = (
             confirm_unsaved_on_close
             if confirm_unsaved_on_close is not None
+            else ("PYTEST_CURRENT_TEST" not in os.environ)
+        )
+        self._show_formula_recalc_notice: bool = (
+            show_formula_recalc_notice
+            if show_formula_recalc_notice is not None
             else ("PYTEST_CURRENT_TEST" not in os.environ)
         )
         self._force_closing: bool = False
@@ -362,6 +372,7 @@ class MainWindow(QMainWindow):
         self._model.snapshot_changed.connect(self._on_snapshot_changed)
         self._model.dataChanged.connect(self._on_model_data_changed)
         self._model.page_fetch_failed.connect(self._on_page_fetch_failed)
+        self._model.formula_cell_entered.connect(self._on_formula_cell_entered)
         self._table_view = SpreadsheetTableView(
             self._engine,
             parent=self,
@@ -392,6 +403,7 @@ class MainWindow(QMainWindow):
         )
         self._formula_bar.cancel_requested.connect(self._on_formula_bar_cancel)
         self._formula_bar.open_python_dialog_requested.connect(self.open_python_calc_dialog)
+        self._formula_bar.recalculate_formulas_requested.connect(self.recalculate_formulas)
 
         central = QWidget(self)
         central_layout = QVBoxLayout(central)
@@ -449,8 +461,16 @@ class MainWindow(QMainWindow):
     def _on_snapshot_changed(self, snapshot: object) -> None:
         if snapshot is None:
             self._clean_snapshot = None
-        elif self._clean_snapshot is None and isinstance(snapshot, TableSnapshot):
-            self._clean_snapshot = snapshot
+            self._snapshot_header_modes.clear()
+        elif isinstance(snapshot, TableSnapshot):
+            if self._clean_snapshot is None:
+                self._clean_snapshot = snapshot
+            if not self._in_history_step:
+                snap_key = id(snapshot)
+                self._snapshot_header_modes.pop(snap_key, None)
+                while len(self._snapshot_header_modes) >= 512:
+                    self._snapshot_header_modes.pop(next(iter(self._snapshot_header_modes)))
+                self._snapshot_header_modes[snap_key] = self._table_view.has_header_mode
         self._update_ui_state()
         if self._find_dialog is not None and self._model.snapshot is not None:
             self._find_dialog.set_columns(self._model.snapshot.columns)
@@ -656,6 +676,9 @@ class MainWindow(QMainWindow):
             persist=False,
         )
         self.apply_number_display_format(cfg.number_display_format, persist=False)
+        self.set_python_code_expressions_enabled(
+            cfg.enable_python_code_expressions, persist=False
+        )
 
     def _on_dialog_defaults_saved(self, cfg: object) -> None:
         if isinstance(cfg, UserConfig):
@@ -692,9 +715,33 @@ class MainWindow(QMainWindow):
             persist=persist,
         )
         self.apply_number_display_format(cfg.number_display_format, persist=persist)
+        self.set_python_code_expressions_enabled(
+            cfg.enable_python_code_expressions, persist=False
+        )
         if persist:
             save_user_config(self._user_config, path=self._config_path)
             self.statusBar().showMessage(t("status.settings_saved"), 4000)
+
+    def set_python_code_expressions_enabled(
+        self, enabled: bool, *, persist: bool = True
+    ) -> None:
+        """Toggle experimental Python/Polars expression UI visibility and persist in UserConfig."""
+        flag = bool(enabled)
+        self._user_config.enable_python_code_expressions = flag
+        if hasattr(self, "action_enable_python_code"):
+            self.action_enable_python_code.blockSignals(True)
+            try:
+                self.action_enable_python_code.setChecked(flag)
+            finally:
+                self.action_enable_python_code.blockSignals(False)
+        if hasattr(self, "_formula_bar"):
+            self._formula_bar.set_python_code_enabled(flag)
+        if hasattr(self, "action_python_calc"):
+            can_edit = self._model.snapshot is not None and not self.is_read_only
+            self.action_python_calc.setVisible(flag)
+            self.action_python_calc.setEnabled(flag and can_edit)
+        if persist:
+            save_user_config(self._user_config, path=self._config_path)
 
     def _init_memory_mode_from_settings(self) -> None:
         self._init_user_config()
@@ -891,7 +938,9 @@ class MainWindow(QMainWindow):
         self.action_date_format.setEnabled(can_edit)
         self.action_collapse_overlong.setEnabled(can_edit)
         self.action_merge_newline_row.setEnabled(can_edit)
-        self.action_python_calc.setEnabled(can_edit)
+        py_enabled = bool(self._user_config.enable_python_code_expressions)
+        self.action_python_calc.setVisible(py_enabled)
+        self.action_python_calc.setEnabled(py_enabled and can_edit)
         self.action_recalculate_formulas.setEnabled(can_edit)
         self._formula_bar.setEnabled(can_edit)
         self.reset_filters_button.setVisible(has_filters)
@@ -1052,6 +1101,7 @@ class MainWindow(QMainWindow):
         initial_rows: int = 0,
     ) -> bool:
         """Ask before discarding unsaved edits when creating a fresh empty CSV."""
+        self._commit_active_editors()
         if not self._confirm_unsaved_on_close or not self.is_dirty:
             return True
         box = QMessageBox(self)
@@ -1098,6 +1148,8 @@ class MainWindow(QMainWindow):
         self._clean_snapshot = snapshot
         self._table_view.unfreeze_columns()
         self._table_view.show_all_columns()
+        self._table_view.set_has_header_mode(True)
+        self._snapshot_header_modes = {id(snapshot): True}
         self._model.set_phantom_enabled(True)
         self._model.set_snapshot(snapshot)
         if self._model.rowCount() > 0 and self._model.columnCount() > 0:
@@ -1162,6 +1214,7 @@ class MainWindow(QMainWindow):
 
     def _confirm_discard_before_open(self, next_path: Path) -> bool:
         """Ask before discarding unsaved edits when opening a different CSV file."""
+        self._commit_active_editors()
         if not self._confirm_unsaved_on_close or not self.is_dirty:
             return True
         box = QMessageBox(self)
@@ -1425,6 +1478,7 @@ class MainWindow(QMainWindow):
             self._clean_snapshot = snapshot
             self._table_view.show_all_columns()
             self._table_view.set_has_header_mode(cfg.has_header)
+            self._snapshot_header_modes = {id(snapshot): bool(cfg.has_header)}
             self._model.set_read_only(resolved_mode == "read_only")
             self._model.set_snapshot(snapshot)
             self._update_ui_state()
@@ -1634,14 +1688,15 @@ class MainWindow(QMainWindow):
                 self._file_fingerprint = pre_import_fp
             self._active_export_template = next_export_template
             self._lossy_save_confirmed = False
-            # Repaired document differs from raw file on disk -> mark dirty when rows changed
+            # Repaired document differs from raw file on disk -> mark dirty via sentinel
+            # so `_on_snapshot_changed` does not overwrite `_clean_snapshot` with `snapshot`.
             repaired_modified = summary.repaired_count > 0 or (
                 summary.ambiguous_count > 0 and repair_cfg.ambiguity_policy == "first_match"
             )
-            self._clean_snapshot = None if repaired_modified else snapshot
-            self._table_view.set_has_header_mode(cfg.has_header)
+            self._clean_snapshot = _DIRTY_SENTINEL if repaired_modified else snapshot
             self._table_view.show_all_columns()
             self._table_view.set_has_header_mode(cfg.has_header)
+            self._snapshot_header_modes = {id(snapshot): bool(cfg.has_header)}
             self._model.set_read_only(resolved_mode == "read_only")
             self._model.set_snapshot(snapshot)
             self._update_ui_state()
@@ -1905,12 +1960,21 @@ class MainWindow(QMainWindow):
             )
             _on_merged(res)
 
+    def _commit_active_editors(self) -> None:
+        """Commit any open inline cell, header, or formula-bar editor before saving or closing."""
+        if self._model.snapshot is None or self.is_read_only:
+            return
+        self._table_view.commit_active_editor()
+        if self._formula_bar.has_pending_edit():
+            self._on_formula_bar_commit("fx", self._formula_bar.input_edit.text())
+
     def save_current_file(
         self,
         close_after_save: bool = False,
         on_saved_callback: Callable[[], None] | None = None,
     ) -> bool:
         """Save directly to `_current_file` using the remembered CSV dialect (Ctrl+S)."""
+        self._commit_active_editors()
         snap = self._model.snapshot
         if snap is None:
             return False
@@ -2031,15 +2095,7 @@ class MainWindow(QMainWindow):
                 self._lossy_save_confirmed = True
 
         if self._active_export_template is not None:
-            tpl = self._active_export_template
-            cfg = CsvExportConfig(
-                path=self._current_file,
-                encoding=tpl.encoding,
-                delimiter=tpl.delimiter,
-                quote_char=tpl.quote_char,
-                line_terminator=tpl.line_terminator,
-                include_header=tpl.include_header,
-            )
+            cfg = replace(self._active_export_template, path=self._current_file)
         else:
             cfg = self._user_config.to_export_config(self._current_file)
 
@@ -2061,6 +2117,7 @@ class MainWindow(QMainWindow):
         *,
         default_only_visible: bool = False,
     ) -> bool:
+        self._commit_active_editors()
         snap = self._model.snapshot
         if snap is None:
             return False
@@ -2288,14 +2345,26 @@ class MainWindow(QMainWindow):
                 self.action_toggle_autofilter.blockSignals(False)
 
     def _on_header_renamed(self) -> None:
-        if (
-            self._active_export_template is not None
-            and not self._active_export_template.include_header
-            and self._table_view.has_header_mode
-        ):
-            self._active_export_template = replace(
-                self._active_export_template, include_header=True
+        desired_include = self._table_view.has_header_mode
+        if self._active_export_template is None:
+            fallback_path = (
+                self._current_file
+                if self._current_file is not None
+                else Path(t("common.untitled_csv"))
             )
+            self._active_export_template = replace(
+                self._user_config.to_export_config(fallback_path),
+                include_header=desired_include,
+            )
+        elif self._active_export_template.include_header != desired_include:
+            self._active_export_template = replace(
+                self._active_export_template, include_header=desired_include
+            )
+        cur_snap = self._model.snapshot
+        if cur_snap is not None:
+            snap_key = id(cur_snap)
+            self._snapshot_header_modes.pop(snap_key, None)
+            self._snapshot_header_modes[snap_key] = desired_include
         self._update_ui_state()
 
     def promote_current_row_to_header(self, *, delete_above: bool = False) -> None:
@@ -3351,12 +3420,32 @@ class MainWindow(QMainWindow):
             self._table_view.scrollTo(target)
         self._table_view.setFocus()
 
+    def _on_formula_cell_entered(self, _row: int, _col: int, _formula: str) -> None:
+        """Show a one-time notice about manual formula recalculation (F9 / button)."""
+        if (
+            not self._show_formula_recalc_notice
+            or self._user_config.formula_manual_recalc_notice_shown
+        ):
+            return
+        self._user_config.formula_manual_recalc_notice_shown = True
+        try:
+            save_user_config(self._user_config, path=self._config_path)
+        except OSError:
+            pass
+        QMessageBox.information(
+            self,
+            t("dialogs.formula_recalc_notice.title"),
+            t("dialogs.formula_recalc_notice.msg"),
+        )
+
     def open_python_calc_dialog(
         self,
         _checked: bool = False,
         initial_mode: ExpressionMode = "polars",
         initial_expr: str = "",
     ) -> None:
+        if not self._user_config.enable_python_code_expressions:
+            return
         snap = self._model.snapshot
         if snap is None or not snap.columns or self.is_read_only:
             return
@@ -3491,19 +3580,36 @@ class MainWindow(QMainWindow):
             on_finished=_on_done,
         )
 
+    def _apply_history_step(self, step_fn: Callable[[], TableSnapshot]) -> None:
+        snap = step_fn()
+        target_header_mode = self._snapshot_header_modes.get(id(snap))
+        prev_header_mode = self._table_view.has_header_mode
+        self._in_history_step = True
+        try:
+            if target_header_mode is not None and target_header_mode != prev_header_mode:
+                self._table_view.set_has_header_mode(target_header_mode)
+                if (
+                    self._active_export_template is not None
+                    and self._active_export_template.include_header != target_header_mode
+                ):
+                    self._active_export_template = replace(
+                        self._active_export_template,
+                        include_header=target_header_mode,
+                    )
+            self._model.apply_snapshot(snap)
+        finally:
+            self._in_history_step = False
+        self._update_ui_state()
+
     def perform_undo(self) -> None:
         if self.is_read_only or not self._engine.can_undo():
             return
-        snap = self._engine.undo()
-        self._model.apply_snapshot(snap)
-        self._update_ui_state()
+        self._apply_history_step(self._engine.undo)
 
     def perform_redo(self) -> None:
         if self.is_read_only or not self._engine.can_redo():
             return
-        snap = self._engine.redo()
-        self._model.apply_snapshot(snap)
-        self._update_ui_state()
+        self._apply_history_step(self._engine.redo)
 
     def open_about_dialog(self) -> None:
         """Display localized application information (also wired to macOS `AboutRole`)."""
@@ -3572,6 +3678,8 @@ class MainWindow(QMainWindow):
         event.ignore()
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        if not self._force_closing:
+            self._commit_active_editors()
         if self._confirm_unsaved_on_close and not self._force_closing and self.is_dirty:
             box = QMessageBox(self)
             box.setTextFormat(Qt.TextFormat.PlainText)

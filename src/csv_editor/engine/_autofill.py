@@ -759,6 +759,44 @@ def stream_compiled_formula_to_sidecar(
 # ---------------------------------------------------------------------------
 
 
+def _drop_formulas_in_target_selection(
+    formulas: dict[str, dict[int, str]],
+    col_id: str,
+    *,
+    contiguous_range: tuple[int, int] | None = None,
+    phys_mask: np.ndarray | None = None,
+    phys_to_vrow: np.ndarray | None = None,
+    inserted_pids: Sequence[int] | None = None,
+) -> None:
+    """Remove formula entries in `col_id` ONLY for physical rows inside the target selection.
+
+    Runs in O(len(formulas[col_id])) so >10k/1M sidecar fills preserve source formulas and
+    unrelated formulas outside `target_rows` with zero O(N) overhead.
+    """
+    fmap = formulas.get(col_id)
+    if not fmap:
+        return
+    ins_set = set(inserted_pids) if inserted_pids else None
+    to_remove: list[int] = []
+    for pid in fmap:
+        if pid >= INSERTED_ROW_BIT:
+            if ins_set is not None and pid in ins_set:
+                to_remove.append(pid)
+        elif contiguous_range is not None:
+            if contiguous_range[0] <= pid < contiguous_range[1]:
+                to_remove.append(pid)
+        elif phys_mask is not None:
+            if 0 <= pid < len(phys_mask) and bool(phys_mask[pid]):
+                to_remove.append(pid)
+        elif phys_to_vrow is not None:
+            if 0 <= pid < len(phys_to_vrow) and int(phys_to_vrow[pid]) >= 0:
+                to_remove.append(pid)
+    for pid in to_remove:
+        fmap.pop(pid, None)
+    if not fmap:
+        formulas.pop(col_id, None)
+
+
 def fill_selection_on_snapshot(
     snapshot: TableSnapshot,
     row_slice: slice,
@@ -851,7 +889,13 @@ def fill_selection_on_snapshot(
                         if new_ref.ipc_path is not None:
                             created_sidecars.append(new_ref.ipc_path)
                         updated_cols[c_idx] = new_ref
-                        new_formulas.pop(cid, None)
+                        _drop_formulas_in_target_selection(
+                            new_formulas,
+                            cid,
+                            contiguous_range=contig,
+                            phys_mask=pmask,
+                            inserted_pids=ins_pids,
+                        )
                         if ins_pids:
                             ins_vals = eval_batch_polars_expr(
                                 compiled.expr,
@@ -971,7 +1015,13 @@ def fill_selection_on_snapshot(
                     if new_col_ref.ipc_path is not None:
                         created_sidecars.append(new_col_ref.ipc_path)
                     updated_cols[c_idx] = new_col_ref
-                    new_formulas.pop(cid, None)
+                    _drop_formulas_in_target_selection(
+                        new_formulas,
+                        cid,
+                        contiguous_range=contiguous_range,
+                        phys_mask=phys_mask,
+                        inserted_pids=inserted_pids,
+                    )
                     if inserted_pids:
                         cur_overlay = cur_overlay.with_edits(
                             {cid: {pid: coerced_fill for pid in inserted_pids}}
@@ -1180,6 +1230,9 @@ def auto_fill_op(
     cancel: CancelToken | None = None,
     progress: ProgressCallback = noop_progress,
     copy_only: bool = False,
+    *,
+    formula_errors_out: dict[str, dict[int, str | None]] | None = None,
+    recalc_out: list[RecalcResult] | None = None,
 ) -> tuple[TableSnapshot, EditOverlay, dict[str, dict[int, str]], RecipeStep] | None:
     """Calc-style fill handle operation (constants, number/date series, or formulas)."""
     s_start, s_stop, s_step = source_rows.indices(orig_snapshot.visible_rows)
@@ -1251,7 +1304,6 @@ def auto_fill_op(
             src_col_refs, src_pids, temp_store, overlay=cur_overlay
         )
 
-        compiler = FormulaCompiler(snapshot, cur_overlay, temp_store)
         cached_mask: tuple[tuple[int, int] | None, np.ndarray | None, list[int]] | None = None
         cached_phys_to_vrow: tuple[np.ndarray, list[tuple[int, int]]] | None = None
         global_limit = global_overlay_limit_for_mode(temp_store.memory_mode)
@@ -1272,10 +1324,12 @@ def auto_fill_op(
             )
 
             if src_formula is not None:
-                use_sidecar_af = snapshot.physical_row_count > 0 and (
+                cur_snap = replace(snapshot, columns=tuple(updated_cols))
+                use_sidecar_af = cur_snap.physical_row_count > 0 and (
                     target_count + cur_overlay.col_edit_count(cid) > OVERLAY_PROMOTION_THRESHOLD
                     or target_count > 10_000
                 )
+                compiler = FormulaCompiler(cur_snap, cur_overlay, temp_store)
                 compiled = compiler.try_compile(
                     src_formula,
                     source_row=src_vrows[0],
@@ -1288,12 +1342,12 @@ def auto_fill_op(
                         if use_sidecar_af:
                             if cached_mask is None:
                                 cached_mask = build_selection_mask(
-                                    snapshot, t_start, t_stop, t_step, temp_store, cancel=cancel
+                                    cur_snap, t_start, t_stop, t_step, temp_store, cancel=cancel
                                 )
                             contig, pmask, ins_pids = cached_mask
                             new_ref, cur_overlay = stream_compiled_formula_to_sidecar(
                                 col_ref=col_ref,
-                                snapshot=snapshot,
+                                snapshot=cur_snap,
                                 overlay=cur_overlay,
                                 expr=compiled.expr,
                                 ref_cols=ref_cols,
@@ -1311,7 +1365,14 @@ def auto_fill_op(
                             if new_ref.ipc_path is not None:
                                 created_paths.append(new_ref.ipc_path)
                             updated_cols[c_idx] = new_ref
-                            new_formulas.pop(cid, None)
+                            col_map[cid] = new_ref
+                            _drop_formulas_in_target_selection(
+                                new_formulas,
+                                cid,
+                                contiguous_range=contig,
+                                phys_mask=pmask,
+                                inserted_pids=ins_pids,
+                            )
                             if ins_pids:
                                 ins_vals = eval_batch_polars_expr(
                                     compiled.expr,
@@ -1333,7 +1394,7 @@ def auto_fill_op(
 
                         # Small vectorized formula fill -> EditOverlay + cached shifted formulas
                         tgt_vlist = list(tgt_vrows_range)
-                        tgt_pids = resolve_visual_rows(snapshot, tgt_vlist, temp_store)
+                        tgt_pids = resolve_visual_rows(cur_snap, tgt_vlist, temp_store)
                         comp_vals = eval_batch_polars_expr(
                             compiled.expr,
                             ref_cols,
@@ -1359,8 +1420,8 @@ def auto_fill_op(
 
                 # Non-vectorizable formula fallback: row-by-row batch evaluation (O(1) scratch)
                 tgt_vlist = list(tgt_vrows_range)
-                tgt_pids = resolve_visual_rows(snapshot, tgt_vlist, temp_store)
-                refs_self = cid in collect_referenced_col_ids(src_formula, snapshot)
+                tgt_pids = resolve_visual_rows(cur_snap, tgt_vlist, temp_store)
+                refs_self = cid in collect_referenced_col_ids(src_formula, cur_snap)
                 pairs = list(zip(tgt_vlist, tgt_pids, strict=True))
                 if refs_self and t_start < src_vrows[0] and t_stop <= src_vrows[-1] + 1:
                     pairs.reverse()
@@ -1378,7 +1439,7 @@ def auto_fill_op(
                     delta = vrow - src_vrows[0]
                     val_r = evaluate_calc_formula(
                         src_formula,
-                        snapshot,
+                        cur_snap,
                         eval_overlay,
                         temp_store,
                         row_shift=delta,
@@ -1394,11 +1455,12 @@ def auto_fill_op(
                 continue
 
             if all_src_formulas:
+                cur_snap = replace(snapshot, columns=tuple(updated_cols))
                 tgt_vlist = list(tgt_vrows_range)
-                tgt_pids = resolve_visual_rows(snapshot, tgt_vlist, temp_store)
+                tgt_pids = resolve_visual_rows(cur_snap, tgt_vlist, temp_store)
                 pat_len = len(src_vrows)
                 refs_self = any(
-                    cid in collect_referenced_col_ids(f, snapshot)
+                    cid in collect_referenced_col_ids(f, cur_snap)
                     for f in src_formulas_list
                     if f is not None
                 )
@@ -1422,7 +1484,7 @@ def auto_fill_op(
                     delta = vrow - src_vrows[pat_idx]
                     val_r = evaluate_calc_formula(
                         base_f,
-                        snapshot,
+                        cur_snap,
                         eval_overlay,
                         temp_store,
                         row_shift=delta,
@@ -1479,7 +1541,12 @@ def auto_fill_op(
                         if new_ref.ipc_path is not None:
                             created_paths.append(new_ref.ipc_path)
                         updated_cols[c_idx] = new_ref
-                        new_formulas.pop(cid, None)
+                        col_map[cid] = new_ref
+                        _drop_formulas_in_target_selection(
+                            new_formulas,
+                            cid,
+                            contiguous_range=(t_start, t_stop),
+                        )
                         continue
                     if cached_phys_to_vrow is None:
                         cached_phys_to_vrow = build_phys_to_vrow_map(
@@ -1503,7 +1570,13 @@ def auto_fill_op(
                     if new_ref.ipc_path is not None:
                         created_paths.append(new_ref.ipc_path)
                     updated_cols[c_idx] = new_ref
-                    new_formulas.pop(cid, None)
+                    col_map[cid] = new_ref
+                    _drop_formulas_in_target_selection(
+                        new_formulas,
+                        cid,
+                        phys_to_vrow=p2v,
+                        inserted_pids=[pid for pid, _vr in ins_pairs],
+                    )
                     if ins_pairs:
                         cur_overlay = cur_overlay.with_edits(
                             {cid: {pid: series_fn(vr) for pid, vr in ins_pairs}}
@@ -1546,7 +1619,14 @@ def auto_fill_op(
                 if new_ref.ipc_path is not None:
                     created_paths.append(new_ref.ipc_path)
                 updated_cols[c_idx] = new_ref
-                new_formulas.pop(cid, None)
+                col_map[cid] = new_ref
+                _drop_formulas_in_target_selection(
+                    new_formulas,
+                    cid,
+                    contiguous_range=contig,
+                    phys_mask=pmask,
+                    inserted_pids=ins_pids,
+                )
                 if ins_pids:
                     cur_overlay = cur_overlay.with_edits(
                         {cid: {pid: src_vals[0] for pid in ins_pids}}
@@ -1574,7 +1654,12 @@ def auto_fill_op(
                     if new_ref.ipc_path is not None:
                         created_paths.append(new_ref.ipc_path)
                     updated_cols[c_idx] = new_ref
-                    new_formulas.pop(cid, None)
+                    col_map[cid] = new_ref
+                    _drop_formulas_in_target_selection(
+                        new_formulas,
+                        cid,
+                        contiguous_range=(t_start, t_stop),
+                    )
                     continue
                 if cached_phys_to_vrow is None:
                     cached_phys_to_vrow = build_phys_to_vrow_map(
@@ -1599,7 +1684,13 @@ def auto_fill_op(
                 if new_ref.ipc_path is not None:
                     created_paths.append(new_ref.ipc_path)
                 updated_cols[c_idx] = new_ref
-                new_formulas.pop(cid, None)
+                col_map[cid] = new_ref
+                _drop_formulas_in_target_selection(
+                    new_formulas,
+                    cid,
+                    phys_to_vrow=p2v,
+                    inserted_pids=[pid for pid, _vr in ins_pairs],
+                )
                 if ins_pairs:
                     cur_overlay = cur_overlay.with_edits(
                         {
@@ -1639,6 +1730,42 @@ def auto_fill_op(
         for c in final_cols:
             if c.ipc_path is not None and c.ipc_path not in pre_promo_paths:
                 created_paths.append(c.ipc_path)
+
+        if has_active_formulas(new_formulas):
+            recalc_snap = replace(snapshot, columns=final_cols)
+            last_vrow = tgt_vrows_range[-1]
+            first_vrow = tgt_vrows_range[0]
+            lo_r, hi_r = (
+                (first_vrow, last_vrow) if first_vrow <= last_vrow else (last_vrow, first_vrow)
+            )
+            changed_ranges = [(col_idx_map[cid], lo_r, hi_r) for cid in unique_col_ids]
+            recalc = recalculate_dependent_formulas(
+                snapshot=recalc_snap,
+                overlay=cur_overlay,
+                cur_formulas=new_formulas,
+                temp_store=temp_store,
+                changed_ranges=changed_ranges,
+                formula_errors_out=formula_errors_out,
+                cancel=cancel,
+                progress=progress,
+            )
+            cur_overlay = recalc.overlay
+            if recalc_out is not None:
+                recalc_out.append(recalc)
+            if recalc.changed_count > 0:
+                pre_rc_paths = {c.ipc_path for c in final_cols if c.ipc_path is not None}
+                final_cols, cur_overlay = promote_oversized_columns(
+                    columns=final_cols,
+                    physical_row_count=snapshot.physical_row_count,
+                    overlay=cur_overlay,
+                    temp_store=temp_store,
+                    threshold=OVERLAY_PROMOTION_THRESHOLD,
+                    cancel=cancel,
+                    progress=progress,
+                )
+                for c in final_cols:
+                    if c.ipc_path is not None and c.ipc_path not in pre_rc_paths:
+                        created_paths.append(c.ipc_path)
 
         col_names = [col_map[cid].name for cid in unique_col_ids]
         src_formula_map = (
@@ -1915,7 +2042,13 @@ def fill_right_columns_op(
                     dtype=arrow_to_polars_type(target_arrow_type),
                 )
                 cur_overlay = cur_overlay.without_physical_edits(dst_cid, phys_count)
-                new_formulas.pop(dst_cid, None)
+                _drop_formulas_in_target_selection(
+                    new_formulas,
+                    dst_cid,
+                    contiguous_range=contig,
+                    phys_mask=pmask,
+                    inserted_pids=ins_pids,
+                )
 
             if ins_pids:
                 ins_vals = read_columns_for_physical_ids(

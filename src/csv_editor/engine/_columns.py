@@ -10,7 +10,7 @@ import uuid
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import numpy as np
 import polars as pl
@@ -243,17 +243,27 @@ def promote_row_to_header_op(
     return final_snap, step
 
 
+class _InsertRowsFn(Protocol):
+    def __call__(
+        self,
+        snapshot: TableSnapshot,
+        visual_row: int,
+        count: int,
+        temp_store: TempStore,
+        reserve_inserted_row_ids: Callable[[int], np.ndarray],
+        *,
+        force_base_pos: int | None = None,
+    ) -> TableSnapshot | None: ...
+
+
 def demote_header_to_row_op(
     snapshot: TableSnapshot,
     cur_overlay: EditOverlay,
     temp_store: TempStore,
     reserve_inserted_row_ids: Callable[[int], np.ndarray],
-    insert_rows_fn: Callable[
-        [TableSnapshot, int, int, TempStore, Callable[[int], np.ndarray]],
-        TableSnapshot | None,
-    ],
+    insert_rows_fn: _InsertRowsFn,
 ) -> tuple[TableSnapshot, EditOverlay, RecipeStep]:
-    """Insert current column headers as row 0 (synthetic row) and reset headers to generic names."""
+    """Insert current column headers as base row 0 (synthetic row) and reset headers to generic."""
     if not snapshot.columns:
         raise ValueError("Cannot demote header on a table without columns.")
 
@@ -264,7 +274,9 @@ def demote_header_to_row_op(
         reserved_pids.extend(int(x) for x in ids)
         return ids
 
-    inserted_snap = insert_rows_fn(snapshot, 0, 1, temp_store, _capture_reserve)
+    inserted_snap = insert_rows_fn(
+        snapshot, 0, 1, temp_store, _capture_reserve, force_base_pos=0
+    )
     if inserted_snap is None or not reserved_pids:
         raise RuntimeError("Failed to insert synthetic row for demoted headers.")
 

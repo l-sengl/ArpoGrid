@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "csv-editor"
-version = "0.1.0"
+version = "0.1.0b1"
 description = "High-Performance CSV Editor (LibreOffice Calc Alternative for 1M–10M+ Rows)"
 readme = "IMPLEMENTATION_PLAN.md"
 requires-python = ">=3.11"

@@ -18,6 +18,7 @@ from typing import Any, Literal
 import numpy as np
 import polars as pl
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from csv_editor.engine._arrow_utils import (
     active_row_ids_path,
@@ -42,6 +43,7 @@ from csv_editor.engine.numbers import (
     safe_values_to_sidecar_batch,
 )
 from csv_editor.engine.overlay import (
+    MAX_SAFE_FLOAT_INT,
     EditOverlay,
     global_overlay_limit_for_mode,
     promote_oversized_columns,
@@ -166,6 +168,42 @@ def _shift_vertical_small_overlay(
     )
 
 
+def _guard_int64_to_float64_precision(
+    col_ref: ColumnRef,
+    base_arrow_type: pa.DataType,
+    target_arrow_type: pa.DataType,
+    temp_store: TempStore,
+    cancel: CancelToken | None = None,
+) -> pa.DataType:
+    """Promote Int64 -> Float64 target to String if any existing IPC value exceeds 2^53."""
+    if not (
+        pa.types.is_int64(base_arrow_type)
+        and pa.types.is_float64(target_arrow_type)
+        and col_ref.ipc_path is not None
+    ):
+        return target_arrow_type
+    use_batch_cache = temp_store.memory_mode != "eco"
+    probe_reader = temp_store.open_reader(col_ref.ipc_path)
+    for pb_idx in range(probe_reader.num_record_batches):
+        if cancel is not None:
+            cancel.raise_if_cancelled()
+        p_arr = temp_store.get_column_batch(
+            col_ref.ipc_path,
+            pb_idx,
+            col_ref.physical_name,
+            use_cache=use_batch_cache,
+        )
+        if pa.types.is_int64(p_arr.type) and len(p_arr) > 0:
+            mm = pc.min_max(p_arr).as_py()
+            if mm is not None:
+                lo, hi = mm.get("min"), mm.get("max")
+                if (lo is not None and abs(int(lo)) > MAX_SAFE_FLOAT_INT) or (
+                    hi is not None and abs(int(hi)) > MAX_SAFE_FLOAT_INT
+                ):
+                    return pa.string()
+    return target_arrow_type
+
+
 def _shift_vertical_identity_streaming(
     snapshot: TableSnapshot,
     cur_overlay: EditOverlay,
@@ -196,9 +234,15 @@ def _shift_vertical_identity_streaming(
         col_ref = snapshot.columns[col_i]
         base_arrow_type = polars_to_arrow_type(col_ref.dtype)
         col_edits = cur_overlay.get(col_ref.col_id) or {}
-        target_arrow_type = resolve_target_arrow_type(
+        target_arrow_type = _guard_int64_to_float64_precision(
+            col_ref,
             base_arrow_type,
-            col_edits.values() if col_edits else [None],
+            resolve_target_arrow_type(
+                base_arrow_type,
+                col_edits.values() if col_edits else [None],
+            ),
+            temp_store,
+            cancel=cancel,
         )
         physical_name = col_ref.physical_name or col_ref.col_id
         schema = pa.schema([pa.field(physical_name, target_arrow_type)])
@@ -432,9 +476,16 @@ def _shift_vertical_filtered_streaming(
             for pid, val in col_edits.items():
                 if 0 <= pid < phys_count:
                     edits_by_b.setdefault(pid // BATCH_SIZE, []).append((pid % BATCH_SIZE, val))
-            tgt_type = resolve_target_arrow_type(
-                polars_to_arrow_type(c_ref.dtype),
-                col_edits.values() if col_edits else [None],
+            base_t = polars_to_arrow_type(c_ref.dtype)
+            tgt_type = _guard_int64_to_float64_precision(
+                c_ref,
+                base_t,
+                resolve_target_arrow_type(
+                    base_t,
+                    col_edits.values() if col_edits else [None],
+                ),
+                temp_store,
+                cancel=cancel,
             )
             phys_name = c_ref.physical_name or c_ref.col_id
             schema = pa.schema([pa.field(phys_name, tgt_type)])
@@ -1162,22 +1213,27 @@ def delete_cells_shift_op(
                 promote_fn=promote_fn,
             )
 
-        # Horizontal shift: left / right (affects only rows in row_slice)
+        # Horizontal shift: left / right (affects only rows in row_slice).
+        # Never touch or shift unselected/hidden intermediate columns between left_idx..right_idx.
+        sel_set = set(sel_col_indices)
         left_idx = sel_col_indices[0]
         right_idx = sel_col_indices[-1]
-        col_span = right_idx - left_idx + 1
+        gap_cols = {i for i in range(left_idx, right_idx + 1) if i not in sel_set}
 
         if direction == "left":
-            affected_col_indices = list(range(left_idx, n_cols))
+            affected_col_indices = [i for i in range(left_idx, n_cols) if i not in gap_cols]
+            survivors = [i for i in affected_col_indices if i not in sel_set]
             src_col_map: dict[int, int | None] = {
-                c: (c + col_span if c + col_span < n_cols else None)
-                for c in affected_col_indices
+                dst: (survivors[k] if k < len(survivors) else None)
+                for k, dst in enumerate(affected_col_indices)
             }
         else:
-            affected_col_indices = list(range(0, right_idx + 1))
+            affected_col_indices = [i for i in range(0, right_idx + 1) if i not in gap_cols]
+            survivors = [i for i in affected_col_indices if i not in sel_set]
+            pad = len(affected_col_indices) - len(survivors)
             src_col_map = {
-                c: (c - col_span if c >= col_span else None)
-                for c in affected_col_indices
+                dst: (survivors[k - pad] if k >= pad else None)
+                for k, dst in enumerate(affected_col_indices)
             }
 
         read_col_indices = sorted({s for s in src_col_map.values() if s is not None})

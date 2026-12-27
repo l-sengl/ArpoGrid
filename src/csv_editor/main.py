@@ -29,6 +29,21 @@ from csv_editor.i18n import (
 bootstrap_polars_ooc_env()
 
 
+def _paths_refer_to_same_file(path_a: Path, path_b: Path) -> bool:
+    """Return True if `path_a` and `path_b` resolve to the same filesystem entry."""
+    try:
+        if path_a.exists() and path_b.exists() and os.path.samefile(path_a, path_b):
+            return True
+    except OSError:
+        pass
+    try:
+        res_a = os.path.normcase(str(path_a.resolve()))
+        res_b = os.path.normcase(str(path_b.resolve()))
+        return res_a == res_b
+    except OSError:
+        return False
+
+
 def _run_headless_cli(cli_args: list[str]) -> int:
     """Execute a saved `.csvrecipe.json` template headless without importing Qt."""
     env_lang = os.environ.get("ARPOGRID_LANG", "").strip()
@@ -87,8 +102,15 @@ def _run_headless_cli(cli_args: list[str]) -> int:
         print(t("cli.err_input_not_found", path=input_path), file=sys.stderr)
         return 1
 
+    from csv_editor.engine.file_lock import DocumentLockManager
+    from csv_editor.engine.importers import is_non_csv_source
     from csv_editor.engine.recipe import Recipe, RecipeRunner
     from csv_editor.engine.types import CancelToken, OperationCancelledError
+
+    same_in_out = _paths_refer_to_same_file(input_path, output_path)
+    if same_in_out and is_non_csv_source(input_path):
+        print(t("cli.err_non_csv_overwrite", path=input_path), file=sys.stderr)
+        return 1
 
     last_pct = [-1]
 
@@ -115,6 +137,10 @@ def _run_headless_cli(cli_args: list[str]) -> int:
 
     try:
         recipe = Recipe.load(recipe_path)
+        requested_fmt = str(recipe.import_config.get("source_format", "auto"))
+        if same_in_out and is_non_csv_source(input_path, requested=requested_fmt):
+            print(t("cli.err_non_csv_overwrite", path=input_path), file=sys.stderr)
+            return 1
         if recipe.contains_code_steps() and not parsed.allow_code:
             print(
                 t(
@@ -125,6 +151,24 @@ def _run_headless_cli(cli_args: list[str]) -> int:
                 file=sys.stderr,
             )
             return 2
+        foreign_lock = DocumentLockManager().check_foreign_lock(output_path)
+        if foreign_lock is not None:
+            pid_part = (
+                t("dialogs.lock.pid_part", pid=foreign_lock.pid)
+                if foreign_lock.pid > 0
+                else ""
+            )
+            print(
+                t(
+                    "cli.err_output_locked",
+                    path=output_path,
+                    owner=foreign_lock.owner_user,
+                    host=foreign_lock.hostname,
+                    pid_part=pid_part,
+                ),
+                file=sys.stderr,
+            )
+            return 1
         result_path = RecipeRunner.run(
             recipe=recipe,
             input_path=input_path,

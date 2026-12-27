@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 
 from csv_editor.engine.types import excel_col_name
 from csv_editor.i18n import t
-from csv_editor.ui._text_safety import safe_tooltip
+from csv_editor.ui._text_safety import MAX_EDITOR_TEXT_LENGTH, safe_tooltip
 
 
 class FormulaBar(QWidget):
@@ -27,11 +27,13 @@ class FormulaBar(QWidget):
     commit_and_advance_requested = Signal(str, str, int)
     cancel_requested = Signal()
     open_python_dialog_requested = Signal()
+    recalculate_formulas_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._original_text: str = ""
         self._last_error_hint: str | None = None
+        self._is_oversized: bool = False
         layout = QHBoxLayout(self)
         layout.setContentsMargins(4, 3, 4, 3)
         layout.setSpacing(6)
@@ -51,6 +53,7 @@ class FormulaBar(QWidget):
         self.mode_combo.currentIndexChanged.connect(self._update_placeholder)
 
         self.input_edit = QLineEdit(self)
+        self.input_edit.setMaxLength(MAX_EDITOR_TEXT_LENGTH)
         self.input_edit.returnPressed.connect(self._on_commit)
         self.input_edit.installEventFilter(self)
 
@@ -58,6 +61,10 @@ class FormulaBar(QWidget):
         self.apply_btn.setFixedWidth(28)
         self.apply_btn.setToolTip(t("formula_bar.apply_tooltip"))
         self.apply_btn.clicked.connect(self._on_commit)
+
+        self.recalc_btn = QPushButton(t("formula_bar.recalc_btn"), self)
+        self.recalc_btn.setToolTip(t("menu.actions.recalculate_formulas_tooltip"))
+        self.recalc_btn.clicked.connect(self.recalculate_formulas_requested)
 
         self.calc_dialog_btn = QPushButton(t("formula_bar.calc_column_btn"), self)
         self.calc_dialog_btn.setToolTip(t("formula_bar.calc_column_tooltip"))
@@ -67,8 +74,23 @@ class FormulaBar(QWidget):
         layout.addWidget(self.mode_combo)
         layout.addWidget(self.input_edit, 1)
         layout.addWidget(self.apply_btn)
+        layout.addWidget(self.recalc_btn)
         layout.addWidget(self.calc_dialog_btn)
 
+        self.set_python_code_enabled(False)
+        self._update_placeholder()
+
+    def set_python_code_enabled(self, enabled: bool) -> None:
+        """Show or hide experimental Python/Polars expression controls in the formula bar."""
+        flag = bool(enabled)
+        if not flag:
+            fx_idx = self.mode_combo.findData("fx")
+            if fx_idx >= 0:
+                self.mode_combo.setCurrentIndex(fx_idx)
+        self.mode_combo.setVisible(flag)
+        self.mode_combo.setEnabled(flag)
+        self.calc_dialog_btn.setVisible(flag)
+        self.calc_dialog_btn.setEnabled(flag)
         self._update_placeholder()
 
     @property
@@ -90,6 +112,8 @@ class FormulaBar(QWidget):
             self.address_label.setText("—")
             self.address_label.setToolTip("")
             self._original_text = ""
+            self._is_oversized = False
+            self.input_edit.setReadOnly(False)
             self.input_edit.setText("")
             self.set_error_hint(None)
             return
@@ -99,8 +123,23 @@ class FormulaBar(QWidget):
             row_num = display_row_1based if display_row_1based is not None else (row + 1)
             self.address_label.setText(f"{excel_col_name(col)}{row_num}")
         self.address_label.setToolTip(safe_tooltip(address_tooltip) if address_tooltip else "")
-        self._original_text = display_or_formula
-        self.input_edit.setText(display_or_formula)
+        if len(display_or_formula) > MAX_EDITOR_TEXT_LENGTH:
+            self._is_oversized = True
+            preview = display_or_formula[:MAX_EDITOR_TEXT_LENGTH]
+            self._original_text = preview
+            self.input_edit.setReadOnly(True)
+            self.input_edit.setText(preview)
+        else:
+            self._is_oversized = False
+            self._original_text = display_or_formula
+            self.input_edit.setReadOnly(False)
+            self.input_edit.setText(display_or_formula)
+
+    def has_pending_edit(self) -> bool:
+        """Return True when the fx input has uncommitted text differing from the cell value."""
+        if self._is_oversized or self.input_edit.isReadOnly() or not self.isEnabled():
+            return False
+        return self.current_mode == "fx" and self.input_edit.text() != self._original_text
 
     def set_error_hint(self, message: str | None) -> None:
         """Highlight the formula input and show a clear tooltip when a formula has an error."""
@@ -124,14 +163,16 @@ class FormulaBar(QWidget):
                     self.cancel_requested.emit()
                     return True
                 if key == Qt.Key.Key_Tab:
-                    self.commit_and_advance_requested.emit(
-                        self.current_mode, self.input_edit.text(), 1
-                    )
+                    if not self._is_oversized:
+                        self.commit_and_advance_requested.emit(
+                            self.current_mode, self.input_edit.text(), 1
+                        )
                     return True
                 if key == Qt.Key.Key_Backtab:
-                    self.commit_and_advance_requested.emit(
-                        self.current_mode, self.input_edit.text(), -1
-                    )
+                    if not self._is_oversized:
+                        self.commit_and_advance_requested.emit(
+                            self.current_mode, self.input_edit.text(), -1
+                        )
                     return True
         return super().eventFilter(obj, event)
 
@@ -142,4 +183,6 @@ class FormulaBar(QWidget):
             self.input_edit.setPlaceholderText(t("formula_bar.placeholder_fx"))
 
     def _on_commit(self) -> None:
+        if self._is_oversized:
+            return
         self.commit_requested.emit(self.current_mode, self.input_edit.text())

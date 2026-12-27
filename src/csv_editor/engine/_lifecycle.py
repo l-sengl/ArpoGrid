@@ -10,6 +10,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -260,6 +261,7 @@ def apply_push_caches_locked(
     next_overlay_version: int,
     stale_by_snap: dict[int, _formula_recalc.FilteredStaleState] | None = None,
     stale_override: tuple[_formula_recalc.FilteredStaleState | None] | None = None,
+    recalc_completed: bool = False,
 ) -> tuple[int, bool, bool, bool]:
     """Update overlay/formula/recipe caches and undo/redo stacks for `_push_snapshot`."""
     prev_steps = recipe_steps_by_snap.get(id(cur), ()) if cur is not None else ()
@@ -290,6 +292,7 @@ def apply_push_caches_locked(
             new_formulas=formulas_map.get(snapshot.overlay_version, {}),
             prev_stale=prev_stale,
             stale_override=stale_override,
+            recalc_completed=recalc_completed,
         )
     if snapshot.overlay_version >= next_overlay_version:
         next_overlay_version = snapshot.overlay_version + 1
@@ -639,6 +642,68 @@ def run_engine_staged_import(
     )
 
 
+def execute_export_csv(
+    *,
+    snapshot: TableSnapshot,
+    overlay: EditOverlay,
+    cur_formulas: dict[str, dict[int, str]],
+    cfg: eng_types.CsvExportConfig,
+    only_visible: bool,
+    temp_store: TempStore,
+    lock: threading.RLock,
+    stale_by_snap: dict[int, _formula_recalc.FilteredStaleState],
+    cancel: CancelToken | None,
+    progress: eng_types.ProgressCallback,
+    expected_fingerprint: Any | None,
+) -> None:
+    """Recalculate stale formulas (if any) and stream CSV export via `exporter`."""
+    from csv_editor.engine import exporter as exporter_mod
+
+    with lock:
+        stale_state = stale_by_snap.get(id(snapshot))
+    export_snap = snapshot
+    export_overlay = overlay
+    if (
+        stale_state is not None
+        and not stale_state.is_empty
+        and _formula_recalc.has_active_formulas(cur_formulas)
+    ):
+        eval_snap = (
+            snapshot
+            if (only_visible and snapshot.active_filters)
+            else replace(
+                snapshot,
+                view_row_ids_path=None,
+                visible_rows=snapshot.total_rows,
+                active_filters=(),
+                active_sorts=(),
+            )
+        )
+        _rc, exp_cols, exp_ov = _formula_recalc.recalculate_stale_after_filter_change(
+            eval_snap,
+            overlay,
+            cur_formulas,
+            stale_state,
+            temp_store,
+            auto_limit=None,
+            cancel=cancel,
+            progress=progress,
+        )
+        if exp_cols is not None and exp_ov is not None:
+            export_snap = replace(snapshot, columns=exp_cols)
+            export_overlay = exp_ov
+    exporter_mod.export_snapshot_to_csv(
+        snapshot=export_snap,
+        cfg=cfg,
+        temp_store=temp_store,
+        only_visible=only_visible,
+        overlay=export_overlay,
+        cancel=cancel,
+        progress=progress,
+        expected_fingerprint=expected_fingerprint,
+    )
+
+
 def execute_recalculate_formulas(
     *,
     snap: TableSnapshot,
@@ -697,19 +762,92 @@ def execute_apply_filters_and_sort(
     cancel: CancelToken | None,
     progress: eng_types.ProgressCallback,
 ) -> TableSnapshot:
-    """Coordinate `CsvEngine.apply_filters_and_sort` with stale-formula recalculation."""
+    """Coordinate `CsvEngine.apply_filters_and_sort` with stale-formula recalculation.
+
+    Evaluates stale formulas BEFORE `apply_filters_and_sort_op` so filters and sorts never
+    operate on outdated formula caches. When a filter remains active after a filter change,
+    visible range-aggregate formulas (e.g. `=SUM(A:A)`) are also refreshed against the new
+    filtered view.
+    """
     with lock:
         prev_stale = stale_by_snap.get(id(snap))
+
+    errs: dict[str, dict[int, str | None]] = {}
+    pre_recalc: _formula_recalc.RecalcResult | None = None
+    pre_cols: tuple[eng_types.ColumnRef, ...] | None = None
+    pre_ov: EditOverlay | None = None
+    working_snap = snap
+    working_ov = ov
+
+    if (
+        prev_stale is not None
+        and not prev_stale.is_empty
+        and _formula_recalc.has_active_formulas(cur_f)
+    ):
+        eval_base = (
+            replace(
+                snap,
+                view_row_ids_path=None,
+                visible_rows=snap.total_rows,
+                active_filters=(),
+                active_sorts=(),
+            )
+            if (snap.view_row_ids_path is not None or snap.active_filters or snap.active_sorts)
+            else snap
+        )
+        pre_recalc, pre_cols, pre_ov = _formula_recalc.recalculate_stale_after_filter_change(
+            eval_base,
+            ov,
+            cur_f,
+            prev_stale,
+            temp_store,
+            auto_limit=_formula_recalc.AUTO_RECALC_CELL_LIMIT,
+            formula_errors_out=errs,
+            cancel=cancel,
+            progress=progress,
+        )
+        if pre_cols is not None and pre_ov is not None:
+            working_snap = replace(snap, columns=pre_cols)
+            working_ov = pre_ov
+
     new_snap = operations.apply_filters_and_sort_op(
-        snap, filters, sorts, ov, temp_store, cancel=cancel, progress=progress
+        working_snap, filters, sorts, working_ov, temp_store, cancel=cancel, progress=progress
     )
     steps = _columns.build_filter_sort_recipe_steps(snap, filters, sorts)
-    recalc, final_cols, final_ov, errs, next_stale = (
-        _formula_recalc.run_stale_recalc_on_filter_change(
-            snap, new_snap, ov, cur_f, prev_stale, temp_store,
-            cancel=cancel, progress=progress,
+
+    post_recalc: _formula_recalc.RecalcResult | None = None
+    final_cols: tuple[eng_types.ColumnRef, ...] | None = pre_cols
+    final_ov: EditOverlay | None = pre_ov
+    if (
+        new_snap.active_filters
+        and prev_stale is not None
+        and not prev_stale.is_empty
+        and _formula_recalc.has_active_formulas(cur_f)
+    ):
+        post_recalc, post_cols, post_ov = _formula_recalc.recalculate_stale_after_filter_change(
+            new_snap,
+            working_ov,
+            cur_f,
+            prev_stale,
+            temp_store,
+            auto_limit=_formula_recalc.AUTO_RECALC_CELL_LIMIT,
+            formula_errors_out=errs,
+            cancel=cancel,
+            progress=progress,
         )
+        if post_cols is not None and post_ov is not None:
+            final_cols = post_cols
+            final_ov = post_ov
+
+    limit_exceeded = bool(
+        (pre_recalc is not None and pre_recalc.limit_exceeded)
+        or (post_recalc is not None and post_recalc.limit_exceeded)
     )
+    recalc = post_recalc if post_recalc is not None else pre_recalc
+    if recalc is not None and limit_exceeded and not recalc.limit_exceeded:
+        recalc = replace(recalc, limit_exceeded=True)
+    next_stale = prev_stale if (new_snap.active_filters or limit_exceeded) else None
+
     if final_cols is not None and final_ov is not None:
         return commit_with_overlay(
             new_snap, source_snapshot=snap, columns=final_cols, overlay=final_ov,

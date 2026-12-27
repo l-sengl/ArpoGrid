@@ -25,7 +25,6 @@ from csv_editor.engine import (
     _formula_recalc,
     _lifecycle,
     dates,
-    exporter,
     formulas,
     importers,
     jagged_repair,
@@ -211,6 +210,7 @@ class CsvEngine:
         expected_generation: int | None = None, cancel: CancelToken | None = None,
         formula_errors: dict[str, dict[int, str | None]] | None = None,
         stale_override: tuple[_formula_recalc.FilteredStaleState | None] | None = None,
+        recalc_completed: bool = False,
     ) -> TableSnapshot:
         """Commit an immutable snapshot with CAS check, MAX_UNDO_STEPS, and targeted GC."""
         with self._lock:
@@ -226,6 +226,7 @@ class CsvEngine:
                 redo_stack=self._redo_stack, enable_undo=self._enable_undo,
                 next_overlay_version=self._next_overlay_version,
                 stale_by_snap=self._stale_formulas_by_snap, stale_override=stale_override,
+                recalc_completed=recalc_completed,
             )
             self._current_snapshot = snapshot
             if (active_scope := self._temp_store.active_staging_scope()) is not None:
@@ -261,6 +262,7 @@ class CsvEngine:
                 next_snap, overlay=overlay, formulas=final_formulas, recipe_steps=recipe_steps,
                 expected_snapshot=source_snapshot, expected_generation=expected_generation,
                 cancel=cancel, formula_errors=formula_errors, stale_override=stale_override,
+                recalc_completed=bool(recalc is not None and not recalc.limit_exceeded),
             )
             self._last_recalc_info = (
                 (pushed.overlay_version, recalc) if recalc is not None else None
@@ -375,10 +377,11 @@ class CsvEngine:
         cancel: CancelToken | None = None, progress: ProgressCallback = noop_progress,
         *, expected_fingerprint: Any | None = None,
     ) -> None:
-        with self._pin_snapshot() as (snapshot, overlay), self._staging_op():
-            exporter.export_snapshot_to_csv(
-                snapshot=snapshot, cfg=cfg, temp_store=self._temp_store,
-                only_visible=only_visible, overlay=overlay, cancel=cancel, progress=progress,
+        with self._pin_snapshot_with_formulas() as (snap, ov, cur_f), self._staging_op():
+            _lifecycle.execute_export_csv(
+                snapshot=snap, overlay=ov, cur_formulas=cur_f, cfg=cfg, only_visible=only_visible,
+                temp_store=self._temp_store, lock=self._lock,
+                stale_by_snap=self._stale_formulas_by_snap, cancel=cancel, progress=progress,
                 expected_fingerprint=expected_fingerprint,
             )
         with self._lock:
@@ -647,28 +650,29 @@ class CsvEngine:
         cancel: CancelToken | None = None, progress: ProgressCallback = noop_progress,
         copy_only: bool = False,
     ) -> TableSnapshot:
-        with self._staging_op(), self._pin_snapshot_with_formulas() as (snap, ov, cur_f):
-            res = _autofill.auto_fill_op(
+        def _op(snap: TableSnapshot, ov: EditOverlay, cur_f: dict[str, dict[int, str]],
+                errs: dict[str, dict[int, str | None]],
+                rc: list[_formula_recalc.RecalcResult]) -> Any:
+            r = _autofill.auto_fill_op(
                 snap, source_rows, target_rows, col_ids, ov, cur_f, self._temp_store,
                 self._reserve_inserted_row_ids, cancel=cancel, progress=progress,
-                copy_only=copy_only,
+                copy_only=copy_only, formula_errors_out=errs, recalc_out=rc,
             )
-            return snap if res is None else self._commit_with_overlay(
-                res[0], source_snapshot=snap, overlay=res[1], formulas=res[2], recipe_steps=[res[3]]
-            )
+            return None if r is None else (r[0], r[1], r[2], [r[3]])
+        return self._run_materialized_edit(_op)
 
     def paste_tsv_block(
         self, start_row: int, start_col_idx: int, tsv_text: str,
-        cancel: CancelToken | None = None, progress: ProgressCallback = noop_progress,
-        *, target_col_indices: Sequence[int] | None = None,
+        cancel: CancelToken | None = None, progress: ProgressCallback = noop_progress, *,
+        target_col_indices: Sequence[int] | None = None,
+        header_renames: Mapping[int, str] | None = None,
     ) -> TableSnapshot:
-        return self._run_materialized_edit(
-            lambda snap, ov, cur_f, errs, rc: _editing.paste_tsv_block_op(
-                snap, start_row, start_col_idx, tsv_text, ov, cur_f, self._temp_store,
-                self._reserve_inserted_row_ids, cancel=cancel, progress=progress,
-                target_col_indices=target_col_indices, formula_errors_out=errs, recalc_out=rc,
-            )
-        )
+        return self._run_materialized_edit(lambda s, ov, cf, errs, rc: _editing.paste_tsv_block_op(
+            s, start_row, start_col_idx, tsv_text, ov, cf, self._temp_store,
+            self._reserve_inserted_row_ids, cancel=cancel, progress=progress,
+            target_col_indices=target_col_indices, header_renames=header_renames,
+            formula_errors_out=errs, recalc_out=rc,
+        ))
 
     def insert_rows(self, visual_row: int, count: int = 1) -> TableSnapshot:
         return self._pin_and_apply_row_op(lambda s, _ov: _editing.insert_rows_op(

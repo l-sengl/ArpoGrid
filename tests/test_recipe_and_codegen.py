@@ -229,3 +229,70 @@ def test_recipe_panel_dialog_ui(qtbot, tmp_csv_dir: Path, tmp_path: Path) -> Non
         assert "(Keine Transformationsschritte aktiv)" in dlg.spec_preview.toPlainText()
         assert dlg.build_recipe().steps[0].enabled is False
         dlg.close()
+
+
+def test_cli_run_rejects_non_csv_overwrite_and_respects_foreign_document_lock(
+    tmp_path: Path, capsys
+) -> None:
+    """Phase 50e: `csv-editor run` refuses non-CSV in-place overwrite and active foreign locks."""
+    from csv_editor.engine.file_lock import DocumentLockManager
+    from csv_editor.engine.recipe import Recipe
+
+    recipe_path = tmp_path / "noop.csvrecipe.json"
+    recipe = Recipe(
+        name="cli_guard",
+        import_config={"delimiter": ";", "encoding": "utf-8", "has_header": True},
+        export_config={"delimiter": ";", "encoding": "utf-8", "include_header": True},
+        steps=[],
+    )
+    recipe.save(recipe_path)
+
+    # 1. Refuse overwriting non-CSV inputs (.xlsx, .ods, .json, .xml) in-place
+    for filename, payload in (
+        ("book.xlsx", b"PK\x03\x04dummy-xlsx"),
+        ("sheet.ods", b"PK\x03\x04dummy-ods"),
+        ("items.json", b'[{"a": "1", "b": "2"}]\n'),
+        ("items.xml", b"<root><row><a>1</a><b>2</b></row></root>\n"),
+    ):
+        src = tmp_path / filename
+        src.write_bytes(payload)
+        rc = cli_main(["run", str(recipe_path), "--input", str(src), "--output", str(src)])
+        err = capsys.readouterr().err
+        assert rc != 0, f"Expected non-zero exit when overwriting {filename}"
+        assert filename in err
+        assert src.read_bytes() == payload
+
+    # Writing a non-CSV input (.json) to a separate .csv output path succeeds
+    json_in = tmp_path / "items.json"
+    csv_out = tmp_path / "items_out.csv"
+    rc_ok = cli_main(["run", str(recipe_path), "--input", str(json_in), "--output", str(csv_out)])
+    assert rc_ok == 0
+    assert csv_out.is_file()
+    assert "a;b" in csv_out.read_text(encoding="utf-8")
+
+    # 2. Refuse writing to an output file locked by another active session
+    in_csv = tmp_path / "in.csv"
+    in_csv.write_text("col1;col2\n1;2\n", encoding="utf-8")
+    locked_out = tmp_path / "locked_target.csv"
+    locked_out.write_text("ORIGINAL_CONTENT\n", encoding="utf-8")
+
+    foreign_mgr = DocumentLockManager()
+    acq = foreign_mgr.acquire(locked_out)
+    assert acq.acquired is True
+    try:
+        rc_locked = cli_main(
+            ["run", str(recipe_path), "--input", str(in_csv), "--output", str(locked_out)]
+        )
+        err_locked = capsys.readouterr().err
+        assert rc_locked != 0
+        assert "locked_target.csv" in err_locked
+        assert locked_out.read_text(encoding="utf-8") == "ORIGINAL_CONTENT\n"
+    finally:
+        foreign_mgr.release()
+
+    # Once the foreign lock is released, CLI run succeeds cleanly
+    rc_unlocked = cli_main(
+        ["run", str(recipe_path), "--input", str(in_csv), "--output", str(locked_out)]
+    )
+    assert rc_unlocked == 0
+    assert "col1;col2" in locked_out.read_text(encoding="utf-8")

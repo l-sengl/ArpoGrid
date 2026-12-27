@@ -45,15 +45,45 @@ TAR_PATH="${DIST_DIR}/${TAR_NAME}"
 
 echo "==> Building ArpoGrid ${APP_VERSION} for Linux (${ARCH})"
 
+INIT_PY="${REPO_ROOT}/src/csv_editor/__init__.py"
+INIT_PY_BACKUP=""
+SMOKE_TMP=""
+_cleanup() {
+    if [[ -n "${INIT_PY_BACKUP}" && -f "${INIT_PY_BACKUP}" ]]; then
+        cp "${INIT_PY_BACKUP}" "${INIT_PY}"
+        rm -f "${INIT_PY_BACKUP}"
+        INIT_PY_BACKUP=""
+    fi
+    if [[ -n "${SMOKE_TMP}" && -d "${SMOKE_TMP}" ]]; then
+        rm -rf "${SMOKE_TMP}"
+        SMOKE_TMP=""
+    fi
+}
+trap _cleanup EXIT
+
 # 1. Ensure PNG icon exists
 if [[ ! -f "${SCRIPT_DIR}/ArpoGrid.png" ]]; then
     echo "==> Generating Linux PNG icon..."
     "${PYTHON_RUN[@]}" "${REPO_ROOT}/packaging/macos/generate_icon.py" --png "${SCRIPT_DIR}/ArpoGrid.png"
 fi
 
-# 2. Build ArpoGrid bundle with PyInstaller
+# 2. Build ArpoGrid bundle with PyInstaller (stamping release version if overridden)
 rm -rf "${BUNDLE_DIR}" "${TAR_PATH}" "${TAR_PATH}.sha256"
+INIT_PY_BACKUP="$(mktemp)"
+cp "${INIT_PY}" "${INIT_PY_BACKUP}"
+"${PYTHON_RUN[@]}" - "${INIT_PY}" "${APP_VERSION}" <<'PY'
+import pathlib, re, sys
+p = pathlib.Path(sys.argv[1])
+ver = sys.argv[2]
+text = p.read_text(encoding="utf-8")
+updated = re.sub(r'(?m)^__version__\s*=\s*"[^"]*"', f'__version__ = "{ver}"', text)
+if updated != text:
+    p.write_text(updated, encoding="utf-8", newline="\n")
+PY
 "${PYINSTALLER_RUN[@]}" --noconfirm --clean "${SCRIPT_DIR}/ArpoGrid.spec"
+cp "${INIT_PY_BACKUP}" "${INIT_PY}"
+rm -f "${INIT_PY_BACKUP}"
+INIT_PY_BACKUP=""
 
 if [[ ! -x "${APP_BIN}" ]]; then
     echo "ERROR: Expected executable not found at ${APP_BIN}" >&2
@@ -76,11 +106,15 @@ echo "    Found bundled locales at: $(dirname "${LOCALES_DE}")"
 
 # 4. Smoke tests (CLI --version, CLI run --help, headless recipe, and offscreen GUI)
 echo "==> Running bundle smoke tests..."
-"${APP_BIN}" --version
+VERSION_OUT="$("${APP_BIN}" --version)"
+if [[ "${VERSION_OUT}" != "ArpoGrid ${APP_VERSION}" ]]; then
+    echo "ERROR: CLI --version mismatch (expected 'ArpoGrid ${APP_VERSION}', got '${VERSION_OUT}')" >&2
+    exit 1
+fi
+echo "    CLI --version smoke test passed: ${VERSION_OUT}"
 "${APP_BIN}" run --help >/dev/null
 
 SMOKE_TMP="$(mktemp -d)"
-trap 'rm -rf "${SMOKE_TMP}"' EXIT
 cat > "${SMOKE_TMP}/in.csv" <<'EOF'
 id;name
 1;alice

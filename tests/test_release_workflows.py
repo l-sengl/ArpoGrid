@@ -120,12 +120,14 @@ def test_multi_os_github_actions_workflows() -> None:
         assert b"\r\n" not in raw, f"{name} must use LF line endings"
         texts[name] = raw.decode("utf-8")
 
-    # Orchestrator triggers on v* tags + workflow_dispatch, fans out to all 3 OS, auto-marks beta
+    # Phase 50f: Beta release orchestrator targets Windows + Linux without macOS job
     orch = texts["release.yml"]
+    assert "./.github/workflows/release-macos.yml" not in orch
+    assert "macos:" not in orch
+    assert "needs: [resolve-meta, windows, linux]" in orch
     for token in (
         '"v*"',
         "workflow_dispatch",
-        "./.github/workflows/release-macos.yml",
         "./.github/workflows/release-windows.yml",
         "./.github/workflows/release-linux.yml",
         "is_prerelease",
@@ -256,3 +258,47 @@ def test_workflows_and_build_scripts_preserve_locked_dev_extra() -> None:
                     f"{rel}:{line_no} uses bare `uv run` without `--extra dev` or `--no-sync`: "
                     f"{line.strip()!r}"
                 )
+
+
+def test_beta_version_consistency_across_pyproject_package_cli_lock_and_packaging(
+    capsys,
+) -> None:
+    """Phase 50e: pyproject.toml, __version__, uv.lock, --version, and build scripts stay synced."""
+    import csv_editor
+    from csv_editor.main import main as cli_main
+
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    uv_lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
+
+    pyproj_version = str(pyproject["project"]["version"])
+    assert re.match(r"^\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?$", pyproj_version), pyproj_version
+    assert csv_editor.__version__ == pyproj_version
+
+    root_pkg = next(
+        (p for p in uv_lock.get("package", []) if p.get("name") == pyproject["project"]["name"]),
+        None,
+    )
+    assert root_pkg is not None
+    assert root_pkg.get("version") == pyproj_version
+
+    rc = cli_main(["--version"])
+    assert rc == 0
+    out = capsys.readouterr().out.strip()
+    assert out == f"ArpoGrid {pyproj_version}"
+
+    # Release orchestrator flags both hyphenated (v0.1.0-beta.1) & PEP-440 (v0.1.0b1) prereleases
+    orch = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "(a|b|rc|alpha|beta|dev)" in orch
+
+    # Windows & Linux packaging scripts stamp __version__ and assert exact CLI --version match
+    win_script = (REPO_ROOT / "packaging" / "windows" / "build_windows.ps1").read_text(
+        encoding="utf-8"
+    )
+    assert 'ArpoGrid $AppVersion' in win_script
+    assert '__version__' in win_script
+
+    linux_script = (REPO_ROOT / "packaging" / "linux" / "build_linux.sh").read_text(
+        encoding="utf-8"
+    )
+    assert 'ArpoGrid ${APP_VERSION}' in linux_script
+    assert '__version__' in linux_script

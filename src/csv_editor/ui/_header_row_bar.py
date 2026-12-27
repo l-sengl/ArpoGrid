@@ -32,7 +32,7 @@ from PySide6.QtWidgets import QHeaderView, QLineEdit, QToolTip, QWidget
 
 from csv_editor.engine.types import excel_col_name
 from csv_editor.i18n import t
-from csv_editor.ui._text_safety import safe_tooltip
+from csv_editor.ui._text_safety import MAX_EDITOR_TEXT_LENGTH, safe_tooltip
 from csv_editor.ui.table_model import VirtualCsvTableModel
 
 if TYPE_CHECKING:
@@ -96,6 +96,7 @@ class _HeaderInlineLineEdit(QLineEdit):
         super().__init__(parent)
         self._finished: bool = False
         self.setFrame(False)
+        self.setMaxLength(MAX_EDITOR_TEXT_LENGTH)
 
     def mark_finished(self) -> None:
         self._finished = True
@@ -251,9 +252,14 @@ class PinnedHeaderRowBar(QWidget):
         font.setBold(True)
         editor.setFont(font)
         if initial_text is None:
-            editor.setText(vmodel.column_name(col_idx))
+            col_name = vmodel.column_name(col_idx)
+            if len(col_name) > MAX_EDITOR_TEXT_LENGTH:
+                editor.setMaxLength(len(col_name) + 1024)
+            editor.setText(col_name)
             editor.selectAll()
         else:
+            if len(initial_text) > MAX_EDITOR_TEXT_LENGTH:
+                editor.setMaxLength(len(initial_text) + 1024)
             editor.setText(initial_text)
             editor.setCursorPosition(len(initial_text))
         editor.commit_requested.connect(self._on_editor_commit)

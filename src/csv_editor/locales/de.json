@@ -94,6 +94,8 @@
     "help_allow_code": "Erlaubt das Ausführen von Python-/Polars-Code-Schritten in der Rezept-Vorlage (nur für vertrauenswürdige Rezepte)",
     "err_recipe_not_found": "Fehler: Rezept-Datei nicht gefunden: {path}",
     "err_input_not_found": "Fehler: Eingabe-CSV nicht gefunden: {path}",
+    "err_non_csv_overwrite": "Fehler: Nicht-CSV-Quelldatei '{path}' darf nicht mit `--output` überschrieben werden. Bitte einen separaten CSV-Ausgabepfad angeben.",
+    "err_output_locked": "Fehler: Zieldatei '{path}' ist derzeit durch eine andere Sitzung gesperrt ({owner} auf {host}{pid_part}). Bitte schließen Sie die Datei dort oder wählen Sie einen anderen Ausgabepfad.",
     "err_code_requires_opt_in": "Sicherheitshinweis: Das Rezept '{path}' enthält ausführbare Python-/Polars-Ausdrücke und wurde NICHT ausgeführt.\n\nEnthaltene Ausdrücke:\n{expressions}\n\nPrüfen Sie den Code sorgfältig und starten Sie bei vertrauenswürdiger Quelle erneut mit `--allow-code`.",
     "done": "Fertig: {path}",
     "err_cancelled": "Abgebrochen durch Benutzer.",
@@ -161,6 +163,8 @@
       "date_format": "Datumsformat umstellen...",
       "collapse_overlong": "Zellen / Überlange Zeilen einkürzen...",
       "merge_newline_row": "Zeilenumbruch reparieren (nächste ungefilterte Zeile anfügen)",
+      "enable_python_code": "Python-/Polars-Code aktivieren (Experimentell)",
+      "enable_python_code_tooltip": "Aktiviert experimentelle Python-/Polars-Ausdrücke für berechnete Spalten",
       "python_calc": "Berechnete Spalten",
       "python_calc_tooltip": "Berechnete Spalten & Python-/Polars-Transformation (Strg+E)",
       "recalculate_formulas": "Formeln neu berechnen",
@@ -291,6 +295,7 @@
     "mode_fx": "fx Formel",
     "mode_py": "py Python",
     "apply_tooltip": "Übernehmen (Enter)",
+    "recalc_btn": "Formeln neu berechnen",
     "calc_column_btn": "Spalte berechnen...",
     "calc_column_tooltip": "Berechnete Spalte / Python-Transformation (Ctrl+E)",
     "placeholder_py": "Python-Spaltenausdruck (z.B. f\"{row['A']}_{row['B']}\" oder Ctrl+E)...",
@@ -457,6 +462,10 @@
     "about": {
       "title": "Über ArpoGrid",
       "msg": "ArpoGrid {version}\n\nHigh-Performance CSV- & Tabellen-Editor für 1M–10M+ Zeilen (Python, PySide6, Polars, PyArrow)."
+    },
+    "formula_recalc_notice": {
+      "title": "Hinweis zur Formel-Neuberechnung",
+      "msg": "ArpoGrid führt kein automatisches Formel-Update durch. Berechne Formeln mit F9 oder über den Button ‚Formeln neu berechnen‘ neu."
     },
     "import_wizard": {
       "title": "CSV-Import-Assistent — {name}",
@@ -813,6 +822,7 @@
       "text_to_cols_trim": "Text in Spalten: Leerzeichen trimmen",
       "date_dialog_target": "Datumsdialog Zielformat:",
       "date_dialog_locale": "Datumsdialog Sprache:",
+      "enable_python_code": "Python-/Polars-Code aktivieren (Experimentell)",
       "config_file": "Konfigurationsdatei: {path}",
       "reset_btn": "Auf Werkseinstellungen zurücksetzen",
       "import_json_btn": "Importieren (.json)...",

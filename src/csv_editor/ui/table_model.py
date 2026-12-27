@@ -155,6 +155,7 @@ class VirtualCsvTableModel(QAbstractTableModel):
 
     snapshot_changed = Signal(object)
     page_fetch_failed = Signal(int, str)
+    formula_cell_entered = Signal(int, int, str)
 
     def __init__(
         self,
@@ -1360,6 +1361,8 @@ class VirtualCsvTableModel(QAbstractTableModel):
                 ],
             )
         self.snapshot_changed.emit(new_snap)
+        if isinstance(raw_value, str) and raw_value.startswith("="):
+            self.formula_cell_entered.emit(edit_row, edit_col, raw_value)
 
     def _apply_recalc_updates_to_cache(
         self,
@@ -1528,6 +1531,8 @@ class VirtualCsvTableModel(QAbstractTableModel):
                 ],
             )
         self.snapshot_changed.emit(new_snap)
+        if isinstance(value, str) and value.startswith("="):
+            self.formula_cell_entered.emit(row, col, value)
         return True
 
     def _store_page(

@@ -94,6 +94,8 @@
     "help_allow_code": "Allow executing Python/Polars code steps in the recipe template (only for trusted recipes)",
     "err_recipe_not_found": "Error: Recipe file not found: {path}",
     "err_input_not_found": "Error: Input CSV not found: {path}",
+    "err_non_csv_overwrite": "Error: Refusing to overwrite non-CSV input file '{path}' via `--output`. Please specify a separate CSV output path.",
+    "err_output_locked": "Error: Target file '{path}' is currently locked by another session ({owner} on {host}{pid_part}). Please close the file there or choose a different output path.",
     "err_code_requires_opt_in": "Security notice: Recipe '{path}' contains executable Python/Polars expressions and was NOT executed.\n\nDetected expressions:\n{expressions}\n\nReview the code carefully and re-run with `--allow-code` if you trust its source.",
     "done": "Done: {path}",
     "err_cancelled": "Cancelled by user.",
@@ -161,6 +163,8 @@
       "date_format": "Change Date Format...",
       "collapse_overlong": "Collapse Cells / Overlong Rows...",
       "merge_newline_row": "Repair Line Break (Append Next Unfiltered Row)",
+      "enable_python_code": "Enable Python/Polars Code (Experimental)",
+      "enable_python_code_tooltip": "Enable experimental Python/Polars expressions for calculated columns",
       "python_calc": "Calculated Columns",
       "python_calc_tooltip": "Calculated Columns & Python/Polars Transformation (Ctrl+E)",
       "recalculate_formulas": "Recalculate Formulas",
@@ -291,6 +295,7 @@
     "mode_fx": "fx Formula",
     "mode_py": "py Python",
     "apply_tooltip": "Apply (Enter)",
+    "recalc_btn": "Recalculate Formulas",
     "calc_column_btn": "Calculate Column...",
     "calc_column_tooltip": "Calculated Column / Python Transformation (Ctrl+E)",
     "placeholder_py": "Python column expression (e.g. f\"{row['A']}_{row['B']}\" or Ctrl+E)...",
@@ -457,6 +462,10 @@
     "about": {
       "title": "About ArpoGrid",
       "msg": "ArpoGrid {version}\n\nHigh-performance CSV & tabular data editor for 1M–10M+ rows (Python, PySide6, Polars, PyArrow)."
+    },
+    "formula_recalc_notice": {
+      "title": "Formula Recalculation Notice",
+      "msg": "ArpoGrid does not automatically recalculate formulas. Recalculate formulas with F9 or via the 'Recalculate Formulas' button."
     },
     "import_wizard": {
       "title": "CSV Import Wizard — {name}",
@@ -813,6 +822,7 @@
       "text_to_cols_trim": "Text to Columns: Trim whitespace",
       "date_dialog_target": "Date Dialog Target Format:",
       "date_dialog_locale": "Date Dialog Language:",
+      "enable_python_code": "Enable Python/Polars Code (Experimental)",
       "config_file": "Configuration file: {path}",
       "reset_btn": "Reset to Factory Defaults",
       "import_json_btn": "Import (.json)...",

@@ -443,6 +443,14 @@ def build_actions_and_menus(window: MainWindow) -> None:
         lambda: window.merge_next_unfiltered_row_at()
     )
 
+    window.action_enable_python_code = QAction(t("menu.actions.enable_python_code"), window)
+    window.action_enable_python_code.setCheckable(True)
+    window.action_enable_python_code.setChecked(False)
+    window.action_enable_python_code.setToolTip(t("menu.actions.enable_python_code_tooltip"))
+    window.action_enable_python_code.toggled.connect(
+        lambda checked: window.set_python_code_expressions_enabled(checked, persist=True)
+    )
+
     window.action_python_calc = QAction(t("menu.actions.python_calc"), window)
     window.action_python_calc.setShortcut(QKeySequence("Ctrl+E"))
     window.action_python_calc.setToolTip(t("menu.actions.python_calc_tooltip"))
@@ -516,8 +524,9 @@ def build_actions_and_menus(window: MainWindow) -> None:
     data_menu.addAction(window.action_collapse_overlong)
     data_menu.addAction(window.action_merge_newline_row)
     data_menu.addSeparator()
-    data_menu.addAction(window.action_python_calc)
     data_menu.addAction(window.action_recalculate_formulas)
+    data_menu.addAction(window.action_enable_python_code)
+    data_menu.addAction(window.action_python_calc)
     data_menu.addAction(window.action_recipe_panel)
 
     view_menu = menu_bar.addMenu(t("menu.view"))
@@ -651,6 +660,7 @@ def build_actions_and_menus(window: MainWindow) -> None:
     window.data_toolbar.setFloatable(False)
     window.data_toolbar.addAction(window.action_deduplicate)
     window.data_toolbar.addAction(window.action_text_to_cols)
+    window.data_toolbar.addAction(window.action_recalculate_formulas)
     window.data_toolbar.addAction(window.action_python_calc)
     window.data_toolbar.addAction(window.action_recipe_panel)
     window.addToolBar(window.data_toolbar)

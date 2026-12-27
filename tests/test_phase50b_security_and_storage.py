@@ -763,3 +763,29 @@ def test_json_integer_overflow_retry_clears_stale_unparsable_overrides(
         # Stale entry from before/during pass 1 must have been cleared on retry
         assert "stale_col" not in overrides
         assert overrides == {snap.columns[0].col_id: {0: "oops"}}
+
+
+@pytest.mark.parametrize("padding_before", [False, True])
+def test_ooxml_sparse_matrix_bomb_over_2mib_without_dimension_blocked(
+    tmp_path: Path, padding_before: bool
+) -> None:
+    """Worksheet XMLs >2 MiB without <dimension> must still be scanned for sparse bombs."""
+    xlsx_path = tmp_path / f"bomb_over_2mb_{padding_before}.xlsx"
+    pad = " " * 2_100_000
+    body = (
+        '<sheetData>'
+        '<row r="1"><c r="A1"><v>1</v></c></row>'
+        '<row r="1048576"><c r="XFD1048576"><v>2</v></c></row>'
+        '</sheetData>'
+    )
+    sheet_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        + (f"<!--{pad}-->{body}" if padding_before else f"{body}<!--{pad}-->")
+        + "</worksheet>"
+    )
+    with zipfile.ZipFile(xlsx_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+
+    with pytest.raises(spreadsheet.SpreadsheetImportError):
+        spreadsheet._validate_zip_spreadsheet_safety(xlsx_path)  # noqa: SLF001

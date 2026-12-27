@@ -3438,7 +3438,7 @@ Aufgabe – Implementiere Teilpaket 39c (UI-, Clipboard-, OOC- & CI/Packaging-H�
 
 ### Phase 50 (Beta-Release-Härtung: Datensicherheit, Datenintegrität, Sandbox-Security & Release-Readiness, ~2–3 Tage)
 
-> **Status:** `offen` *(Teilpakete: 50a `abgeschlossen` · 50b `abgeschlossen` · 50c `offen` · 50d `offen` · 50e `offen` · 50f `offen`)*
+> **Status:** `abgeschlossen` *(Teilpakete: 50a `abgeschlossen` · 50b `abgeschlossen` · 50c `abgeschlossen` · 50d `abgeschlossen` · 50e `abgeschlossen` · 50f `abgeschlossen`)*
 > **Relevante Dateien:**
 > * **50a (Import-/Export-, Datums- & Encoding-Datensicherheit):** `src/csv_editor/engine/dates.py`, `src/csv_editor/engine/_formula_dates.py`, `src/csv_editor/engine/importer.py`, `src/csv_editor/engine/exporter.py`, `src/csv_editor/engine/mojibake.py`, `src/csv_editor/ui/dialogs/mojibake_repair.py`, `src/csv_editor/locales/de.json`, `src/csv_editor/locales/en.json`, `pyproject.toml` *(Dev-Extra `hypothesis` + `uv.lock`)*.
 > * **50b (Storage-, Bootstrap-, Lock-, Sandbox- & Importer-Sicherheit):** `src/csv_editor/engine/_polars_bootstrap.py`, `src/csv_editor/engine/_expression_ops.py`, `src/csv_editor/engine/csv_engine.py`, `src/csv_editor/engine/exporter.py`, `src/csv_editor/engine/temp_store.py`, `src/csv_editor/engine/file_lock.py`, `src/csv_editor/engine/importers/spreadsheet.py`, `src/csv_editor/engine/importers/json_importer.py`.

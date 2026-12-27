@@ -97,16 +97,22 @@ def detect_filtered_stale_state(
     new_overlay: EditOverlay,
     new_formulas: Mapping[str, Mapping[int, str]] | None,
     prev_stale: FilteredStaleState | None,
+    *,
+    recalc_completed: bool = False,
 ) -> FilteredStaleState | None:
     """Compute updated `FilteredStaleState` for a data/structure mutation commit.
 
-    O(1) fast path returning `None` whenever no cell formulas are active or no filter
-    was active on `prev_snap`.
+    O(1) fast path returning `None` whenever no cell formulas are active.
+    Tracks stale columns / structural mutations whenever either:
+    - a filter was active on `prev_snap` (hidden rows were not recalculated), OR
+    - `recalc_completed` is False (bulk/structural op or deferred auto-recalc limit).
     """
     if not has_active_formulas(new_formulas):
         return None
-    if prev_snap is None or not prev_snap.active_filters:
+    if prev_snap is None:
         return None
+    if recalc_completed and not prev_snap.active_filters:
+        return prev_stale if (prev_stale is not None and not prev_stale.is_empty) else None
     if prev_stale is not None and prev_stale.all_dirty:
         return prev_stale
 
@@ -1056,6 +1062,7 @@ def update_stale_map_after_push(
     new_formulas: Mapping[str, Mapping[int, str]] | None,
     prev_stale: FilteredStaleState | None,
     stale_override: tuple[FilteredStaleState | None] | None,
+    recalc_completed: bool = False,
 ) -> None:
     """Update `stale_by_snap` for `new_snap` after an atomic snapshot push."""
     next_stale = (
@@ -1068,6 +1075,7 @@ def update_stale_map_after_push(
             new_overlay=new_overlay,
             new_formulas=new_formulas,
             prev_stale=prev_stale,
+            recalc_completed=recalc_completed,
         )
     )
     if next_stale is not None and not next_stale.is_empty:

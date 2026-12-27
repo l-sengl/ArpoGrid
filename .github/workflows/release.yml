@@ -1,4 +1,4 @@
-name: Release (macOS, Windows, Linux)
+name: Release (Windows, Linux)
 
 on:
   push:
@@ -33,7 +33,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
             VERSION="${TAG#v}"
-            if [[ "${TAG}" == *-* ]]; then
+            if [[ "${VERSION}" == *-* || "${VERSION}" =~ (a|b|rc|alpha|beta|dev)[0-9]*$ ]]; then
               IS_PRE="true"
             else
               IS_PRE="false"
@@ -49,21 +49,6 @@ jobs:
           printf 'release_version=%s\n' "${VERSION}" >> "${GITHUB_OUTPUT}"
           printf 'is_prerelease=%s\n' "${IS_PRE}" >> "${GITHUB_OUTPUT}"
           echo "Resolved release_version='${VERSION}', is_prerelease='${IS_PRE}'"
-
-  macos:
-    name: macOS
-    needs: resolve-meta
-    uses: ./.github/workflows/release-macos.yml
-    with:
-      arch: arm64
-      release_version: ${{ needs.resolve-meta.outputs.release_version }}
-    secrets:
-      APPLE_CERT_P12: ${{ secrets.APPLE_CERT_P12 }}
-      APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
-      APPLE_DEVELOPER_ID: ${{ secrets.APPLE_DEVELOPER_ID }}
-      APPLE_ID: ${{ secrets.APPLE_ID }}
-      APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
 
   windows:
     name: Windows
@@ -81,7 +66,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [resolve-meta, macos, windows, linux]
+    needs: [resolve-meta, windows, linux]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

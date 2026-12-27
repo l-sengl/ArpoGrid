@@ -9,7 +9,7 @@ from __future__ import annotations
 import csv
 import io
 import sys
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -734,6 +734,7 @@ def paste_tsv_block_op(
     progress: ProgressCallback = noop_progress,
     *,
     target_col_indices: Sequence[int] | None = None,
+    header_renames: Mapping[int, str] | None = None,
     formula_errors_out: dict[str, dict[int, str | None]] | None = None,
     recalc_out: list[RecalcResult] | None = None,
 ) -> tuple[TableSnapshot, EditOverlay, dict[str, dict[int, str]], list[RecipeStep]] | None:
@@ -774,7 +775,33 @@ def paste_tsv_block_op(
     else:
         mapped_cols = list(range(start_c, start_c + max_width))
         needed_cols = max(orig_col_count, start_c + max_width)
+    if header_renames:
+        max_hdr_col = max((c for c in header_renames if c >= 0), default=-1)
+        if max_hdr_col + 1 > needed_cols:
+            needed_cols = max_hdr_col + 1
     cols, col_steps = materialize_extra_columns(snapshot, needed_cols)
+    if header_renames:
+        rename_steps: list[RecipeStep] = []
+        for col_idx, raw_name in header_renames.items():
+            if 0 <= col_idx < len(cols):
+                col_obj = cols[col_idx]
+                target_name = str(raw_name)
+                if col_obj.name != target_name:
+                    old_name = col_obj.name
+                    cols[col_idx] = replace(col_obj, name=target_name)
+                    rename_steps.append(
+                        RecipeStep(
+                            kind="rename_column",
+                            params={"col_id": col_obj.col_id, "new_name": target_name},
+                            label=t(
+                                "engine.csv_engine.rename_col_label",
+                                old=old_name,
+                                new=target_name,
+                            ),
+                        )
+                    )
+        if rename_steps:
+            col_steps = [*col_steps, *rename_steps]
 
     progress(5, t("engine.csv_engine.pasting_start", count=len(parsed_rows)))
 
@@ -920,6 +947,8 @@ def insert_rows_op(
     count: int,
     temp_store: TempStore,
     reserve_inserted_row_ids: Callable[[int], np.ndarray],
+    *,
+    force_base_pos: int | None = None,
 ) -> TableSnapshot | None:
     """Insert empty rows at `visual_row` using synthetic row IDs without rewriting IPC files."""
     if count <= 0:
@@ -929,17 +958,25 @@ def insert_rows_op(
     new_ids = reserve_inserted_row_ids(count)
 
     if snapshot.view_row_ids_path is None:
+        base_insert_pos = (
+            max(0, min(force_base_pos, snapshot.total_rows))
+            if force_base_pos is not None
+            else pos
+        )
         new_base_path = insert_into_row_ids(
             snapshot.base_row_ids_path,
             snapshot.total_rows,
-            pos,
+            base_insert_pos,
             new_ids,
             temp_store,
         )
         new_view_path: Path | None = None
     else:
         if is_filtered_unsorted(snapshot):
-            if pos < snapshot.visible_rows:
+            if force_base_pos is not None:
+                base_pos = max(0, min(force_base_pos, snapshot.total_rows))
+                shift_by = count
+            elif pos < snapshot.visible_rows:
                 vis_ids, base_indices = read_row_ids_and_base_indices_slice(
                     snapshot.view_row_ids_path,
                     pos,
@@ -971,7 +1008,11 @@ def insert_rows_op(
                 shift_following_base_by=shift_by,
             )
         else:
-            base_pos = snapshot.total_rows
+            base_pos = (
+                max(0, min(force_base_pos, snapshot.total_rows))
+                if force_base_pos is not None
+                else snapshot.total_rows
+            )
             new_view_path = insert_into_row_ids(
                 snapshot.view_row_ids_path,
                 snapshot.visible_rows,

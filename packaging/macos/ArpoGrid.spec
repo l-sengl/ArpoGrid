@@ -33,7 +33,7 @@ def _read_app_version() -> str:
             return version.strip()
     except OSError:
         pass
-    return "0.1.0"
+    return "0.1.0b1"
 
 
 APP_VERSION = _read_app_version()

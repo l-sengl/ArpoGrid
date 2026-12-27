@@ -67,13 +67,32 @@ if (-not (Test-Path -LiteralPath $IconPath)) {
     Invoke-Py @((Join-Path $RepoRoot "packaging\macos\generate_icon.py"), "--ico", $IconPath)
 }
 
-# 2. Build portable ArpoGrid bundle with PyInstaller
+# 2. Build portable ArpoGrid bundle with PyInstaller (stamping release version if overridden)
 foreach ($p in @($BundleDir, $ZipPath, $ShaPath)) {
     if (Test-Path -LiteralPath $p) {
         Remove-Item -LiteralPath $p -Recurse -Force
     }
 }
-Invoke-PyInstaller @("--noconfirm", "--clean", (Join-Path $ScriptDir "ArpoGrid.spec"))
+$InitPyPath = Join-Path $RepoRoot "src\csv_editor\__init__.py"
+$OrigInitPy = [System.IO.File]::ReadAllBytes($InitPyPath)
+$InitPyStamped = $false
+try {
+    $InitPyText = [System.Text.Encoding]::UTF8.GetString($OrigInitPy)
+    $UpdatedInitPy = [System.Text.RegularExpressions.Regex]::Replace(
+        $InitPyText,
+        '(?m)^__version__\s*=\s*"[^"]*"',
+        "__version__ = `"$AppVersion`""
+    )
+    if ($UpdatedInitPy -ne $InitPyText) {
+        [System.IO.File]::WriteAllText($InitPyPath, $UpdatedInitPy, [System.Text.UTF8Encoding]::new($false))
+        $InitPyStamped = $true
+    }
+    Invoke-PyInstaller @("--noconfirm", "--clean", (Join-Path $ScriptDir "ArpoGrid.spec"))
+} finally {
+    if ($InitPyStamped) {
+        [System.IO.File]::WriteAllBytes($InitPyPath, $OrigInitPy)
+    }
+}
 
 if (-not (Test-Path -LiteralPath $AppExe)) {
     throw "Expected GUI executable not found at $AppExe"
@@ -116,8 +135,8 @@ try {
     [System.IO.File]::WriteAllText($RecipeJson, $RecipeContent, $Utf8NoBom)
 
     $VersionOut = (& $CliExe "--version" | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0 -or -not ($VersionOut -match "^ArpoGrid\s+")) {
-        throw "CLI --version smoke test failed (exit=$LASTEXITCODE, output='$VersionOut')"
+    if ($LASTEXITCODE -ne 0 -or $VersionOut -ne "ArpoGrid $AppVersion") {
+        throw "CLI --version smoke test failed (exit=$LASTEXITCODE, expected='ArpoGrid $AppVersion', output='$VersionOut')"
     }
     Write-Host "    CLI --version smoke test passed: $VersionOut"
 

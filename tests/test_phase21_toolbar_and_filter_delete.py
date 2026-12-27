@@ -110,7 +110,7 @@ def test_toolbar_labels_tooltips_arrow_icons_and_two_row_no_overflow(
                 ext_btn = tb.findChild(QToolButton, "qt_toolbar_ext_button")
                 assert ext_btn is None or not ext_btn.isVisible()
                 for act in tb.actions():
-                    if not act.isSeparator():
+                    if not act.isSeparator() and act.isVisible():
                         w = tb.widgetForAction(act)
                         assert w is not None and w.isVisible()
 

@@ -58,7 +58,7 @@ MAX_SPREADSHEET_CELLS = 50_000_000  # Protects against dense-grid OOM (e.g. A1:X
 _MAX_ODS_EMPTY_ROW_REPEAT = 2_000_000  # Exceeds Calc's 1,048,576 max rows
 _MAX_ODS_EMPTY_COL_REPEAT = 100_000  # Exceeds Calc's 16,384 max columns
 _SHEET_HEAD_SCAN_BYTES = 65_536
-_SHEET_CELL_SCAN_MAX_BYTES = 2 * 1024 * 1024
+_SHEET_STREAM_CHUNK_BYTES = 256 * 1024
 
 _DIMENSION_REF_RE = re.compile(
     rb"<(?:[A-Za-z0-9_]+:)?dimension\b[^>]*\bref=[\"']([A-Za-z]{1,4})(\d+)(?::([A-Za-z]{1,4})(\d+))?[\"']"
@@ -167,20 +167,18 @@ def _validate_ooxml_worksheet_safety(
             )
         return
 
-    if info.file_size <= _SHEET_CELL_SCAN_MAX_BYTES:
-        # Dimension omitted -> bounded scan for extreme sparse coordinates with
-        # early exit and memoized column-letter parsing.
-        if info.file_size <= _SHEET_HEAD_SCAN_BYTES:
-            data = head
-        else:
-            with zf.open(info, "r") as member:
-                data = member.read(_SHEET_CELL_SCAN_MAX_BYTES)
-        min_c = 1 << 30
-        max_c = -1
-        min_r = 1 << 30
-        max_r = -1
-        col_cache: dict[bytes, int] = {}
-        for cm in _CELL_REF_RE.finditer(data):
+    # Dimension omitted in head -> stream-scan the worksheet XML in bounded chunks with
+    # small overlap so sparse-matrix bombs (e.g. A1 + XFD1048576) cannot bypass validation
+    # by padding the XML past 2 MiB with comments or whitespace.
+    min_c = 1 << 30
+    max_c = -1
+    min_r = 1 << 30
+    max_r = -1
+    col_cache: dict[bytes, int] = {}
+
+    def _scan_cell_refs(buf: bytes) -> None:
+        nonlocal min_c, max_c, min_r, max_r
+        for cm in _CELL_REF_RE.finditer(buf):
             col_raw = cm.group(1)
             ci = col_cache.get(col_raw)
             if ci is None:
@@ -204,6 +202,22 @@ def _validate_ooxml_worksheet_safety(
                 raise SpreadsheetImportError(
                     t("engine.importer.spreadsheet_unreadable", name=file_name)
                 )
+
+    if info.file_size <= _SHEET_HEAD_SCAN_BYTES:
+        _scan_cell_refs(head)
+        return
+
+    chunk_size = _SHEET_STREAM_CHUNK_BYTES
+    overlap_bytes = 64
+    tail = b""
+    with zf.open(info, "r") as member:
+        while True:
+            chunk = member.read(chunk_size)
+            if not chunk:
+                break
+            buf = tail + chunk
+            _scan_cell_refs(buf)
+            tail = buf[-overlap_bytes:] if len(buf) > overlap_bytes else buf
 
 
 def _parse_ods_repeat(

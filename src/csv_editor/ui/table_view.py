@@ -15,12 +15,14 @@ from typing import Any
 
 import shiboken6
 from PySide6.QtCore import (
+    QAbstractItemModel,
     QEvent,
     QItemSelection,
     QItemSelectionModel,
     QItemSelectionRange,
     QModelIndex,
     QObject,
+    QPersistentModelIndex,
     QPoint,
     QRect,
     QSize,
@@ -73,6 +75,7 @@ from csv_editor.ui._header_row_bar import (
     HeaderRowCornerBadge,
     PinnedHeaderRowBar,
 )
+from csv_editor.ui._text_safety import MAX_EDITOR_TEXT_LENGTH
 from csv_editor.ui.table_model import VirtualCsvTableModel
 
 # Windows-safe CSV field size limit (C long is 32-bit on 64-bit Windows).
@@ -185,16 +188,62 @@ class _SpreadsheetItemDelegate(QStyledItemDelegate):
     def __init__(self, table_view: SpreadsheetTableView) -> None:
         super().__init__(table_view)
         self._table_view = table_view
+        self._active_editor: QWidget | None = None
+
+    @property
+    def active_editor(self) -> QWidget | None:
+        if self._active_editor is not None and shiboken6.isValid(self._active_editor):
+            return self._active_editor
+        self._active_editor = None
+        return None
 
     def createEditor(
         self,
         parent: QWidget,
         option: QStyleOptionViewItem,
-        index: QModelIndex,
+        index: QModelIndex | QPersistentModelIndex,
     ) -> QWidget:
         editor = super().createEditor(parent, option, index)
+        if isinstance(editor, QLineEdit):
+            editor.setMaxLength(MAX_EDITOR_TEXT_LENGTH)
         editor.installEventFilter(self)
+        self._active_editor = editor
         return editor
+
+    def setEditorData(
+        self, editor: QWidget, index: QModelIndex | QPersistentModelIndex
+    ) -> None:
+        if isinstance(editor, QLineEdit):
+            raw_val = index.data(Qt.ItemDataRole.EditRole)
+            text = "" if raw_val is None else str(raw_val)
+            if len(text) > MAX_EDITOR_TEXT_LENGTH:
+                # Guard against silent truncation on extreme >2M-char cells
+                editor.setReadOnly(True)
+                editor.setProperty("_oversized_readonly", True)
+                editor.setText(text[:MAX_EDITOR_TEXT_LENGTH])
+                return
+            editor.setReadOnly(False)
+            editor.setProperty("_oversized_readonly", False)
+            editor.setText(text)
+            return
+        super().setEditorData(editor, index)
+
+    def setModelData(
+        self,
+        editor: QWidget,
+        model: QAbstractItemModel,
+        index: QModelIndex | QPersistentModelIndex,
+    ) -> None:
+        if isinstance(editor, QLineEdit) and bool(editor.property("_oversized_readonly")):
+            return
+        super().setModelData(editor, model, index)
+
+    def destroyEditor(
+        self, editor: QWidget, index: QModelIndex | QPersistentModelIndex
+    ) -> None:
+        if self._active_editor is editor:
+            self._active_editor = None
+        super().destroyEditor(editor, index)
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:
         if event.type() == QEvent.Type.KeyPress and isinstance(event, QKeyEvent):
@@ -881,6 +930,24 @@ class SpreadsheetTableView(QTableView):
             self._header_row_bar.commit_edit("stay")
         if self._frozen_header_row_bar.is_editing:
             self._frozen_header_row_bar.commit_edit("stay")
+
+    def commit_active_editor(self) -> bool:
+        """Commit any open inline header or cell editor before saving or closing."""
+        committed = False
+        if self._header_row_bar.is_editing or self._frozen_header_row_bar.is_editing:
+            self._commit_active_header_editors()
+            committed = True
+        for view, delegate in (
+            (self, self._delegate),
+            (self._frozen_view, self._frozen_delegate),
+        ):
+            if view.state() == QAbstractItemView.State.EditingState:
+                ed = delegate.active_editor
+                if ed is not None:
+                    delegate.commitData.emit(ed)
+                    delegate.closeEditor.emit(ed, QStyledItemDelegate.EndEditHint.NoHint)
+                    committed = True
+        return committed
 
     def _ensure_header_col_visible(self, col_idx: int) -> None:
         model = self.model()
@@ -2360,6 +2427,15 @@ class SpreadsheetTableView(QTableView):
             event.accept()
             return True
 
+        # Intercept data-grid row/fill shortcuts so header focus never mutates data cells
+        if has_ctrl and not has_alt:
+            if key in (Qt.Key.Key_Minus, Qt.Key.Key_Plus, Qt.Key.Key_Equal):
+                event.accept()
+                return True
+            if not has_shift and key in (Qt.Key.Key_D, Qt.Key.Key_R):
+                event.accept()
+                return True
+
         # Direct typing starts inline header edit prefilled with typed character(s)
         txt = event.text()
         if (
@@ -2704,6 +2780,8 @@ class SpreadsheetTableView(QTableView):
         ranges = [r for r in sel_model.selection() if r.isValid() and not r.isEmpty()]
         if ranges:
             return ranges
+        if self.is_header_focused():
+            return []
         cur = self.currentIndex()
         if cur.isValid():
             return [QItemSelectionRange(cur, cur)]
@@ -3132,22 +3210,17 @@ class SpreadsheetTableView(QTableView):
         snap = model.snapshot
         if self.is_header_focused():
             csv.field_size_limit(min(sys.maxsize, 2_147_483_647))
-            parsed_rows = list(csv.reader(io.StringIO(tsv_text, newline=""), delimiter="\t"))
+            clean_tsv = tsv_text.replace("\x00", "\ufffd") if "\x00" in tsv_text else tsv_text
+            parsed_rows = [
+                row if row else [""]
+                for row in csv.reader(io.StringIO(clean_tsv, newline=""), delimiter="\t")
+            ]
             if not parsed_rows:
                 return False
             start_col = self._header_focus_col
             visible_cols = [
                 c for c in range(start_col, len(snap.columns)) if not self.isColumnHidden(c)
             ]
-            renames: dict[int, str] = {}
-            for offset, val in enumerate(parsed_rows[0]):
-                if offset < len(visible_cols):
-                    renames[visible_cols[offset]] = val
-            if renames and model.rename_columns(renames):
-                self._has_header_mode = True
-                self._update_header_bars()
-                self.header_renamed.emit()
-                self.header_cell_changed.emit(self._header_focus_col)
             if len(parsed_rows) > 1:
                 data_buf = io.StringIO(newline="")
                 writer = csv.writer(
@@ -3160,17 +3233,33 @@ class SpreadsheetTableView(QTableView):
                 writer.writerows(parsed_rows[1:])
                 data_tsv = data_buf.getvalue()
                 if data_tsv:
-                    cur_snap = model.snapshot
-                    vis_targets = (
-                        [
-                            c
-                            for c in range(start_col, len(cur_snap.columns))
-                            if not self.isColumnHidden(c)
-                        ]
-                        if cur_snap is not None
-                        else []
+                    hdr_cols = list(visible_cols)
+                    if len(hdr_cols) < len(parsed_rows[0]):
+                        next_c = max(
+                            len(snap.columns),
+                            (hdr_cols[-1] + 1) if hdr_cols else start_col,
+                        )
+                        while len(hdr_cols) < len(parsed_rows[0]):
+                            hdr_cols.append(next_c)
+                            next_c += 1
+                    renames = {
+                        hdr_cols[offset]: val for offset, val in enumerate(parsed_rows[0])
+                    }
+                    had_header_change = any(
+                        c >= len(snap.columns) or snap.columns[c].name != v
+                        for c, v in renames.items()
                     )
+                    vis_targets = visible_cols
                     est_cells = data_tsv.count("\t") + data_tsv.count("\n") + 1
+
+                    def _after_header_paste() -> None:
+                        if had_header_change:
+                            self._has_header_mode = True
+                            self._update_header_bars()
+                            self.header_renamed.emit()
+                            if self._header_focus_col >= 0:
+                                self.header_cell_changed.emit(self._header_focus_col)
+
                     self._execute_engine_op(
                         title=t("table.paste_tsv_title"),
                         message=t("table.paste_tsv_msg"),
@@ -3182,8 +3271,21 @@ class SpreadsheetTableView(QTableView):
                             cancel=cancel,
                             progress=progress,
                             target_col_indices=vis_targets if self._hidden_columns else None,
+                            header_renames=renames if had_header_change else None,
                         ),
+                        on_applied=_after_header_paste,
                     )
+                    return True
+
+            renames = {}
+            for offset, val in enumerate(parsed_rows[0]):
+                if offset < len(visible_cols):
+                    renames[visible_cols[offset]] = val
+            if renames and model.rename_columns(renames):
+                self._has_header_mode = True
+                self._update_header_bars()
+                self.header_renamed.emit()
+                self.header_cell_changed.emit(self._header_focus_col)
             return True
 
         cur = self.currentIndex()
@@ -3647,8 +3749,7 @@ class SpreadsheetTableView(QTableView):
             text=col_ref.name,
         )
         if ok and new_name.strip():
-            snap = engine.rename_column(col_ref.col_id, new_name.strip())
-            self._apply_snapshot_to_model(snap)
+            self.commit_header_rename(col_idx, new_name.strip())
 
     def insert_column_interactive(self, at_idx: int) -> None:
         if self._is_read_only():
@@ -3810,6 +3911,7 @@ class SpreadsheetTableView(QTableView):
             return False
 
         def _after_apply() -> None:
+            self._has_header_mode = False
             self._update_header_bars()
             self.header_renamed.emit()
 
