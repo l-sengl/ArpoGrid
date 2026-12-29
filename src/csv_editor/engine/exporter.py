@@ -867,7 +867,7 @@ def read_columns_for_physical_ids(
     # Detect contiguous fast path (strictly consecutive physical IDs, none inserted)
     first_id = physical_row_ids[0]
     is_contiguous = (
-        first_id < INSERTED_ROW_BIT
+        0 <= first_id < INSERTED_ROW_BIT
         and physical_row_ids[-1] == first_id + n_rows - 1
         and physical_row_ids[-1] < INSERTED_ROW_BIT
     )
@@ -946,7 +946,7 @@ def read_columns_for_physical_ids(
         # General path: group output positions by batch_idx
         batch_groups: dict[int, tuple[list[int], list[int]]] = {}
         for out_pos, pid in enumerate(physical_row_ids):
-            if pid >= INSERTED_ROW_BIT:
+            if pid < 0 or pid >= INSERTED_ROW_BIT:
                 continue
             b_idx = pid // BATCH_SIZE
             b_off = pid % BATCH_SIZE
@@ -1138,6 +1138,53 @@ def _format_encoding_error(exc: UnicodeEncodeError, target_encoding: str) -> Exp
     return ExportEncodingError(exc, msg)
 
 
+def _validate_csv_export_dialect(cfg: CsvExportConfig) -> None:
+    """Strictly validate CSV export delimiter and quote_char before writing any bytes."""
+    if (
+        not isinstance(cfg.delimiter, str)
+        or len(cfg.delimiter) != 1
+        or cfg.delimiter in ("\r", "\n")
+    ):
+        raise ValueError(
+            f"Export delimiter must be a single character (not CR/LF), got {cfg.delimiter!r}"
+        )
+    if cfg.quote_char is not None and (
+        not isinstance(cfg.quote_char, str)
+        or len(cfg.quote_char) > 1
+        or cfg.quote_char in ("\r", "\n")
+    ):
+        raise ValueError(
+            "Export quote_char must be None or at most 1 character (not CR/LF), "
+            f"got {cfg.quote_char!r}"
+        )
+    if cfg.quote_char and cfg.quote_char == cfg.delimiter:
+        raise ValueError(
+            f"Export quote_char {cfg.quote_char!r} must differ from delimiter {cfg.delimiter!r}"
+        )
+
+
+def _make_csv_writer(fh: Any, cfg: CsvExportConfig) -> Any:
+    """Create a `csv.writer` safely handling quoted and unquoted (`quote_char=''|None`) modes."""
+    if cfg.quote_char:
+        return csv.writer(
+            fh,
+            delimiter=cfg.delimiter,
+            quotechar=cfg.quote_char,
+            quoting=csv.QUOTE_MINIMAL,
+            lineterminator=cfg.line_terminator,
+        )
+    # Parity with importer QUOTE_NONE (no backslash escaping on paths;
+    # quotechar=None so literal '"' in text like '24" Monitor' exports cleanly)
+    return csv.writer(
+        fh,
+        delimiter=cfg.delimiter,
+        quotechar=None,
+        quoting=csv.QUOTE_NONE,
+        escapechar=None,
+        lineterminator=cfg.line_terminator,
+    )
+
+
 def _can_use_polars_csv_fast_path(cfg: CsvExportConfig, num_cols: int) -> bool:
     """Return True when Polars Rust `write_csv()` can serialize batches with exact parity."""
     return (
@@ -1145,8 +1192,11 @@ def _can_use_polars_csv_fast_path(cfg: CsvExportConfig, num_cols: int) -> bool:
         and cfg.quote_char is not None
         and len(cfg.quote_char) == 1
         and cfg.quote_char.isascii()
+        and cfg.quote_char not in ("\r", "\n")
         and len(cfg.delimiter) == 1
         and cfg.delimiter.isascii()
+        and cfg.delimiter not in ("\r", "\n")
+        and cfg.delimiter != cfg.quote_char
         and cfg.line_terminator in ("\r\n", "\n", "\r")
     )
 
@@ -1609,6 +1659,7 @@ def export_snapshot_to_csv(
     """Stream `snapshot` to a CSV file in `batch_size`-row blocks with bounded memory."""
     if batch_size <= 0:
         raise ValueError(f"batch_size must be > 0, got {batch_size}")
+    _validate_csv_export_dialect(cfg)
 
     raw_out_path = Path(cfg.path)
     # Resolve symlinks so `.part` is created on the target filesystem and symlinks are preserved
@@ -1684,13 +1735,7 @@ def export_snapshot_to_csv(
 
                     if cfg.include_header:
                         hdr_buf = io.StringIO()
-                        hdr_writer = csv.writer(
-                            hdr_buf,
-                            delimiter=cfg.delimiter,
-                            quotechar=cfg.quote_char,
-                            quoting=csv.QUOTE_MINIMAL,
-                            lineterminator=cfg.line_terminator,
-                        )
+                        hdr_writer = _make_csv_writer(hdr_buf, cfg)
                         hdr_writer.writerow(
                             [
                                 _format_csv_cell(col.name, sanitize_formulas=sanitize)
@@ -1819,25 +1864,7 @@ def export_snapshot_to_csv(
                     newline="",
                     buffering=_CSV_WRITE_BUFFER_BYTES,
                 ) as fh:
-                    if cfg.quote_char:
-                        writer = csv.writer(
-                            fh,
-                            delimiter=cfg.delimiter,
-                            quotechar=cfg.quote_char,
-                            quoting=csv.QUOTE_MINIMAL,
-                            lineterminator=cfg.line_terminator,
-                        )
-                    else:
-                        # Parity with importer QUOTE_NONE (no backslash escaping on paths;
-                        # quotechar=None so literal '"' in text like '24" Monitor' exports cleanly)
-                        writer = csv.writer(
-                            fh,
-                            delimiter=cfg.delimiter,
-                            quotechar=None,
-                            quoting=csv.QUOTE_NONE,
-                            escapechar=None,
-                            lineterminator=cfg.line_terminator,
-                        )
+                    writer = _make_csv_writer(fh, cfg)
 
                     if cfg.include_header:
                         writer.writerow(

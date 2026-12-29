@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QTimer, Signal
-from PySide6.QtGui import QShowEvent
+from PySide6.QtGui import QCloseEvent, QShowEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QSpinBox,
     QTableWidget,
@@ -45,11 +46,12 @@ from csv_editor.engine.types import (
 )
 from csv_editor.engine.user_config import UserConfig, load_user_config, save_user_config
 from csv_editor.i18n import t
-from csv_editor.ui._text_safety import escape_html
+from csv_editor.ui._text_safety import escape_html, safe_plain_dialog_text
 from csv_editor.ui.dialogs._widgets import (
     LazyPopupComboBox,
     get_delimiter_presets,
     get_import_date_target_formats,
+    is_valid_text_encoding,
 )
 from csv_editor.ui.dialogs.jagged_repair_dialog import JaggedRepairDialog
 
@@ -280,6 +282,7 @@ class ImportWizardDialog(QDialog):
         root.addLayout(options_row)
 
         self.warning_label = QLabel("", self)
+        self.warning_label.setTextFormat(Qt.TextFormat.PlainText)
         self.warning_label.setStyleSheet(
             "QLabel { color: #8a4b00; background: #fff3cd; padding: 6px; border-radius: 4px; }"
         )
@@ -731,16 +734,70 @@ class ImportWizardDialog(QDialog):
         """Return the Weg 2 `JaggedRepairConfig` if chosen via Advanced Import, else None."""
         return self._repair_config
 
+    def _validate_csv_controls(self) -> bool:
+        if not self._is_csv:
+            return True
+        delim_data = self.delimiter_combo.currentData()
+        if delim_data == "__custom__":
+            delimiter = self.custom_delimiter_edit.text()
+            if len(delimiter) != 1 or delimiter in ("\r", "\n"):
+                QMessageBox.warning(
+                    self,
+                    t("common.invalid_delimiter_title"),
+                    t("common.invalid_delimiter_msg"),
+                )
+                return False
+        else:
+            delimiter = str(delim_data)
+
+        quote_char = self.quote_combo.currentData()
+        if isinstance(quote_char, str) and quote_char and quote_char == delimiter:
+            QMessageBox.warning(
+                self,
+                t("common.invalid_delimiter_title"),
+                t("common.delimiter_equals_quote_msg"),
+            )
+            return False
+
+        enc = self.encoding_combo.currentText().strip() or "utf-8"
+        if not is_valid_text_encoding(enc):
+            QMessageBox.warning(
+                self,
+                t("dialogs.settings.invalid_encoding_title"),
+                safe_plain_dialog_text(t("dialogs.settings.invalid_encoding_msg", encoding=enc)),
+            )
+            return False
+        return True
+
+    def accept(self) -> None:
+        if self._repair_config is None and not self._validate_csv_controls():
+            return
+        self._preview_timer.stop()
+        super().accept()
+
+    def done(self, result: int) -> None:
+        self._preview_timer.stop()
+        super().done(result)
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        self._preview_timer.stop()
+        super().closeEvent(event)
+
     def open_advanced_repair_dialog(self) -> bool:
         """Open Weg 2 'Erweitertes Einlesen (Struktur-Reparatur)' prefilled with current dialect."""
+        if not self._validate_csv_controls():
+            return False
         dlg = JaggedRepairDialog(
             self.get_config(),
             parent=self,
             initial_repair_cfg=self._repair_config,
         )
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return False
-        self._repair_config = dlg.get_repair_config()
+        try:
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return False
+            self._repair_config = dlg.get_repair_config()
+        finally:
+            dlg.deleteLater()
         self.accept()
         return True
 
@@ -800,7 +857,14 @@ class ImportWizardDialog(QDialog):
             ),
             json_array_path=(
                 self._current_json_path()
-                if self._is_json and self.json_path_combo.count() > 0
+                if (
+                    self._is_json
+                    and self.json_path_combo.isEnabled()
+                    and (
+                        self.json_path_combo.count() > 0
+                        or bool(self.json_path_combo.currentText().strip())
+                    )
+                )
                 else None
             ),
             json_flatten=self.json_flatten_check.isChecked(),
@@ -814,6 +878,12 @@ class ImportWizardDialog(QDialog):
         """Re-sniff the cached 256 KB prefix with current overrides and update the preview table."""
         self._preview_timer.stop()
         cfg = self.get_config()
+        if self._is_csv and not is_valid_text_encoding(cfg.encoding):
+            self.warning_label.setText(
+                t("dialogs.settings.invalid_encoding_msg", encoding=cfg.encoding)
+            )
+            self.warning_label.setVisible(True)
+            return
         result = self._engine.sniff(
             self._file_path, override=cfg, raw_sample=self._cached_raw_sample
         )

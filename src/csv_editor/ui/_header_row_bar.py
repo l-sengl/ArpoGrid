@@ -101,9 +101,24 @@ class _HeaderInlineLineEdit(QLineEdit):
     def mark_finished(self) -> None:
         self._finished = True
 
+    def focusNextPrevChild(self, next: bool) -> bool:  # noqa: A002, N802
+        # Tab/Shift+Tab navigate between header cells, never through the widget focus chain.
+        return False
+
+    def event(self, event: QEvent) -> bool:
+        # QWidget::event() consumes Tab/Backtab for focus-chain traversal before
+        # keyPressEvent() is reached; route them to our header navigation instead.
+        if event.type() == QEvent.Type.KeyPress and isinstance(event, QKeyEvent):
+            if event.key() in (Qt.Key.Key_Tab, Qt.Key.Key_Backtab):
+                self.keyPressEvent(event)
+                return True
+        return super().event(event)
+
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
         key = event.key()
         mods = event.modifiers()
+        if key == Qt.Key.Key_Tab and (mods & Qt.KeyboardModifier.ShiftModifier):
+            key = Qt.Key.Key_Backtab
         if key == Qt.Key.Key_Escape:
             if not self._finished:
                 self._finished = True

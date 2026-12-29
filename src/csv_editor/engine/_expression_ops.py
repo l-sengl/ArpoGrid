@@ -15,6 +15,7 @@ No PySide6 / Qt imports are permitted in this module.
 from __future__ import annotations
 
 import ast
+import copy
 import datetime
 import math
 import re
@@ -35,6 +36,7 @@ from csv_editor.engine._arrow_utils import (
     build_pid_membership,
     infer_arrow_type_from_sample,
     iter_row_id_chunks,
+    to_sidecar_arrow_type,
 )
 from csv_editor.engine._calc_compiler import CompiledFormula, FormulaCompiler
 from csv_editor.engine._formula_agg import (
@@ -83,6 +85,190 @@ from csv_editor.i18n import t
 _CALC_ERROR_LIST: tuple[str, ...] = tuple(sorted(CALC_ERROR_CODES))
 _INT_SAFE_LIMIT: float = float(1 << 53)
 
+MAX_SAFE_FACTORIAL: int = 1_000
+MAX_SAFE_COMB_N: int = 10_000
+MAX_SAFE_POW_EXP: int = 10_000
+MAX_SAFE_POW_BITS: int = 65_536
+MAX_SAFE_LSHIFT: int = 1_024
+MAX_SAFE_FORMAT_WIDTH: int = 1_000
+MAX_SAFE_REGEX_LEN: int = 1_024
+MAX_SAFE_REGEX_QUANTIFIER: int = 1_000
+MAX_SAFE_POLARS_PAD_WIDTH: int = 1_000
+
+
+def _safe_pow(base: Any, exp: Any, mod: Any = None) -> Any:
+    """Bounded exponentiation preventing arbitrary-precision CPU/RAM DoS."""
+    if mod is not None:
+        return pow(base, exp, mod)
+    if (
+        isinstance(base, int)
+        and not isinstance(base, bool)
+        and isinstance(exp, int)
+        and not isinstance(exp, bool)
+        and exp > 0
+        and abs(base) > 1
+    ):
+        if exp > MAX_SAFE_POW_EXP or base.bit_length() * exp > MAX_SAFE_POW_BITS:
+            raise ValueError("Exponent exceeds safe limit")
+    return base**exp
+
+
+def _safe_lshift(left: Any, right: Any) -> Any:
+    """Bounded left-shift preventing bignum RAM DoS."""
+    if (
+        isinstance(left, int)
+        and not isinstance(left, bool)
+        and isinstance(right, int)
+        and not isinstance(right, bool)
+    ):
+        if right > MAX_SAFE_LSHIFT or (
+            right > 0 and left != 0 and left.bit_length() + right > MAX_SAFE_POW_BITS
+        ):
+            raise ValueError("Shift count exceeds safe limit")
+    return left << right
+
+
+def _safe_factorial(n: Any) -> int:
+    if isinstance(n, bool) or not isinstance(n, int) or n < 0 or n > MAX_SAFE_FACTORIAL:
+        raise ValueError(f"factorial argument must be an int in 0..{MAX_SAFE_FACTORIAL}")
+    return math.factorial(n)
+
+
+def _safe_comb(n: Any, k: Any) -> int:
+    if isinstance(n, int) and n > MAX_SAFE_COMB_N:
+        raise ValueError(f"comb argument exceeds safe limit {MAX_SAFE_COMB_N}")
+    return math.comb(n, k)
+
+
+def _safe_perm(n: Any, k: Any = None) -> int:
+    if isinstance(n, int) and n > MAX_SAFE_FACTORIAL:
+        raise ValueError(f"perm argument exceeds safe limit {MAX_SAFE_FACTORIAL}")
+    return math.perm(n) if k is None else math.perm(n, k)
+
+
+def _parse_brace_quantifier(pattern: str, pos: int) -> tuple[int, bool, bool] | None:
+    """Parse `{m}`, `{m,}`, `{m,n}` at `pos` -> `(end_pos, is_variable, exceeds_max)`."""
+    n = len(pattern)
+    j = pos + 1
+    m_start = j
+    while j < n and pattern[j].isdigit():
+        j += 1
+    if j == m_start or j >= n:
+        return None
+    m_val = int(pattern[m_start:j])
+    if pattern[j] == "}":
+        return j + 1, False, m_val > MAX_SAFE_REGEX_QUANTIFIER
+    if pattern[j] != ",":
+        return None
+    j += 1
+    n_start = j
+    while j < n and pattern[j].isdigit():
+        j += 1
+    if j >= n or pattern[j] != "}":
+        return None
+    if j == n_start:
+        return j + 1, True, m_val > MAX_SAFE_REGEX_QUANTIFIER
+    n_val = int(pattern[n_start:j])
+    return (
+        j + 1,
+        n_val != m_val,
+        (m_val > MAX_SAFE_REGEX_QUANTIFIER or n_val > MAX_SAFE_REGEX_QUANTIFIER),
+    )
+
+
+def _validate_safe_regex_pattern(pattern: Any) -> str:
+    """Reject ReDoS-prone nested variable quantifiers and oversized regex patterns."""
+    if not isinstance(pattern, str):
+        raise TypeError("Regex pattern must be a string")
+    if len(pattern) > MAX_SAFE_REGEX_LEN:
+        raise ValueError(f"Regex pattern length exceeds safe limit ({MAX_SAFE_REGEX_LEN})")
+
+    # group_stack tracks whether each open `(...)` contains a variable/unbounded quantifier
+    group_stack: list[bool] = [False]
+    in_charclass = False
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if in_charclass:
+            if ch == "]":
+                in_charclass = False
+            i += 1
+            continue
+        if ch == "[":
+            in_charclass = True
+            i += 1
+            if i < n and pattern[i] == "^":
+                i += 1
+            if i < n and pattern[i] == "]":
+                i += 1
+            continue
+        if ch == "(":
+            group_stack.append(False)
+            # Non-capturing / lookaround prefix `(?` is group syntax, not a `?` quantifier
+            if i + 1 < n and pattern[i + 1] == "?":
+                i += 2
+                continue
+            i += 1
+            continue
+        if ch == ")":
+            inner_var = group_stack.pop() if len(group_stack) > 1 else False
+            i += 1
+            outer_repeat = False
+            outer_var = False
+            if i < n and pattern[i] in ("*", "+"):
+                outer_repeat = True
+                outer_var = True
+                i += 1
+            elif i < n and pattern[i] == "{":
+                parsed_q = _parse_brace_quantifier(pattern, i)
+                if parsed_q is not None:
+                    q_end, is_var, too_big = parsed_q
+                    if too_big:
+                        raise ValueError("Regex quantifier exceeds safe limit")
+                    inner_q = pattern[i + 1 : q_end - 1]
+                    if "," in inner_q:
+                        lo_s, hi_s = inner_q.split(",", 1)
+                        lo_v = int(lo_s) if lo_s.isdigit() else 0
+                        hi_v = int(hi_s) if hi_s.isdigit() else 2
+                        outer_repeat = is_var or hi_v > 1 or lo_v > 1
+                    else:
+                        outer_repeat = is_var or (inner_q.isdigit() and int(inner_q) > 1)
+                    outer_var = is_var
+                    i = q_end
+            if inner_var and outer_repeat:
+                raise ValueError("Nested regex quantifiers are blocked to prevent backtracking DoS")
+            if inner_var or outer_var:
+                group_stack[-1] = True
+            continue
+        if ch in ("*", "+", "?"):
+            group_stack[-1] = True
+            i += 1
+            continue
+        if ch == "{":
+            parsed_q = _parse_brace_quantifier(pattern, i)
+            if parsed_q is not None:
+                q_end, is_var, too_big = parsed_q
+                if too_big:
+                    raise ValueError("Regex quantifier exceeds safe limit")
+                if is_var:
+                    group_stack[-1] = True
+                i = q_end
+                continue
+        i += 1
+    return pattern
+
+
+def _make_safe_re_fn(fn: Callable[..., Any]) -> Callable[..., Any]:
+    def _wrapped(pattern: Any, *args: Any, **kwargs: Any) -> Any:
+        _validate_safe_regex_pattern(pattern)
+        return fn(pattern, *args, **kwargs)
+
+    return _wrapped
+
 
 def normalize_scalar(val: Any) -> Any:
     """Normalize integer-valued finite floats (within IEEE-754 safe range) to Python `int`."""
@@ -126,7 +312,7 @@ SAFE_PYTHON_BUILTINS: Mapping[str, Any] = MappingProxyType(
         "max": max,
         "min": min,
         "ord": ord,
-        "pow": pow,
+        "pow": _safe_pow,
         "range": range,
         "repr": repr,
         "reversed": reversed,
@@ -362,13 +548,13 @@ SAFE_MATH_NAMESPACE = FrozenNamespace(
     "math",
     {
         "ceil": math.ceil,
-        "comb": math.comb,
+        "comb": _safe_comb,
         "copysign": math.copysign,
         "degrees": math.degrees,
         "e": math.e,
         "exp": math.exp,
         "fabs": math.fabs,
-        "factorial": math.factorial,
+        "factorial": _safe_factorial,
         "floor": math.floor,
         "fmod": math.fmod,
         "fsum": math.fsum,
@@ -386,7 +572,7 @@ SAFE_MATH_NAMESPACE = FrozenNamespace(
         "log2": math.log2,
         "modf": math.modf,
         "nan": math.nan,
-        "perm": math.perm,
+        "perm": _safe_perm,
         "pi": math.pi,
         "pow": math.pow,
         "prod": math.prod,
@@ -408,13 +594,13 @@ SAFE_MATH_NAMESPACE = FrozenNamespace(
 SAFE_RE_NAMESPACE = FrozenNamespace(
     "re",
     {
-        "match": re.match,
-        "fullmatch": re.fullmatch,
-        "search": re.search,
-        "sub": re.sub,
-        "subn": re.subn,
-        "split": re.split,
-        "findall": re.findall,
+        "match": _make_safe_re_fn(re.match),
+        "fullmatch": _make_safe_re_fn(re.fullmatch),
+        "search": _make_safe_re_fn(re.search),
+        "sub": _make_safe_re_fn(re.sub),
+        "subn": _make_safe_re_fn(re.subn),
+        "split": _make_safe_re_fn(re.split),
+        "findall": _make_safe_re_fn(re.findall),
         "escape": re.escape,
         "IGNORECASE": int(re.IGNORECASE),
         "I": int(re.I),
@@ -454,7 +640,6 @@ _SAFE_POLARS_BASE_MEMBERS: Mapping[str, Any] = MappingProxyType(
         "mean_horizontal": pl.mean_horizontal,
         "any_horizontal": pl.any_horizontal,
         "all_horizontal": pl.all_horizontal,
-        "cum_sum": pl.cum_sum,
         "len": pl.len,
         "int_range": pl.int_range,
         "date": pl.date,
@@ -485,11 +670,69 @@ _SAFE_POLARS_BASE_MEMBERS: Mapping[str, Any] = MappingProxyType(
 )
 
 
+_BLOCKED_POLARS_STATEFUL_ATTRS: frozenset[str] = frozenset(
+    {
+        "cum_sum",
+        "cum_prod",
+        "cum_min",
+        "cum_max",
+        "cum_count",
+        "shift",
+        "diff",
+        "pct_change",
+        "rolling_sum",
+        "rolling_mean",
+        "rolling_min",
+        "rolling_max",
+        "rolling_std",
+        "rolling_var",
+        "rolling_median",
+        "rolling_quantile",
+        "rolling_skew",
+        "rolling_kurtosis",
+        "ewm_mean",
+        "ewm_std",
+        "ewm_var",
+        "forward_fill",
+        "backward_fill",
+        "interpolate",
+        "interpolate_by",
+        "sort",
+        "reverse",
+        "int_range",
+        "rank",
+        "over",
+    }
+)
+_BLOCKED_POLARS_DOS_ATTRS: frozenset[str] = frozenset({"repeat_by"})
+_BOUNDED_POLARS_PAD_ATTRS: frozenset[str] = frozenset({"pad_start", "pad_end", "zfill", "repeat"})
+
+
 def make_safe_polars_namespace(col_resolver: Any) -> FrozenNamespace:
     """Build a frozen `SafePolarsNamespace` binding `pl.col(...)` to tracked column lookup."""
     members = dict(_SAFE_POLARS_BASE_MEMBERS)
     members["col"] = col_resolver
     return FrozenNamespace("polars", members)
+
+
+def _validate_fstring_format_spec(node: ast.FormattedValue) -> None:
+    """Reject dynamic or oversized f-string width/precision padding specifiers."""
+    spec = node.format_spec
+    if spec is None:
+        return
+    if not isinstance(spec, ast.JoinedStr):
+        raise ValueError("Dynamic f-string format specifiers are not allowed")
+    parts: list[str] = []
+    for part in spec.values:
+        if not isinstance(part, ast.Constant) or not isinstance(part.value, str):
+            raise ValueError("Dynamic f-string format specifiers are not allowed")
+        parts.append(part.value)
+    spec_str = "".join(parts)
+    for num_tok in re.findall(r"\d+", spec_str):
+        if int(num_tok) > MAX_SAFE_FORMAT_WIDTH:
+            raise ValueError(
+                f"f-string format width/precision exceeds safe limit ({MAX_SAFE_FORMAT_WIDTH})"
+            )
 
 
 def validate_safe_expr_ast(expr_text: str) -> ast.Expression:
@@ -506,13 +749,106 @@ def validate_safe_expr_ast(expr_text: str) -> ast.Expression:
         elif isinstance(node, ast.Attribute):
             if node.attr in _BLOCKED_ATTR_NAMES or node.attr.startswith("_"):
                 raise ValueError(t("engine.formulas.blocked_python_symbol", symbol=node.attr))
+        elif isinstance(node, ast.FormattedValue):
+            _validate_fstring_format_spec(node)
     return tree
+
+
+class _SafePythonOpRewriter(ast.NodeTransformer):
+    """Rewrite `**` and `<<` in validated Python expressions to bounded safe helpers."""
+
+    def visit_BinOp(self, node: ast.BinOp) -> ast.AST:  # noqa: N802
+        self.generic_visit(node)
+        if isinstance(node.op, ast.Pow):
+            return ast.copy_location(
+                ast.Call(
+                    func=ast.Name(id="__safe_pow__", ctx=ast.Load()),
+                    args=[node.left, node.right],
+                    keywords=[],
+                ),
+                node,
+            )
+        if isinstance(node.op, ast.LShift):
+            return ast.copy_location(
+                ast.Call(
+                    func=ast.Name(id="__safe_lshift__", ctx=ast.Load()),
+                    args=[node.left, node.right],
+                    keywords=[],
+                ),
+                node,
+            )
+        return node
+
+
+def _compile_validated_python_ast(tree: ast.Expression) -> Any:
+    rewritten = _SafePythonOpRewriter().visit(copy.deepcopy(tree))
+    ast.fix_missing_locations(rewritten)
+    return compile(rewritten, "<python_expr>", "eval")
 
 
 def compile_safe_python_expr(expr_text: str) -> Any:
     """Validate and compile a row-wise Python expression with restricted builtins."""
     tree = validate_safe_expr_ast(expr_text)
-    return compile(tree, "<python_expr>", "eval")
+    return _compile_validated_python_ast(tree)
+
+
+def _validate_polars_expr_ast(tree: ast.Expression) -> None:
+    """Reject batch-resetting stateful Polars ops and unbounded memory-expansion calls."""
+    validated_direct_pad_funcs: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr in _BOUNDED_POLARS_PAD_ATTRS:
+                width_node: ast.expr | None = node.args[0] if node.args else None
+                if width_node is None:
+                    for kw in node.keywords:
+                        if kw.arg in ("length", "width", "n"):
+                            width_node = kw.value
+                            break
+                if (
+                    not isinstance(width_node, ast.Constant)
+                    or isinstance(width_node.value, bool)
+                    or not isinstance(width_node.value, int)
+                    or width_node.value < 0
+                    or width_node.value > MAX_SAFE_POLARS_PAD_WIDTH
+                ):
+                    raise ValueError(
+                        f"Polars {node.func.attr!r} requires a constant int width in "
+                        f"0..{MAX_SAFE_POLARS_PAD_WIDTH}"
+                    )
+                validated_direct_pad_funcs.add(id(node.func))
+            elif node.func.attr == "fill_null":
+                strat_node: ast.expr | None = node.args[1] if len(node.args) >= 2 else None
+                if strat_node is None:
+                    for kw in node.keywords:
+                        if kw.arg == "strategy":
+                            strat_node = kw.value
+                            break
+                if strat_node is not None:
+                    if not isinstance(strat_node, ast.Constant) or strat_node.value in (
+                        "forward",
+                        "backward",
+                    ):
+                        raise ValueError(
+                            "Stateful cross-row Polars fill_null strategy is not allowed in "
+                            "65k-batch row expressions (resets at batch boundaries)"
+                        )
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            if node.attr in _BLOCKED_POLARS_STATEFUL_ATTRS:
+                raise ValueError(
+                    f"Stateful cross-row Polars operation {node.attr!r} is not allowed in "
+                    "65k-batch row expressions (resets at batch boundaries)"
+                )
+            if node.attr in _BLOCKED_POLARS_DOS_ATTRS:
+                raise ValueError(t("engine.formulas.blocked_python_symbol", symbol=node.attr))
+            if (
+                node.attr in _BOUNDED_POLARS_PAD_ATTRS
+                and id(node) not in validated_direct_pad_funcs
+            ):
+                raise ValueError(
+                    f"Polars {node.attr!r} must be called directly with a constant int width in "
+                    f"0..{MAX_SAFE_POLARS_PAD_WIDTH}"
+                )
 
 
 # ---------------------------------------------------------------------------
@@ -526,7 +862,8 @@ def build_polars_expr_from_text(
 ) -> tuple[pl.Expr, tuple[str, ...]]:
     """Evaluate a user Polars expression string with `c("Name")` & `col_A` helpers."""
     tree = validate_safe_expr_ast(expr_text)
-    code_obj = compile(tree, "<polars_expr>", "eval")
+    _validate_polars_expr_ast(tree)
+    code_obj = _compile_validated_python_ast(tree)
 
     by_name = {col.name: col.col_id for col in columns}
     by_id = {col.col_id: col.col_id for col in columns}
@@ -556,13 +893,18 @@ def build_polars_expr_from_text(
     }
 
     safe_pl = make_safe_polars_namespace(c)
-    env: dict[str, Any] = {"pl": safe_pl, "c": c, "math": SAFE_MATH_NAMESPACE}
+    eval_env: dict[str, Any] = {
+        "__builtins__": {},
+        "pl": safe_pl,
+        "c": c,
+        "math": SAFE_MATH_NAMESPACE,
+    }
     for idx, col in enumerate(columns):
         letter = excel_col_name(idx)
         key = f"col_{letter}"
-        env[key] = _track(col.col_id) if key in referenced_names else pl.col(col.col_id)
+        eval_env[key] = _track(col.col_id) if key in referenced_names else pl.col(col.col_id)
 
-    result = eval(code_obj, {"__builtins__": {}}, env)  # noqa: S307
+    result = eval(code_obj, eval_env)  # noqa: S307
     if not isinstance(result, pl.Expr):
         result = pl.lit(result)
 
@@ -693,15 +1035,20 @@ def eval_python_batch(
     src_vals = col_data.get(source_col_id) if source_col_id is not None else None
     default_list = col_lists[0] if col_lists else None
 
-    safe_globals: dict[str, Any] = {
+    # Single unified namespace so Python 3.11 comprehensions (which resolve outer names via
+    # globals rather than locals) can access `row`, `val`, and column letters seamlessly.
+    eval_ns: dict[str, Any] = {
         "__builtins__": SAFE_PYTHON_BUILTINS,
         "math": SAFE_MATH_NAMESPACE,
         "re": SAFE_RE_NAMESPACE,
         "datetime": SAFE_DATETIME_NAMESPACE,
+        "__safe_pow__": _safe_pow,
+        "__safe_lshift__": _safe_lshift,
     }
     out: list[Any] = [None] * row_count
     shared_row_dict: dict[str, Any] = {}
-    local_ns: dict[str, Any] = {"row": shared_row_dict} if needs_row_dict else {}
+    if needs_row_dict:
+        eval_ns["row"] = shared_row_dict
 
     for r in range(row_count):
         if (r & 4095) == 0 and cancel is not None:
@@ -709,21 +1056,21 @@ def eval_python_batch(
         if needs_row_dict:
             if row_escapes:
                 row_dict: dict[str, Any] = {}
-                local_ns["row"] = row_dict
+                eval_ns["row"] = row_dict
             else:
                 row_dict = shared_row_dict
             for i, cname in enumerate(col_names):
                 row_dict[cname] = col_lists[i][r]
         for let, clist in bound_letters:
-            local_ns[let] = clist[r]
+            eval_ns[let] = clist[r]
         if src_vals is not None:
-            local_ns["val"] = src_vals[r]
+            eval_ns["val"] = src_vals[r]
         elif default_list is not None:
-            local_ns["val"] = default_list[r]
+            eval_ns["val"] = default_list[r]
         else:
-            local_ns["val"] = None
+            eval_ns["val"] = None
         try:
-            out[r] = eval(code_obj, safe_globals, local_ns)  # noqa: S307
+            out[r] = eval(code_obj, eval_ns)  # noqa: S307
         except Exception:  # noqa: BLE001
             out[r] = error_value
     return out
@@ -776,9 +1123,13 @@ def eval_batch_polars_series(
             auto_pre: list[pl.Expr] = []
             auto_dates: list[tuple[str, str, str]] = []
             auto_lookups: list[ConditionalAggLookup] = []
+            seen_aliases: set[str] = set()
             seen_lk_ids: set[int] = set()
 
             def _add_fpc_alias(alias: str) -> None:
+                if alias in seen_aliases:
+                    return
+                seen_aliases.add(alias)
                 if alias.startswith("__fpc_err_"):
                     cid = alias[len("__fpc_err_") :]
                     if cid in df.columns:
@@ -807,10 +1158,11 @@ def eval_batch_polars_series(
                     lk = lookup_active_cond_agg(alias)
                     if lk is not None and id(lk) not in seen_lk_ids:
                         seen_lk_ids.add(id(lk))
-                        auto_lookups.append(lk)
+                        # Topological post-order: resolve inner lookup dependencies before outer
                         for sub_r in lk.crit_expr.meta.root_names():
                             if sub_r.startswith("__fpc_") and sub_r not in df.columns:
                                 _add_fpc_alias(sub_r)
+                        auto_lookups.append(lk)
 
             for m_alias in missing_fpc:
                 _add_fpc_alias(m_alias)
@@ -849,13 +1201,9 @@ def eval_batch_polars_series(
         if rem_precompute:
             df = df.lazy().with_columns(rem_precompute).collect()
             rem_precompute = []
-        lookup_series: list[pl.Series] = []
         for lk in cond_agg_lookups:
             v_s, e_s = lk.apply_to_batch(df, cancel=cancel)
-            lookup_series.append(v_s)
-            lookup_series.append(e_s)
-        if lookup_series:
-            df = df.with_columns(lookup_series)
+            df = df.with_columns([v_s, e_s])
 
     def _maybe_norm_series(s: pl.Series) -> pl.Series:
         if not normalize_int or s.dtype != pl.Float64:
@@ -1083,11 +1431,14 @@ def preview_expression_op(
     overlay: EditOverlay,
     temp_store: TempStore,
     *,
+    cancel: CancelToken | None = None,
     compiler_cls: type[FormulaCompiler] | None = None,
     validate_syntax_fn: Callable[[str], str | None] | None = None,
     evaluate_calc_fn: Callable[..., Any] | None = None,
 ) -> list[tuple[Any, Any]]:
     """Evaluate `expr_text` on the first `sample_rows` visible rows -> `[(before, after), ...]`."""
+    if cancel is not None:
+        cancel.raise_if_cancelled()
     n_rows = min(max(0, sample_rows), snapshot.visible_rows)
     if n_rows == 0 or not snapshot.columns:
         return []
@@ -1133,9 +1484,15 @@ def preview_expression_op(
         if syntax_err is not None:
             raise ValueError(syntax_err)
         compiler = eff_compiler_cls(snapshot, overlay, temp_store)
-        compiled = compiler.try_compile(expr_text, source_row=None, preview_pids=pids)
+        if cancel is not None:
+            cancel.raise_if_cancelled()
+        compiled = compiler.try_compile(
+            expr_text, source_row=None, preview_pids=pids, cancel=cancel
+        )
         if compiled is not None:
             try:
+                if cancel is not None:
+                    cancel.raise_if_cancelled()
                 col_map = {c.col_id: c for c in snapshot.columns}
                 ref_cols = tuple(col_map[cid] for cid in compiled.referenced_col_ids)
                 after_vals = eval_batch_polars_expr(
@@ -1153,18 +1510,27 @@ def preview_expression_op(
             finally:
                 compiled.close()
         else:
-            after_vals = [
-                eff_eval(expr_text, snapshot, overlay, temp_store, row_shift=r)
-                for r in range(n_rows)
-            ]
+            after_vals = []
+            for r in range(n_rows):
+                if cancel is not None:
+                    cancel.raise_if_cancelled()
+                after_vals.append(
+                    eff_eval(expr_text, snapshot, overlay, temp_store, row_shift=r)
+                )
     elif mode == "polars":
+        if cancel is not None:
+            cancel.raise_if_cancelled()
         pl_expr, ref_ids = build_polars_expr_from_text(expr_text, snapshot.columns)
         col_map = {c.col_id: c for c in snapshot.columns}
         ref_cols = tuple(col_map[cid] for cid in ref_ids)
+        if cancel is not None:
+            cancel.raise_if_cancelled()
         after_vals = eval_batch_polars_expr(pl_expr, ref_cols, pids, overlay, temp_store)
     elif mode == "python":
+        if cancel is not None:
+            cancel.raise_if_cancelled()
         py_tree = validate_safe_expr_ast(expr_text)
-        code_obj = compile(py_tree, "<python_expr>", "eval")
+        code_obj = _compile_validated_python_ast(py_tree)
         py_needed_cols, py_letter_bindings, py_needs_row, py_row_escapes = (
             analyze_python_expr_columns(py_tree, snapshot.columns, before_col.col_id)
         )
@@ -1173,6 +1539,8 @@ def preview_expression_op(
             if py_needed_cols
             else {}
         )
+        if cancel is not None:
+            cancel.raise_if_cancelled()
         after_vals = eval_python_batch(
             code_obj,
             py_needed_cols,
@@ -1182,6 +1550,7 @@ def preview_expression_op(
             letter_bindings=py_letter_bindings,
             needs_row_dict=py_needs_row,
             row_escapes=py_row_escapes,
+            cancel=cancel,
         )
     else:
         raise ValueError(f"Unsupported expression mode: {mode!r}")
@@ -1241,6 +1610,11 @@ def apply_expression_column_op(
     eff_eval: Callable[..., Any] | None = evaluate_calc_fn
     eff_read_cell: Callable[..., Any] | None = read_single_cell_fn
 
+    py_val_col_id = (
+        overwrite_col_id
+        if overwrite_col_id is not None
+        else (snapshot.columns[0].col_id if snapshot.columns else None)
+    )
     if mode == "calc":
         if compiler_cls is None or eff_eval is None or eff_read_cell is None:
             from csv_editor.engine.formulas import (
@@ -1274,9 +1648,9 @@ def apply_expression_column_op(
         ref_cols = tuple(col_map[cid] for cid in ref_ids)
     elif mode == "python":
         py_tree = validate_safe_expr_ast(expr_text)
-        py_code = compile(py_tree, "<python_expr>", "eval")
+        py_code = _compile_validated_python_ast(py_tree)
         py_needed_cols, py_letter_bindings, py_needs_row_dict, py_row_escapes = (
-            analyze_python_expr_columns(py_tree, snapshot.columns, overwrite_col_id)
+            analyze_python_expr_columns(py_tree, snapshot.columns, py_val_col_id)
         )
     else:
         raise ValueError(f"Unsupported expression mode: {mode!r}")
@@ -1300,7 +1674,7 @@ def apply_expression_column_op(
         phys_count = snapshot.physical_row_count
         num_batches = (phys_count + BATCH_SIZE - 1) // BATCH_SIZE if phys_count > 0 else 0
         sidecar_path: Path | None = None
-        target_arrow_type: pa.DataType = pa.string()
+        target_arrow_type: pa.DataType = pa.large_string()
 
         # Build visual-row mapping for non-vectorizable Calc formulas & collect inserted rows
         phys_to_vis_vrow: np.ndarray | None = None
@@ -1425,7 +1799,7 @@ def apply_expression_column_op(
                             py_code,
                             py_needed_cols,
                             col_data,
-                            source_col_id=overwrite_col_id,
+                            source_col_id=py_val_col_id,
                             row_count=expected,
                             letter_bindings=py_letter_bindings,
                             needs_row_dict=py_needs_row_dict,
@@ -1582,7 +1956,9 @@ def apply_expression_column_op(
                     else:
                         assert vals is not None
                         if writer is None:
-                            target_arrow_type = infer_arrow_type_from_sample(vals)
+                            target_arrow_type = to_sidecar_arrow_type(
+                                infer_arrow_type_from_sample(vals)
+                            )
                             schema = pa.schema([pa.field(physical_name, target_arrow_type)])
                             writer = temp_store.create_writer(sidecar_path, schema)
 
@@ -1653,7 +2029,7 @@ def apply_expression_column_op(
                         py_code,
                         py_needed_cols,
                         col_data,
-                        source_col_id=overwrite_col_id,
+                        source_col_id=py_val_col_id,
                         row_count=len(ins_pids),
                         letter_bindings=py_letter_bindings,
                         needs_row_dict=py_needs_row_dict,

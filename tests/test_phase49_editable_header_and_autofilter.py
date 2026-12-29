@@ -6,7 +6,7 @@ import ast
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import QPoint, QPointF, Qt, QThreadPool
+from PySide6.QtCore import QModelIndex, QPoint, QPointF, Qt, QThreadPool
 from PySide6.QtGui import QKeyEvent, QMouseEvent
 from PySide6.QtWidgets import QApplication
 
@@ -331,6 +331,104 @@ def test_ui_editable_header_inline_f2_formulabar_paste_undo_and_nav(
         assert [c.name for c in engine.current_snapshot.columns] == ["", "", ""]
         win.action_undo.trigger()
         assert [c.name for c in engine.current_snapshot.columns] == ["Kunde", "Ort", "Punkte"]
+
+        win.close()
+        QThreadPool.globalInstance().waitForDone(2000)
+
+
+def test_phase51a_tab_and_backtab_stay_in_header_row(qtbot, tmp_path: Path) -> None:
+    csv_path = _write_csv(
+        tmp_path / "tab.csv", ["a;b;c", "1;2;3", "4;5;6"]
+    )
+    with CsvEngine(temp_root=tmp_path / "tmp") as engine:
+        snap = engine.load_csv(CsvImportConfig(path=csv_path, delimiter=";", all_as_text=True))
+        win = MainWindow(engine=engine, confirm_unsaved_on_close=False)
+        qtbot.addWidget(win)
+        win.table_model.set_snapshot(snap)
+        win.resize(900, 500)
+        win.show()
+        qtbot.wait(30)
+        view = win.table_view
+        bar = view.header_row_bar
+
+        def _dispatch(widget, key: Qt.Key, mods=Qt.KeyboardModifier.NoModifier) -> bool:
+            # Goes through QWidget.event() like real key delivery (not keyPressEvent directly).
+            return widget.event(QKeyEvent(QKeyEvent.Type.KeyPress, key, mods))
+
+        # Tab on a focused (non-editing) header cell stays in the header row
+        view.focus_header_cell(0)
+        assert _dispatch(view, Qt.Key.Key_Tab)
+        assert view.is_header_focused() and view.header_focus_col == 1
+        assert _dispatch(view, Qt.Key.Key_Backtab, Qt.KeyboardModifier.ShiftModifier)
+        assert view.is_header_focused() and view.header_focus_col == 0
+
+        # Tab inside the inline editor commits and moves to the next header cell
+        assert view.start_header_edit(0)
+        ed = bar.active_editor
+        assert ed is not None
+        ed.setText("A1")
+        assert _dispatch(ed, Qt.Key.Key_Tab)
+        assert engine.current_snapshot.columns[0].name == "A1"
+        assert view.is_header_focused() and view.header_focus_col == 1
+
+        assert view.start_header_edit(1)
+        ed = bar.active_editor
+        assert ed is not None
+        assert _dispatch(ed, Qt.Key.Key_Backtab, Qt.KeyboardModifier.ShiftModifier)
+        assert view.is_header_focused() and view.header_focus_col == 0
+
+        win.close()
+        QThreadPool.globalInstance().waitForDone(2000)
+
+
+def test_phase51b_header_editable_immediately_without_body_edit(
+    qtbot, tmp_path: Path
+) -> None:
+    from PySide6.QtGui import QFocusEvent
+
+    csv_path = _write_csv(tmp_path / "fresh.csv", ["a;b;c", "1;2;3", "4;5;6"])
+    with CsvEngine(temp_root=tmp_path / "tmp") as engine:
+        snap = engine.load_csv(CsvImportConfig(path=csv_path, delimiter=";", all_as_text=True))
+        win = MainWindow(engine=engine, confirm_unsaved_on_close=False)
+        qtbot.addWidget(win)
+        win.table_model.set_snapshot(snap)
+        win.resize(900, 500)
+        win.show()
+        qtbot.wait(30)
+        view = win.table_view
+        bar = view.header_row_bar
+        view.setCurrentIndex(QModelIndex())  # no body interaction yet
+        assert not view.currentIndex().isValid()
+
+        # Click on header cell, then the view gaining focus must not drop header focus
+        _click_widget(bar, bar.cell_rect(1).center())
+        assert view.header_focus_col == 1
+        for reason in (Qt.FocusReason.TabFocusReason, Qt.FocusReason.MouseFocusReason):
+            view.focusInEvent(QFocusEvent(QFocusEvent.Type.FocusIn, reason))
+            assert view.is_header_focused() and view.header_focus_col == 1
+
+        # Direct typing
+        _send_key(view, Qt.Key.Key_X, text="X")
+        assert bar.is_editing
+        bar.cancel_edit()
+        # F2
+        _send_key(view, Qt.Key.Key_F2)
+        assert bar.is_editing
+        bar.cancel_edit()
+        # Double click
+        _click_widget(bar, bar.cell_rect(0).center(), double=True)
+        assert bar.is_editing
+        ed = bar.active_editor
+        assert ed is not None
+        ed.setText("A")
+        _send_key(ed, Qt.Key.Key_Return)
+        assert engine.current_snapshot.columns[0].name == "A"
+
+        # FormulaBar
+        view.focus_header_cell(2)
+        win.formula_bar.input_edit.setText("C2")
+        win.formula_bar.commit_requested.emit("fx", "C2")
+        assert engine.current_snapshot.columns[2].name == "C2"
 
         win.close()
         QThreadPool.globalInstance().waitForDone(2000)

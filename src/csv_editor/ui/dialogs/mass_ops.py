@@ -166,6 +166,9 @@ class DeduplicateDialog(QDialog):
 
         root.addWidget(QLabel(t("dialogs.mass_ops.dedup_key_cols"), self))
 
+        self.col_list = QListWidget(self)
+        _populate_column_checklist(self.col_list, columns, checked_by_default=True)
+
         quick_row = QHBoxLayout()
         sel_all_btn = QPushButton(t("common.select_all"), self)
         sel_all_btn.clicked.connect(lambda: _set_all_checked(self.col_list, True))
@@ -176,8 +179,6 @@ class DeduplicateDialog(QDialog):
         quick_row.addStretch(1)
         root.addLayout(quick_row)
 
-        self.col_list = QListWidget(self)
-        _populate_column_checklist(self.col_list, columns, checked_by_default=True)
         root.addWidget(self.col_list, 1)
 
         form = QFormLayout()
@@ -191,12 +192,23 @@ class DeduplicateDialog(QDialog):
         btn_row.addStretch(1)
         cancel_btn = QPushButton(t("common.cancel"), self)
         cancel_btn.clicked.connect(self.reject)
-        ok_btn = QPushButton(t("dialogs.mass_ops.dedup_ok"), self)
-        ok_btn.setDefault(True)
-        ok_btn.clicked.connect(self.accept)
+        self._ok_btn = QPushButton(t("dialogs.mass_ops.dedup_ok"), self)
+        self._ok_btn.setDefault(True)
+        self._ok_btn.clicked.connect(self.accept)
         btn_row.addWidget(cancel_btn)
-        btn_row.addWidget(ok_btn)
+        btn_row.addWidget(self._ok_btn)
         root.addLayout(btn_row)
+
+        self.col_list.itemChanged.connect(lambda _item: self._update_ok_enabled())
+        self._update_ok_enabled()
+
+    def _update_ok_enabled(self) -> None:
+        self._ok_btn.setEnabled(bool(_checked_col_ids(self.col_list)))
+
+    def accept(self) -> None:
+        if not _checked_col_ids(self.col_list):
+            return
+        super().accept()
 
     def get_params(self) -> tuple[list[str], Literal["first", "last"]]:
         keep_val = str(self.keep_combo.currentData())
@@ -232,6 +244,9 @@ class TextTransformDialog(QDialog):
 
         root.addWidget(QLabel(t("dialogs.mass_ops.text_transform_target_cols"), self))
 
+        self.col_list = QListWidget(self)
+        _populate_column_checklist(self.col_list, columns, checked_by_default=True)
+
         quick_row = QHBoxLayout()
         sel_all_btn = QPushButton(t("common.select_all"), self)
         sel_all_btn.clicked.connect(lambda: _set_all_checked(self.col_list, True))
@@ -242,20 +257,29 @@ class TextTransformDialog(QDialog):
         quick_row.addStretch(1)
         root.addLayout(quick_row)
 
-        self.col_list = QListWidget(self)
-        _populate_column_checklist(self.col_list, columns, checked_by_default=True)
         root.addWidget(self.col_list, 1)
 
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
         cancel_btn = QPushButton(t("common.cancel"), self)
         cancel_btn.clicked.connect(self.reject)
-        ok_btn = QPushButton(t("common.apply"), self)
-        ok_btn.setDefault(True)
-        ok_btn.clicked.connect(self.accept)
+        self._ok_btn = QPushButton(t("common.apply"), self)
+        self._ok_btn.setDefault(True)
+        self._ok_btn.clicked.connect(self.accept)
         btn_row.addWidget(cancel_btn)
-        btn_row.addWidget(ok_btn)
+        btn_row.addWidget(self._ok_btn)
         root.addLayout(btn_row)
+
+        self.col_list.itemChanged.connect(lambda _item: self._update_ok_enabled())
+        self._update_ok_enabled()
+
+    def _update_ok_enabled(self) -> None:
+        self._ok_btn.setEnabled(bool(_checked_col_ids(self.col_list)))
+
+    def accept(self) -> None:
+        if not _checked_col_ids(self.col_list):
+            return
+        super().accept()
 
     def get_params(self) -> tuple[list[str], TextTransformMode]:
         mode: TextTransformMode = self.mode_combo.currentData()

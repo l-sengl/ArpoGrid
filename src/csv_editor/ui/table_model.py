@@ -36,6 +36,7 @@ from csv_editor.engine.types import (
     excel_col_name,
 )
 from csv_editor.i18n import t
+from csv_editor.ui._text_safety import safe_tooltip
 from csv_editor.ui.workers import (
     DebouncedPageFetcher,
     PreparedPagePayload,
@@ -56,6 +57,17 @@ PHANTOM_ASYNC_ROW_THRESHOLD: int = 50_000
 def _estimate_col_values_bytes(vals: Sequence[Any]) -> int:
     """Fast approximate Python heap byte estimate for one cached page column list."""
     return estimate_col_values_bytes(vals)
+
+
+def _estimate_single_value_bytes(v: Any) -> int:
+    """Fast approximate Python heap byte estimate for a single cached cell value."""
+    if v is None:
+        return 0
+    if isinstance(v, str):
+        return 56 + len(v)
+    if isinstance(v, (int, float)):
+        return 28
+    return 48
 
 VALID_NUMBER_DISPLAY_FORMATS: frozenset[str] = frozenset(
     {"international", "german", "dot_only", "comma_only"}
@@ -525,28 +537,31 @@ class VirtualCsvTableModel(QAbstractTableModel):
 
         # If a single cached page still exceeds the byte cap (e.g. wide horizontal scrolling
         # across 200 columns), trim off-window columns from that page first.
+        # When `desired is None`, all columns are visible/desired: never evict them or we
+        # trigger an infinite evict -> repaint -> re-fetch loop.
         if self._cached_bytes > self._max_cached_bytes and self._page_cache:
             desired = self._desired_col_ids()
-            keep_cols = set(desired) if desired is not None else set()
-            for p_idx in list(self._page_cache.keys()):
-                if self._cached_bytes <= self._max_cached_bytes:
-                    break
-                page = self._page_cache.get(p_idx)
-                col_bytes = self._page_col_bytes.get(p_idx)
-                if not page or not col_bytes:
-                    continue
-                for cid in list(page.keys()):
-                    if self._cached_bytes <= self._max_cached_bytes or len(page) <= 1:
+            if desired is not None:
+                keep_cols = set(desired)
+                for p_idx in list(self._page_cache.keys()):
+                    if self._cached_bytes <= self._max_cached_bytes:
                         break
-                    if cid in keep_cols:
+                    page = self._page_cache.get(p_idx)
+                    col_bytes = self._page_col_bytes.get(p_idx)
+                    if not page or not col_bytes:
                         continue
-                    page.pop(cid, None)
-                    removed_b = col_bytes.pop(cid, 0)
-                    self._cached_bytes = max(0, self._cached_bytes - removed_b)
-                    pf = self._page_formulas.get(p_idx)
-                    if pf:
-                        for fk in [k for k in pf if k[1] == cid]:
-                            pf.pop(fk, None)
+                    for cid in list(page.keys()):
+                        if self._cached_bytes <= self._max_cached_bytes or len(page) <= 1:
+                            break
+                        if cid in keep_cols:
+                            continue
+                        page.pop(cid, None)
+                        removed_b = col_bytes.pop(cid, 0)
+                        self._cached_bytes = max(0, self._cached_bytes - removed_b)
+                        pf = self._page_formulas.get(p_idx)
+                        if pf:
+                            for fk in [k for k in pf if k[1] == cid]:
+                                pf.pop(fk, None)
 
     @staticmethod
     def _build_header_labels(snapshot: TableSnapshot) -> tuple[str, ...]:
@@ -601,7 +616,9 @@ class VirtualCsvTableModel(QAbstractTableModel):
             parts = filters_by_col.get(col.col_id)
             if parts:
                 tooltips.append(
-                    t("table.header_filter_active", items="\n".join(f"• {p}" for p in parts))
+                    safe_tooltip(
+                        t("table.header_filter_active", items="\n".join(f"• {p}" for p in parts))
+                    )
                 )
             else:
                 tooltips.append("")
@@ -1168,6 +1185,44 @@ class VirtualCsvTableModel(QAbstractTableModel):
         )
         return ""
 
+    def _update_cached_cell_bytes(
+        self, page_idx: int, col_id: str, old_val: Any, new_val: Any
+    ) -> None:
+        delta = _estimate_single_value_bytes(new_val) - _estimate_single_value_bytes(old_val)
+        if not delta:
+            return
+        col_bytes = self._page_col_bytes.get(page_idx)
+        if col_bytes is not None and col_id in col_bytes:
+            old_b = col_bytes[col_id]
+            new_b = max(0, old_b + delta)
+            col_bytes[col_id] = new_b
+            self._cached_bytes = max(0, self._cached_bytes - old_b + new_b)
+
+    def _requeue_in_flight_pages(
+        self, prior_in_flight: list[tuple[int, tuple[str, ...] | None]]
+    ) -> None:
+        for p_idx_if, cols_if in prior_in_flight:
+            if 0 <= p_idx_if <= self._max_page:
+                existing_p = self._page_cache.get(p_idx_if)
+                if existing_p is None:
+                    self._fetcher.request_page(
+                        p_idx_if,
+                        self._generation,
+                        self._max_page,
+                        self._page_cache.keys(),
+                        col_ids=cols_if,
+                    )
+                elif cols_if is not None:
+                    still_missing = tuple(c for c in cols_if if c not in existing_p)
+                    if still_missing:
+                        self._fetcher.request_page(
+                            p_idx_if,
+                            self._generation,
+                            self._max_page,
+                            cached_pages=(),
+                            col_ids=still_missing,
+                        )
+
     def _apply_materialized_edit(
         self,
         new_snap: TableSnapshot,
@@ -1177,6 +1232,7 @@ class VirtualCsvTableModel(QAbstractTableModel):
     ) -> None:
         """Incrementally grow model dimensions after phantom materialization (preserves cursor)."""
         old_unfiltered_total = self._total_rows
+        prior_in_flight = self._fetcher.in_flight_pages()
         self._filtered_unsorted = bool(new_snap.active_filters) and not bool(
             new_snap.active_sorts
         )
@@ -1255,11 +1311,18 @@ class VirtualCsvTableModel(QAbstractTableModel):
             display_val = raw_value
 
         # Patch existing cached pages in-place so zero flicker occurs
+        added_col_id_set = set(added_col_ids)
         if added_col_ids:
             for p_idx, page in self._page_cache.items():
                 p_len = min(self._page_size, max(0, old_data_rows - p_idx * self._page_size))
+                col_bytes = self._page_col_bytes.setdefault(p_idx, {})
                 for new_cid in added_col_ids:
-                    page[new_cid] = [None] * p_len
+                    new_list = [None] * p_len
+                    page[new_cid] = new_list
+                    old_b = col_bytes.get(new_cid, 0)
+                    new_b = _estimate_col_values_bytes(new_list)
+                    col_bytes[new_cid] = new_b
+                    self._cached_bytes = max(0, self._cached_bytes - old_b + new_b)
 
         if new_data_rows > old_data_rows:
             if (
@@ -1281,15 +1344,30 @@ class VirtualCsvTableModel(QAbstractTableModel):
                 last_old_page = (old_data_rows - 1) // self._page_size if old_data_rows > 0 else 0
                 if last_old_page in self._page_cache:
                     tail_page = self._page_cache[last_old_page]
+                    tail_col_bytes = self._page_col_bytes.setdefault(last_old_page, {})
                     target_len = min(
                         self._page_size, new_data_rows - last_old_page * self._page_size
                     )
                     for cid in new_col_ids:
                         col_list = tail_page.get(cid)
                         if col_list is None:
-                            tail_page[cid] = [None] * target_len
+                            # Never synthesize [None]*target_len for unloaded pre-existing columns
+                            # on wide horizontally-projected tables; only newly appended columns
+                            # are genuinely empty across all existing rows.
+                            if cid in added_col_id_set:
+                                new_list = [None] * target_len
+                                tail_page[cid] = new_list
+                                old_b = tail_col_bytes.get(cid, 0)
+                                new_b = _estimate_col_values_bytes(new_list)
+                                tail_col_bytes[cid] = new_b
+                                self._cached_bytes = max(0, self._cached_bytes - old_b + new_b)
                         elif len(col_list) < target_len:
-                            col_list.extend([None] * (target_len - len(col_list)))
+                            extra = target_len - len(col_list)
+                            col_list.extend([None] * extra)
+                            old_b = tail_col_bytes.get(cid, 0)
+                            new_b = _estimate_col_values_bytes(col_list)
+                            tail_col_bytes[cid] = new_b
+                            self._cached_bytes = max(0, self._cached_bytes - old_b + new_b)
                     if self._filtered_unsorted:
                         tail_nums = self._page_row_numbers.get(last_old_page)
                         if tail_nums is not None and len(tail_nums) < target_len:
@@ -1321,11 +1399,15 @@ class VirtualCsvTableModel(QAbstractTableModel):
             col_vals = edit_page.get(target_col_id)
             local_row = edit_row - edit_page_idx * self._page_size
             if col_vals is not None and 0 <= local_row < len(col_vals):
+                old_val = col_vals[local_row]
                 col_vals[local_row] = display_val
+                self._update_cached_cell_bytes(edit_page_idx, target_col_id, old_val, display_val)
 
         dep_bounds = self._apply_recalc_updates_to_cache(
             new_snap, skip_coord=(edit_row, edit_col)
         )
+        self._evict_if_needed(keep_page=edit_page_idx)
+        self._requeue_in_flight_pages(prior_in_flight)
 
         if new_data_cols > old_data_cols and new_total_cols > 0:
             self.headerDataChanged.emit(
@@ -1385,7 +1467,9 @@ class VirtualCsvTableModel(QAbstractTableModel):
                 u_col_vals = u_page.get(u_col_id)
                 u_local = u_row - p_idx * self._page_size
                 if u_col_vals is not None and 0 <= u_local < len(u_col_vals):
+                    old_u = u_col_vals[u_local]
                     u_col_vals[u_local] = u_val
+                    self._update_cached_cell_bytes(p_idx, u_col_id, old_u, u_val)
             if skip_coord is not None and (u_row, u_col) == skip_coord:
                 continue
             if r_min < 0:
@@ -1460,27 +1544,7 @@ class VirtualCsvTableModel(QAbstractTableModel):
         self._fetcher.set_generation(
             self._generation, include_row_numbers=self._filtered_unsorted
         )
-        for p_idx_if, cols_if in prior_in_flight:
-            if 0 <= p_idx_if <= self._max_page:
-                existing_p = self._page_cache.get(p_idx_if)
-                if existing_p is None:
-                    self._fetcher.request_page(
-                        p_idx_if,
-                        self._generation,
-                        self._max_page,
-                        self._page_cache.keys(),
-                        col_ids=cols_if,
-                    )
-                elif cols_if is not None:
-                    still_missing = tuple(c for c in cols_if if c not in existing_p)
-                    if still_missing:
-                        self._fetcher.request_page(
-                            p_idx_if,
-                            self._generation,
-                            self._max_page,
-                            cached_pages=(),
-                            col_ids=still_missing,
-                        )
+        self._requeue_in_flight_pages(prior_in_flight)
 
         if (isinstance(value, str) and value.startswith("=")) or self._col_is_numeric[col]:
             fetched = self._engine.fetch_page(row, 1, [col_id]).get(col_id)
@@ -1505,11 +1569,14 @@ class VirtualCsvTableModel(QAbstractTableModel):
             col_vals = page.get(col_id)
             local_row = row - page_idx * self._page_size
             if col_vals is not None and 0 <= local_row < len(col_vals):
+                old_val = col_vals[local_row]
                 col_vals[local_row] = display_val
+                self._update_cached_cell_bytes(page_idx, col_id, old_val, display_val)
 
         dep_bounds = self._apply_recalc_updates_to_cache(
             new_snap, skip_coord=(row, col)
         )
+        self._evict_if_needed(keep_page=page_idx)
 
         self.dataChanged.emit(
             index,

@@ -357,6 +357,11 @@ class MainWindow(QMainWindow):
         self._is_closing: bool = False
         self._ui_doc_generation: int = 0
         self._active_tasks: list[tuple[TaskWorker, ProgressDialog]] = []
+        self._staged_locks: set[DocumentLockManager] = set()
+        self._pending_phantom_edits: int = 0
+        self._deferred_after_phantom_edits: list[Callable[[], Any]] = []
+        self._deferred_save_after_phantom: tuple[bool, Callable[[], None] | None] | None = None
+        self._deferred_close_after_phantom: bool = False
         self._pending_external_opens: list[Path] = []
         self._find_dialog: FindReplaceDialog | None = None
         self._stats_generation: int = 0
@@ -368,7 +373,7 @@ class MainWindow(QMainWindow):
         self.setAcceptDrops(True)
 
         self._model = VirtualCsvTableModel(self._engine, parent=self)
-        self._model.set_task_runner(self._run_table_task)
+        self._model.set_task_runner(self._run_model_task)
         self._model.snapshot_changed.connect(self._on_snapshot_changed)
         self._model.dataChanged.connect(self._on_model_data_changed)
         self._model.page_fetch_failed.connect(self._on_page_fetch_failed)
@@ -448,6 +453,8 @@ class MainWindow(QMainWindow):
     @property
     def is_dirty(self) -> bool:
         """Return True if the active document has unsaved modifications."""
+        if self._pending_phantom_edits > 0:
+            return True
         snap = self._model.snapshot
         if snap is None or self._clean_snapshot is None:
             return False
@@ -481,6 +488,67 @@ class MainWindow(QMainWindow):
             if limit_exceeded:
                 self.statusBar().showMessage(t("status.recalc_limit_hint"), 8000)
 
+    def _run_model_task(
+        self,
+        title: str,
+        initial_message: str,
+        fn: TaskCallable,
+        on_finished: Callable[[Any], None],
+    ) -> None:
+        """Run an async model edit (e.g. >50k phantom materialization) tracked for Ctrl+S/close."""
+        self._pending_phantom_edits += 1
+
+        def _finish_edit(res: Any) -> None:
+            try:
+                on_finished(res)
+            finally:
+                self._pending_phantom_edits = max(0, self._pending_phantom_edits - 1)
+                if self._pending_phantom_edits == 0:
+                    callbacks = list(self._deferred_after_phantom_edits)
+                    self._deferred_after_phantom_edits.clear()
+                    deferred_save = self._deferred_save_after_phantom
+                    self._deferred_save_after_phantom = None
+                    deferred_close = self._deferred_close_after_phantom
+                    self._deferred_close_after_phantom = False
+                    for cb in callbacks:
+                        QTimer.singleShot(0, cb)
+                    if deferred_save is not None:
+                        save_close, save_cb = deferred_save
+                        eff_close = save_close or deferred_close
+                        QTimer.singleShot(
+                            0,
+                            lambda c=eff_close, fn=save_cb: self.save_current_file(
+                                close_after_save=c,
+                                on_saved_callback=fn,
+                            ),
+                        )
+                    elif deferred_close:
+                        QTimer.singleShot(0, self.close)
+
+        def _abort_edit(*_args: Any) -> None:
+            self._pending_phantom_edits = max(0, self._pending_phantom_edits - 1)
+            if self._pending_phantom_edits == 0:
+                had_deferred = bool(
+                    self._deferred_after_phantom_edits
+                    or self._deferred_save_after_phantom is not None
+                    or self._deferred_close_after_phantom
+                )
+                self._deferred_after_phantom_edits.clear()
+                self._deferred_save_after_phantom = None
+                self._deferred_close_after_phantom = False
+                if had_deferred:
+                    self.statusBar().showMessage(t("status.operation_cancelled"), 6000)
+
+        self._run_background_task(
+            title=title,
+            initial_message=initial_message,
+            fn=fn,
+            on_finished=_finish_edit,
+            on_cancelled=_abort_edit,
+            on_failed=_abort_edit,
+            on_stale=_abort_edit,
+        )
+
     def _run_table_task(
         self,
         title: str,
@@ -501,11 +569,14 @@ class MainWindow(QMainWindow):
     def _build_status_bar(self) -> None:
         sb = self.statusBar()
         self.row_count_label = QLabel(t("status.no_file"), self)
+        self.row_count_label.setTextFormat(Qt.TextFormat.PlainText)
         self.reset_filters_button = QPushButton(t("menu.actions.reset_filters"), self)
         self.reset_filters_button.clicked.connect(self.reset_all_filters)
         self.reset_filters_button.setVisible(False)
         self.selection_stats_label = QLabel("", self)
+        self.selection_stats_label.setTextFormat(Qt.TextFormat.PlainText)
         self.ram_label = QLabel(t("status.ram_initial"), self)
+        self.ram_label.setTextFormat(Qt.TextFormat.PlainText)
         sb.addWidget(self.row_count_label)
         sb.addWidget(self.reset_filters_button)
         sb.addPermanentWidget(self.selection_stats_label, 1)
@@ -521,6 +592,7 @@ class MainWindow(QMainWindow):
 
     def _confirm_discard_before_restart(self, target_lang: str) -> bool:
         """Ask before discarding unsaved edits prior to restarting for a language change."""
+        self._commit_active_editors()
         if not self._confirm_unsaved_on_close or not self.is_dirty:
             return True
         box = QMessageBox(self)
@@ -575,6 +647,14 @@ class MainWindow(QMainWindow):
         self._model.shutdown(timeout_ms=5000)
         self._lock_io_pool.waitForDone(2000)
         QThreadPool.globalInstance().waitForDone(5000)
+        from csv_editor.ui.dialogs.jagged_repair_dialog import wait_for_jagged_preview_pool
+        from csv_editor.ui.dialogs.python_calc import wait_for_calc_preview_pool
+
+        wait_for_calc_preview_pool(2000)
+        wait_for_jagged_preview_pool(2000)
+        for staged in list(self._staged_locks):
+            self._release_staged_lock(staged)
+        self._staged_locks.clear()
         self._lock_manager.release()
         self._engine.close()
 
@@ -825,6 +905,10 @@ class MainWindow(QMainWindow):
         cur_status = self._engine.get_memory_status()
         # Switching to "eco" spills active RAM files with LZ4: offload off main thread!
         if mode == "eco" and cur_status.in_memory_files > 0 and cur_status.cache_used_bytes > 0:
+            def _resync_mode(*_args: Any) -> None:
+                self._sync_memory_mode_actions(self._engine.get_memory_status().mode)
+                self._update_ram_label(force=True)
+
             self._run_background_task(
                 title=t("tasks.memory_mode_title"),
                 initial_message=t("tasks.memory_mode_eco_init"),
@@ -834,6 +918,8 @@ class MainWindow(QMainWindow):
                 on_finished=lambda st: self._finalize_memory_mode_switch(
                     st, custom_budget_mb, persist
                 ),
+                on_cancelled=_resync_mode,
+                on_failed=_resync_mode,
             )
             return
         status = self._engine.set_memory_mode(mode, custom_budget_mb=custom_budget_mb)
@@ -1023,6 +1109,7 @@ class MainWindow(QMainWindow):
         modal: bool = True,
         *,
         replaces_document: bool = False,
+        on_stale: Callable[[], None] | None = None,
     ) -> None:
         if replaces_document:
             self._ui_doc_generation += 1
@@ -1062,12 +1149,16 @@ class MainWindow(QMainWindow):
         def _handle_finished(result: Any) -> None:
             _cleanup()
             if _is_stale_callback():
+                if on_stale is not None:
+                    on_stale()
                 return
             on_finished(result)
 
         def _handle_cancelled() -> None:
             _cleanup()
             if _is_stale_callback():
+                if on_stale is not None:
+                    on_stale()
                 return
             self.statusBar().showMessage(t("status.operation_cancelled"), 4000)
             if on_cancelled is not None:
@@ -1076,6 +1167,8 @@ class MainWindow(QMainWindow):
         def _handle_failed(error_msg: str) -> None:
             _cleanup()
             if _is_stale_callback():
+                if on_stale is not None:
+                    on_stale()
                 return
             if on_failed is not None:
                 on_failed(error_msg)
@@ -1275,6 +1368,7 @@ class MainWindow(QMainWindow):
         staged = DocumentLockManager()
         res = staged.acquire(file_path)
         if res.acquired:
+            self._staged_locks.add(staged)
             self._last_lock_heartbeat = time.monotonic()
             return "normal", staged
         staged.release()
@@ -1326,8 +1420,10 @@ class MainWindow(QMainWindow):
         return None, None
 
     def _release_staged_lock(self, staged_lock: DocumentLockManager | None) -> None:
-        if staged_lock is not None and staged_lock is not self._lock_manager:
-            staged_lock.release()
+        if staged_lock is not None:
+            self._staged_locks.discard(staged_lock)
+            if staged_lock is not self._lock_manager:
+                staged_lock.release()
 
     def _commit_staged_lock(
         self,
@@ -1336,6 +1432,8 @@ class MainWindow(QMainWindow):
         file_path: Path,
     ) -> None:
         """Swap in `staged_lock` and release the previous lock ONLY after load succeeds."""
+        if staged_lock is not None:
+            self._staged_locks.discard(staged_lock)
         if staged_lock is not None and staged_lock is not self._lock_manager:
             old_lock = self._lock_manager
             self._lock_manager = staged_lock
@@ -1476,6 +1574,7 @@ class MainWindow(QMainWindow):
             self._active_export_template = next_export_template
             self._lossy_save_confirmed = False
             self._clean_snapshot = snapshot
+            self._table_view.unfreeze_columns()
             self._table_view.show_all_columns()
             self._table_view.set_has_header_mode(cfg.has_header)
             self._snapshot_header_modes = {id(snapshot): bool(cfg.has_header)}
@@ -1520,6 +1619,7 @@ class MainWindow(QMainWindow):
             on_failed=lambda _err: self._restore_previous_lock_state(
                 *prev_lock, staged_lock=staged_lock
             ),
+            on_stale=lambda: self._release_staged_lock(staged_lock),
             replaces_document=True,
         )
         return True
@@ -1694,6 +1794,7 @@ class MainWindow(QMainWindow):
                 summary.ambiguous_count > 0 and repair_cfg.ambiguity_policy == "first_match"
             )
             self._clean_snapshot = _DIRTY_SENTINEL if repaired_modified else snapshot
+            self._table_view.unfreeze_columns()
             self._table_view.show_all_columns()
             self._table_view.set_has_header_mode(cfg.has_header)
             self._snapshot_header_modes = {id(snapshot): bool(cfg.has_header)}
@@ -1739,6 +1840,7 @@ class MainWindow(QMainWindow):
             on_failed=lambda _err: self._restore_previous_lock_state(
                 *prev_lock, staged_lock=staged_lock
             ),
+            on_stale=lambda: self._release_staged_lock(staged_lock),
             replaces_document=True,
         )
         return True
@@ -1975,6 +2077,14 @@ class MainWindow(QMainWindow):
     ) -> bool:
         """Save directly to `_current_file` using the remembered CSV dialect (Ctrl+S)."""
         self._commit_active_editors()
+        if self._pending_phantom_edits > 0:
+            prev = self._deferred_save_after_phantom
+            merged_close = close_after_save or (prev[0] if prev is not None else False)
+            merged_cb = on_saved_callback if on_saved_callback is not None else (
+                prev[1] if prev is not None else None
+            )
+            self._deferred_save_after_phantom = (merged_close, merged_cb)
+            return True
         snap = self._model.snapshot
         if snap is None:
             return False
@@ -2169,7 +2279,7 @@ class MainWindow(QMainWindow):
         target_path = Path(cfg.path)
         exported_snapshot = self._model.snapshot
 
-        def _on_exported() -> None:
+        def _on_exported(acquired_lock: DocumentLockManager | None = None) -> None:
             new_target = Path(cfg.path)
             is_partial_export = bool(
                 only_visible
@@ -2186,19 +2296,21 @@ class MainWindow(QMainWindow):
 
                 resolved_target = new_target.resolve()
                 if self._lock_manager.locked_target_path == resolved_target:
+                    self._release_staged_lock(acquired_lock)
                     self._dispatch_lock_heartbeat_async()
                     self._doc_open_mode = "normal"
+                elif acquired_lock is not None and acquired_lock.is_holding_lock:
+                    self._commit_staged_lock("normal", acquired_lock, new_target)
+                    self._doc_open_mode = "normal"
                 else:
-                    acq = self._lock_manager.acquire(new_target)
-                    if acq.acquired:
-                        self._last_lock_heartbeat = time.monotonic()
-                        self._doc_open_mode = "normal"
-                    else:
-                        self._doc_open_mode = "read_only"
+                    self._release_staged_lock(acquired_lock)
+                    self._doc_open_mode = "read_only"
 
                 self._clean_snapshot = exported_snapshot
                 self._lossy_save_confirmed = True
                 self._model.set_read_only(self._doc_open_mode == "read_only")
+            else:
+                self._release_staged_lock(acquired_lock)
 
             self._update_ui_state()
             self.statusBar().showMessage(
@@ -2219,6 +2331,17 @@ class MainWindow(QMainWindow):
                     self.close()
 
         def _start_export_task(skip_lock_check: bool) -> None:
+            is_partial_export = bool(
+                only_visible
+                and exported_snapshot is not None
+                and exported_snapshot.visible_rows < exported_snapshot.total_rows
+            )
+            need_target_lock = (
+                not is_partial_export
+                and self._lock_manager.locked_target_path != target_path.resolve()
+            )
+            export_staged_holder: list[DocumentLockManager | None] = [None]
+
             def _worker_fn(
                 cancel: CancelToken, progress: Callable[[int, str], None]
             ) -> tuple[str, Any]:
@@ -2233,7 +2356,20 @@ class MainWindow(QMainWindow):
                     progress=progress,
                     expected_fingerprint=expected_fingerprint,
                 )
+                if need_target_lock:
+                    new_lock = DocumentLockManager()
+                    acq = new_lock.acquire(target_path)
+                    if acq.acquired:
+                        export_staged_holder[0] = new_lock
+                        self._staged_locks.add(new_lock)
+                        return ("ok", new_lock)
+                    new_lock.release()
                 return ("ok", None)
+
+            def _release_export_staged(*_args: Any) -> None:
+                lk = export_staged_holder[0]
+                export_staged_holder[0] = None
+                self._release_staged_lock(lk)
 
             def _on_task_finished(result: Any) -> None:
                 if isinstance(result, tuple) and result[0] == "foreign_lock":
@@ -2266,13 +2402,18 @@ class MainWindow(QMainWindow):
                     if box.clickedButton() is btn_overwrite:
                         _start_export_task(skip_lock_check=True)
                     return
-                _on_exported()
+                acq_lock = result[1] if isinstance(result, tuple) and len(result) > 1 else None
+                export_staged_holder[0] = None
+                _on_exported(acq_lock)
 
             self._run_background_task(
                 title=t("tasks.save_title"),
                 initial_message=t("tasks.save_init", name=Path(cfg.path).name),
                 fn=_worker_fn,
                 on_finished=_on_task_finished,
+                on_cancelled=_release_export_staged,
+                on_failed=_release_export_staged,
+                on_stale=_release_export_staged,
             )
 
         _start_export_task(skip_lock_check=False)
@@ -2553,7 +2694,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self,
                 t("dialogs.goto.title"),
-                t("dialogs.goto.invalid_msg", spec=spec),
+                safe_plain_dialog_text(t("dialogs.goto.invalid_msg", spec=spec)),
             )
         elif status_hint:
             self.statusBar().showMessage(status_hint, 6000)
@@ -3199,9 +3340,16 @@ class MainWindow(QMainWindow):
             top_left == bottom_right
             and (not roles or int(Qt.ItemDataRole.EditRole) in roles)
         ):
-            self._report_formula_error_for_cell(
-                top_left.row(), top_left.column(), show_status=True
-            )
+            if not self._table_view.is_header_focused():
+                cur = self._table_view.currentIndex()
+                if (
+                    cur.isValid()
+                    and cur.row() == top_left.row()
+                    and cur.column() == top_left.column()
+                ):
+                    self._report_formula_error_for_cell(
+                        top_left.row(), top_left.column(), show_status=True
+                    )
             return
         # When a background page arrives covering the active cell, refresh the formula bar
         # unless the user is actively typing inside it.
@@ -3283,6 +3431,7 @@ class MainWindow(QMainWindow):
             or not (0 <= col < self._model.columnCount())
             or not (0 <= row < self._model.rowCount())
         ):
+            self._formula_bar.set_error_hint(None)
             self._formula_bar.set_cell_context(-1, -1, "")
             return
         disp_row = self._model.display_row_number(row)
@@ -3298,6 +3447,7 @@ class MainWindow(QMainWindow):
                     visible_row=row + 1,
                 )
         if self._model.is_phantom_cell(row, col):
+            self._formula_bar.set_error_hint(None)
             self._formula_bar.set_cell_context(
                 row,
                 col,
@@ -3517,7 +3667,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(
                 self,
                 t("dialogs.run_template.invalid_title"),
-                t("dialogs.run_template.load_error", error=exc),
+                safe_plain_dialog_text(t("dialogs.run_template.load_error", error=exc)),
             )
             return
 
@@ -3563,7 +3713,9 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self,
                 t("dialogs.run_template.done_title"),
-                t("dialogs.run_template.done_msg", name=recipe.name, path=out_p),
+                safe_plain_dialog_text(
+                    t("dialogs.run_template.done_msg", name=recipe.name, path=out_p)
+                ),
             )
 
         self._run_background_task(
@@ -3680,6 +3832,10 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:
         if not self._force_closing:
             self._commit_active_editors()
+            if self._pending_phantom_edits > 0:
+                event.ignore()
+                self._deferred_close_after_phantom = True
+                return
         if self._confirm_unsaved_on_close and not self._force_closing and self.is_dirty:
             box = QMessageBox(self)
             box.setTextFormat(Qt.TextFormat.PlainText)

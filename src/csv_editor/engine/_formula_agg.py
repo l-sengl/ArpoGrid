@@ -27,7 +27,13 @@ import polars as pl
 import pyarrow as pa
 
 from csv_editor.engine._out_of_core import compute_ooc_key_budget_bytes, scan_ipc_no_mmap
-from csv_editor.engine.calc_parser import ERR_DIV0, ERR_VALUE, CalcError, is_calc_error_value
+from csv_editor.engine.calc_parser import (
+    ERR_DIV0,
+    ERR_NUM,
+    ERR_VALUE,
+    CalcError,
+    is_calc_error_value,
+)
 from csv_editor.engine.exporter import (
     read_columns_as_polars_frame,
     read_row_ids_slice_numpy,
@@ -236,11 +242,16 @@ def parse_criteria(crit: Any) -> ParsedCriteria:
                     return ParsedCriteria(
                         mode="num_cmp", op=op, num_val=0.0 if f == 0.0 else f
                     )
-                unesc = unescape_calc_wildcards(rhs).lower()
+                unesc = unescape_calc_wildcards(rhs)
+                rhs_up = unesc.strip().upper()
+                if rhs_up in ("TRUE", "WAHR"):
+                    return ParsedCriteria(mode="bool", op=op, bool_val=True)
+                if rhs_up in ("FALSE", "FALSCH"):
+                    return ParsedCriteria(mode="bool", op=op, bool_val=False)
                 return ParsedCriteria(
                     mode="text_eq" if op == "=" else "text_ne",
                     op=op,
-                    text_val=unesc,
+                    text_val=unesc.lower(),
                 )
             # Relational operator: <, <=, >, >=
             rhs_num = parse_number_scalar(rhs)
@@ -256,7 +267,13 @@ def parse_criteria(crit: Any) -> ParsedCriteria:
     if plain_num is not None and math.isfinite(float(plain_num)):
         f = float(plain_num)
         return ParsedCriteria(mode="num_cmp", op="=", num_val=0.0 if f == 0.0 else f)
-    return ParsedCriteria(mode="text_eq", op="=", text_val=unescape_calc_wildcards(s).lower())
+    plain_unesc = unescape_calc_wildcards(s)
+    plain_up = plain_unesc.strip().upper()
+    if plain_up in ("TRUE", "WAHR"):
+        return ParsedCriteria(mode="bool", op="=", bool_val=True)
+    if plain_up in ("FALSE", "FALSCH"):
+        return ParsedCriteria(mode="bool", op="=", bool_val=False)
+    return ParsedCriteria(mode="text_eq", op="=", text_val=plain_unesc.lower())
 
 
 def _build_criteria_mask_expr(col_id: str, dtype: pl.DataType, crit: ParsedCriteria) -> pl.Expr:
@@ -295,11 +312,11 @@ def _build_criteria_mask_expr(col_id: str, dtype: pl.DataType, crit: ParsedCrite
         return ~is_empty
     if crit.mode == "bool":
         if is_bool_col:
-            return col.fill_null(False) == crit.bool_val if crit.bool_val else (
-                col.is_not_null() & (~col)
-            )
-        target_toks = ["TRUE", "WAHR"] if crit.bool_val else ["FALSE", "FALSCH"]
-        return str_e.str.strip_chars().str.to_uppercase().is_in(target_toks)
+            is_match = col.is_not_null() & (col == crit.bool_val)
+        else:
+            target_toks = ["TRUE", "WAHR"] if crit.bool_val else ["FALSE", "FALSCH"]
+            is_match = (~is_empty) & str_e.str.strip_chars().str.to_uppercase().is_in(target_toks)
+        return ~is_match if crit.op == "<>" else is_match
     if crit.mode == "num_cmp":
         assert crit.num_val is not None
         rhs = crit.num_val
@@ -497,10 +514,15 @@ def eval_conditional_agg_streaming(
     if func_name == "COUNTIF":
         return total_count
     if func_name == "SUMIF":
+        if not math.isfinite(total_sum):
+            raise CalcError(ERR_NUM, t("engine.formulas.err_invalid_num"))
         return total_sum
     if total_num_count == 0:
         raise CalcError(ERR_DIV0, t("engine.formulas.err_div_zero"))
-    return total_sum / total_num_count
+    avg_val = total_sum / total_num_count
+    if not math.isfinite(avg_val):
+        raise CalcError(ERR_NUM, t("engine.formulas.err_invalid_num"))
+    return avg_val
 
 
 # ---------------------------------------------------------------------------
@@ -796,16 +818,17 @@ class ConditionalAggLookup:
                 )
             else:
                 assert self.agg_ipc_path is not None
-                joined = (
-                    left_lf.join(
-                        scan_ipc_no_mmap(self.agg_ipc_path),
-                        on="__k",
-                        how="left",
-                        maintain_order="left",
+                with self.temp_store.polars_ooc_query():
+                    joined = (
+                        left_lf.join(
+                            scan_ipc_no_mmap(self.agg_ipc_path),
+                            on="__k",
+                            how="left",
+                            maintain_order="left",
+                        )
+                        .select("__val")
+                        .collect(engine="streaming")
                     )
-                    .select("__val")
-                    .collect(engine="streaming")
-                )
             raw_val = joined["__val"]
             if self.func_name == "AVERAGEIF":
                 val_s = raw_val.cast(pl.Float64).alias(self.val_alias)
@@ -815,6 +838,8 @@ class ConditionalAggLookup:
                     .select(
                         pl.when(pl.col("_v").is_null())
                         .then(pl.lit(ERR_DIV0))
+                        .when(~pl.col("_v").is_finite())
+                        .then(pl.lit(ERR_NUM))
                         .otherwise(None)
                         .cast(pl.String)
                         .alias(self.err_alias)
@@ -823,7 +848,21 @@ class ConditionalAggLookup:
                 )
             else:
                 val_s = raw_val.fill_null(0.0).cast(pl.Float64).alias(self.val_alias)
-                err_s = pl.repeat(None, n, dtype=pl.String, eager=True).alias(self.err_alias)
+                if self.func_name == "SUMIF" and bool((~val_s.is_finite()).any()):
+                    err_s = (
+                        pl.DataFrame({"_v": val_s})
+                        .lazy()
+                        .select(
+                            pl.when(~pl.col("_v").is_finite())
+                            .then(pl.lit(ERR_NUM))
+                            .otherwise(None)
+                            .cast(pl.String)
+                            .alias(self.err_alias)
+                        )
+                        .collect()[self.err_alias]
+                    )
+                else:
+                    err_s = pl.repeat(None, n, dtype=pl.String, eager=True).alias(self.err_alias)
 
         if dyn_mask is not None:
             dyn_idx_s = dyn_mask.arg_true()
@@ -1152,7 +1191,10 @@ def build_conditional_agg_lookup(
             agg_schema = pa.schema([pa.field("__k", pa.string()), pa.field("__val", pa.float64())])
             agg_ipc_path = temp_store.next_path(prefix="condagg_tbl", suffix=".arrow")
             wrote_any = False
-            with temp_store.create_writer(agg_ipc_path, agg_schema, force_disk=True) as agg_writer:
+            with (
+                temp_store.polars_ooc_query(),
+                temp_store.create_writer(agg_ipc_path, agg_schema, force_disk=True) as agg_writer,
+            ):
                 for batch_df in agg_lf.collect_batches(
                     chunk_size=BATCH_SIZE, lazy=True, engine="streaming"
                 ):
@@ -1251,71 +1293,3 @@ def build_conditional_agg_lookup(
         if agg_ipc_path is not None:
             _safe_remove_scratch(temp_store, agg_ipc_path)
         raise
-
-
-def build_hash_lookup_conditional_agg(
-    func_name: CondAggKind,
-    crit_col: ColumnRef,
-    crit_start: int,
-    crit_end: int,
-    sum_col: ColumnRef | None,
-    sum_start: int,
-    lookup_key_expr: pl.Expr,
-    snapshot: TableSnapshot,
-    overlay: EditOverlay,
-    temp_store: TempStore,
-    *,
-    abort_on_dynamic_key: bool = False,
-    cancel: CancelToken | None = None,
-) -> tuple[pl.Expr, pl.Expr | None] | None:
-    """Run a single O(N) 65k-batch hash aggregation and return `(val_expr, err_expr)`.
-
-    Backwards-compatible expression helper; `FormulaCompiler` uses `build_conditional_agg_lookup`
-    which supports OOC streaming left-joins and isolated dynamic wildcard/operator keys.
-    """
-    lookup = build_conditional_agg_lookup(
-        val_alias="__val",
-        err_alias="__err",
-        func_name=func_name,
-        crit_col=crit_col,
-        crit_start=crit_start,
-        crit_end=crit_end,
-        sum_col=sum_col,
-        sum_start=sum_start,
-        crit_expr=lookup_key_expr,
-        crit_kind="any",
-        snapshot=snapshot,
-        overlay=overlay,
-        temp_store=temp_store,
-        cancel=cancel,
-    )
-    try:
-        if lookup.agg_df is None and lookup.agg_ipc_path is None:
-            if func_name == "AVERAGEIF":
-                return pl.lit(None, dtype=pl.Float64), pl.lit(ERR_DIV0)
-            return pl.lit(0.0, dtype=pl.Float64), None
-        agg = (
-            lookup.agg_df
-            if lookup.agg_df is not None
-            else scan_ipc_no_mmap(lookup.agg_ipc_path).collect()  # type: ignore[arg-type]
-        )
-        keys_s = agg["__k"]
-        if abort_on_dynamic_key and bool(
-            keys_s.str.contains(r"^\x01S:(?:<>|<=|>=|<|>|=)|[*?]").any()
-        ):
-            return None
-        vals_s = agg["__val"]
-        if func_name in ("COUNTIF", "SUMIF"):
-            return (
-                lookup_key_expr.replace_strict(
-                    keys_s, vals_s, default=0.0, return_dtype=pl.Float64
-                ),
-                None,
-            )
-        val_expr = lookup_key_expr.replace_strict(
-            keys_s, vals_s, default=None, return_dtype=pl.Float64
-        )
-        err_expr = pl.when(val_expr.is_null()).then(pl.lit(ERR_DIV0)).otherwise(None)
-        return val_expr, err_expr
-    finally:
-        lookup.close()

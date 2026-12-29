@@ -56,7 +56,7 @@ fi
 
 # 2. Build ArpoGrid.app with PyInstaller
 rm -rf "${DIST_DIR}/ArpoGrid" "${APP_BUNDLE}" "${DMG_PATH}" "${DMG_PATH}.sha256"
-"${PYINSTALLER_RUN[@]}" --noconfirm --clean "${SCRIPT_DIR}/ArpoGrid.spec"
+ARPOGRID_RELEASE_VERSION="${APP_VERSION}" "${PYINSTALLER_RUN[@]}" --noconfirm --clean "${SCRIPT_DIR}/ArpoGrid.spec"
 
 if [[ ! -d "${APP_BUNDLE}" ]]; then
     echo "ERROR: Expected app bundle not found at ${APP_BUNDLE}" >&2
@@ -130,9 +130,14 @@ else
 fi
 
 # 5. Optional Code Signing
+ENTITLEMENTS_PLIST="${SCRIPT_DIR}/entitlements.plist"
 if [[ -n "${APPLE_DEVELOPER_ID:-}" ]]; then
     echo "==> Code-signing ${APP_BUNDLE} with identity: ${APPLE_DEVELOPER_ID}"
-    codesign --force --deep --options runtime --timestamp \
+    CODESIGN_ARGS=(--force --deep --options runtime --timestamp)
+    if [[ -f "${ENTITLEMENTS_PLIST}" ]]; then
+        CODESIGN_ARGS+=(--entitlements "${ENTITLEMENTS_PLIST}")
+    fi
+    codesign "${CODESIGN_ARGS[@]}" \
         --sign "${APPLE_DEVELOPER_ID}" \
         "${APP_BUNDLE}"
     codesign --verify --deep --strict --verbose=2 "${APP_BUNDLE}"

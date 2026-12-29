@@ -19,6 +19,7 @@ import pyarrow as pa
 from csv_editor.engine._arrow_utils import (
     arrow_to_string_series_with_batch_edits,
     build_pid_membership,
+    polars_series_to_display_str,
 )
 from csv_editor.engine._ops_filter_sort import (
     is_polars_regex_supported,
@@ -61,31 +62,48 @@ def _normalize_selection_blocks(
     """
     col_index = {c.col_id: (i, c) for i, c in enumerate(snapshot.columns)}
     n_vis = snapshot.visible_rows
-    clipped: list[tuple[int, int, set[int]]] = []
+    events: list[tuple[int, int, set[int]]] = []
     for sl, cids in selection_blocks:
-        start = max(0, 0 if sl.start is None else int(sl.start))
-        stop = min(n_vis, n_vis if sl.stop is None else int(sl.stop))
         idxs = {col_index[cid][0] for cid in cids if cid in col_index}
-        if start < stop and idxs:
-            clipped.append((start, stop, idxs))
-    if not clipped:
-        return []
-    bounds = sorted({b for s, e, _ in clipped for b in (s, e)})
-    segments: list[tuple[int, int, list[tuple[int, ColumnRef]]]] = []
-    for lo, hi in zip(bounds, bounds[1:], strict=False):
-        cols: set[int] = set()
-        for s, e, idxs in clipped:
-            if s <= lo and hi <= e:
-                cols |= idxs
-        if not cols:
+        if not idxs or n_vis <= 0:
             continue
-        ordered = [(i, snapshot.columns[i]) for i in sorted(cols)]
-        if segments and segments[-1][1] == lo and [i for i, _ in segments[-1][2]] == [
-            i for i, _ in ordered
-        ]:
-            segments[-1] = (segments[-1][0], hi, ordered)
+        start, stop, step = sl.indices(n_vis)
+        if step == 1:
+            if start < stop:
+                events.append((start, 1, idxs))
+                events.append((stop, -1, idxs))
         else:
-            segments.append((lo, hi, ordered))
+            for r in range(start, stop, step):
+                events.append((r, 1, idxs))
+                events.append((r + 1, -1, idxs))
+    if not events:
+        return []
+    events.sort(key=lambda e: e[0])
+    active_counts: dict[int, int] = {}
+    segments: list[tuple[int, int, list[tuple[int, ColumnRef]]]] = []
+    idx = 0
+    total_events = len(events)
+    prev_pos = events[0][0]
+    while idx < total_events:
+        pos = events[idx][0]
+        if pos > prev_pos and active_counts:
+            ordered = [(i, snapshot.columns[i]) for i in sorted(active_counts)]
+            if segments and segments[-1][1] == prev_pos and [i for i, _ in segments[-1][2]] == [
+                i for i, _ in ordered
+            ]:
+                segments[-1] = (segments[-1][0], pos, ordered)
+            else:
+                segments.append((prev_pos, pos, ordered))
+        while idx < total_events and events[idx][0] == pos:
+            _, delta, col_idxs = events[idx]
+            for c_i in col_idxs:
+                new_cnt = active_counts.get(c_i, 0) + delta
+                if new_cnt <= 0:
+                    active_counts.pop(c_i, None)
+                else:
+                    active_counts[c_i] = new_cnt
+            idx += 1
+        prev_pos = pos
     return segments
 
 
@@ -97,7 +115,7 @@ def _expand_polars_replacement(match: re.Match[str], template: str) -> str:
         if m.group(0) == "$$":
             return "$"
         try:
-            return match.group(int(tok) if tok.isdigit() else tok) or ""
+            return match.group(int(tok) if (tok.isascii() and tok.isdigit()) else tok) or ""
         except (IndexError, re.error):
             return ""
 
@@ -197,23 +215,7 @@ def find_next_op(
                 s = s.slice(row_offset, row_limit - row_offset)
             if s.null_count() == len(s):
                 continue
-            if s.dtype == pl.Boolean and case_sensitive:
-                as_str = (
-                    pl.DataFrame({"_v": s})
-                    .select(
-                        pl.when(pl.col("_v"))
-                        .then(pl.lit("True"))
-                        .when(~pl.col("_v"))
-                        .then(pl.lit("False"))
-                        .otherwise(None)
-                        .alias("_v")
-                    )
-                    .to_series()
-                )
-            elif s.dtype == pl.String:
-                as_str = s
-            else:
-                as_str = s.cast(pl.String, strict=False)
+            as_str = polars_series_to_display_str(s)
 
             if regex:
                 matched = as_str.str.contains(polars_pattern, literal=False).fill_null(False)
@@ -441,7 +443,7 @@ def _backfill_lazy_string_sidecar(
             prev_s = arrow_to_string_series_with_batch_edits(
                 prev_arr, prev_expected, physical_name, edits_by_batch.get(prev_b)
             )
-            out_arr = prev_s.to_arrow().cast(pa.string())
+            out_arr = prev_s.to_arrow().cast(schema.field(0).type)
             writer.write_batch(pa.RecordBatch.from_arrays([out_arr], schema=schema))
     except BaseException:
         try:
@@ -552,7 +554,7 @@ def replace_all_op(
                 else:
                     cnt = text.count(query)
                     new_text = text.replace(query, replacement) if cnt > 0 else text
-                if cnt > 0:
+                if cnt > 0 and new_text != text:
                     total_matches += cnt
                     ins_upd[pid] = new_text
         edits_by_col_batch[col.col_id] = eb
@@ -583,7 +585,7 @@ def replace_all_op(
                 ]
                 n_g = len(g_entries)
                 phys_names = [col.physical_name or col.col_id for _idx, col in g_entries]
-                schemas = [pa.schema([pa.field(pn, pa.string())]) for pn in phys_names]
+                schemas = [pa.schema([pa.field(pn, pa.large_string())]) for pn in phys_names]
                 writers: list[ManagedIpcWriter | None] = [None] * n_g
                 sidecar_paths: list[Path | None] = [None] * n_g
                 col_phys_matches = [0] * n_g
@@ -636,7 +638,7 @@ def replace_all_op(
                                     lambda m: _expand_polars_replacement(m, replacement),
                                     cell_val,
                                 )
-                                if cnt > 0:
+                                if cnt > 0 and new_val != cell_val:
                                     changed_any = True
                                     if sub_live is None or bool(sub_live[row_off]):
                                         cnt_here += cnt
@@ -654,17 +656,19 @@ def replace_all_op(
                             )
                             raw_cnt = int(counts_s.sum() or 0)
                             if raw_cnt > 0:
-                                cnt_here = (
-                                    int(counts_s.filter(sub_live_s).sum() or 0)
-                                    if sub_live_s is not None
-                                    else raw_cnt
+                                replaced_cand = str_series.str.replace_all(
+                                    polars_pattern,
+                                    eff_polars_replacement,
+                                    literal=polars_literal,
                                 )
+                                changed_mask = (replaced_cand != str_series).fill_null(False)
+                                if sub_live_s is not None:
+                                    eff_mask = sub_live_s & changed_mask
+                                else:
+                                    eff_mask = changed_mask
+                                cnt_here = int(counts_s.filter(eff_mask).sum() or 0)
                                 replaced = (
-                                    str_series.str.replace_all(
-                                        polars_pattern,
-                                        eff_polars_replacement,
-                                        literal=polars_literal,
-                                    )
+                                    replaced_cand
                                     if (cnt_here > 0 or writers[g_i] is not None)
                                     else str_series
                                 )
@@ -692,7 +696,7 @@ def replace_all_op(
 
                         w = writers[g_i]
                         if w is not None:
-                            out_arr = replaced.to_arrow().cast(pa.string())
+                            out_arr = replaced.to_arrow().cast(pa.large_string())
                             w.write_batch(
                                 pa.RecordBatch.from_arrays([out_arr], schema=schemas[g_i])
                             )
@@ -725,7 +729,18 @@ def replace_all_op(
                         temp_store.remove_file(sc_path_opt)
 
         if inserted_updates_by_col:
-            cur_overlay = cur_overlay.with_edits(inserted_updates_by_col)
+            updated_col_map = {c.col_id: c for c in updated_cols}
+            coerced_inserted: dict[str, dict[int, Any]] = {}
+            for cid, upd in inserted_updates_by_col.items():
+                target_dt = updated_col_map[cid].dtype
+                if target_dt in (pl.Int64, pl.Float64):
+                    coerced_inserted[cid] = {
+                        pid: coerce_value_for_column_dtype(val, target_dt)
+                        for pid, val in upd.items()
+                    }
+                else:
+                    coerced_inserted[cid] = upd
+            cur_overlay = cur_overlay.with_edits(coerced_inserted)
     except BaseException:
         for w in open_writers:
             try:
@@ -979,7 +994,7 @@ def replace_in_selection_op(
                 ]
                 n_g = len(g_entries)
                 phys_names = [col.physical_name or col.col_id for _idx, col in g_entries]
-                schemas = [pa.schema([pa.field(pn, pa.string())]) for pn in phys_names]
+                schemas = [pa.schema([pa.field(pn, pa.large_string())]) for pn in phys_names]
                 writers: list[ManagedIpcWriter | None] = [None] * n_g
                 sidecar_paths: list[Path | None] = [None] * n_g
                 col_phys_matches = [0] * n_g
@@ -1100,7 +1115,7 @@ def replace_in_selection_op(
 
                         w = writers[g_i]
                         if w is not None:
-                            out_arr = out_series.to_arrow().cast(pa.string())
+                            out_arr = out_series.to_arrow().cast(pa.large_string())
                             w.write_batch(
                                 pa.RecordBatch.from_arrays([out_arr], schema=schemas[g_i])
                             )
@@ -1132,7 +1147,18 @@ def replace_in_selection_op(
                         temp_store.remove_file(sc_path_opt)
 
             if inserted_updates_by_cid:
-                cur_overlay = cur_overlay.with_edits(inserted_updates_by_cid)
+                updated_col_map = {c.col_id: c for c in updated_cols}
+                coerced_sel_ins: dict[str, dict[int, Any]] = {}
+                for cid, upd in inserted_updates_by_cid.items():
+                    target_dt = updated_col_map[cid].dtype
+                    if target_dt in (pl.Int64, pl.Float64):
+                        coerced_sel_ins[cid] = {
+                            pid: coerce_value_for_column_dtype(val, target_dt)
+                            for pid, val in upd.items()
+                        }
+                    else:
+                        coerced_sel_ins[cid] = upd
+                cur_overlay = cur_overlay.with_edits(coerced_sel_ins)
         except BaseException:
             for w in open_writers:
                 try:

@@ -22,8 +22,10 @@ import math
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
 from typing import Any, Literal
 
+import numpy as np
 import polars as pl
 
 from csv_editor.engine._formula_agg import (
@@ -143,6 +145,37 @@ class CompiledFormula:
         """Deterministically release any OOC scratch files owned by conditional aggregates."""
         for lk in self.cond_agg_lookups:
             lk.close()
+
+
+def _round_decimal_half_up_series(s: pl.Series, digits: int) -> pl.Series:
+    """Fast Rust `round()` with exact `Decimal(str(x))` `ROUND_HALF_UP` at midpoint ties."""
+    base = s.round(digits, mode="half_away_from_zero")
+    if s.len() == 0 or s.null_count() == s.len():
+        return base
+    arr = s.cast(pl.Float64, strict=False).to_numpy(writable=False)
+    scale = 10.0**digits
+    with np.errstate(over="ignore", invalid="ignore"):
+        abs_arr = np.abs(arr)
+        near_half = (
+            np.isfinite(arr)
+            & (abs_arr < float(1 << 53))
+            & ((abs_arr * scale) < 1e14)
+            & (np.abs(((abs_arr * scale) % 1.0) - 0.5) < 1e-11)
+        )
+    hit_idxs = np.flatnonzero(near_half)
+    if hit_idxs.size == 0:
+        return base
+    out = base.cast(pl.Float64, strict=False).to_numpy(writable=True).copy()
+    quant = Decimal(f"1E{-digits}")
+    with localcontext() as ctx:
+        ctx.prec = 400
+        for idx in hit_idxs:
+            try:
+                val = Decimal(str(float(arr[idx])))
+                out[idx] = float(val.quantize(quant, rounding=ROUND_HALF_UP))
+            except (InvalidOperation, ValueError, OverflowError):
+                pass
+    return pl.Series(s.name, out, dtype=pl.Float64)
 
 
 def _err_node(code: str, kind: _NodeKind = "num") -> _CompiledNode:
@@ -602,7 +635,13 @@ class _CompileSession:
             if left.kind == "bool" and right.kind == "bool":
                 lb = left.val.cast(pl.Boolean, strict=False)
                 rb = right.val.cast(pl.Boolean, strict=False)
-                return _CompiledNode(val=_apply_cmp(node.op, lb, rb), err=err, kind="bool")
+                both_bool = lb.is_not_null() & rb.is_not_null()
+                cmp_b = (
+                    pl.when(both_bool)
+                    .then(_apply_cmp(node.op, lb, rb))
+                    .otherwise(_apply_cmp(node.op, self._str_expr(left), self._str_expr(right)))
+                )
+                return _CompiledNode(val=cmp_b, err=err, kind="bool")
             if left.kind == "num" and right.kind == "num":
                 ln = left.val.cast(pl.Float64, strict=False).fill_null(0.0)
                 rn = right.val.cast(pl.Float64, strict=False).fill_null(0.0)
@@ -941,18 +980,23 @@ class _CompileSession:
             if digits == 0:
                 rounded = num.round(0, mode="half_away_from_zero")
             elif digits > 0:
-                scale = 10.0**digits
-                adj = pl.when(num.abs() * scale < 1e14).then(num * (1.0 + 1e-15)).otherwise(num)
+                _d = digits
+
+                def _round_batch(ser: pl.Series, _digits: int = _d) -> pl.Series:
+                    return _round_decimal_half_up_series(ser, _digits)
+
                 rounded = (
                     pl.when(num.abs() >= float(1 << 53))
                     .then(num)
-                    .otherwise(adj.round(digits, mode="half_away_from_zero"))
+                    .otherwise(num.map_batches(_round_batch, return_dtype=pl.Float64))
                 )
             else:
                 inv = 10.0 ** (-digits)
                 rounded = (num / inv).round(0, mode="half_away_from_zero") * inv
             rounded = pl.when(rounded == 0.0).then(0.0).otherwise(rounded)
-            return _CompiledNode(val=rounded, err=err, kind="num")
+            return _CompiledNode(
+                val=rounded, err=_coalesce_errs(err, _overflow_err(rounded)), kind="num"
+            )
 
         if canon == "ABS":
             if len(node.args) != 1:
@@ -1401,9 +1445,7 @@ class _CompileSession:
             yn, yerr = self._arith_num(ay)
             mn, merr = self._arith_num(am)
             dn, derr = self._arith_num(ad)
-            iso_e, num_err = build_date_from_ymd_expr(
-                yn.cast(pl.Int64), mn.cast(pl.Int64), dn.cast(pl.Int64)
-            )
+            iso_e, num_err = build_date_from_ymd_expr(yn, mn, dn)
             return _CompiledNode(
                 val=iso_e,
                 err=_coalesce_errs(yerr, merr, derr, num_err),
@@ -1470,7 +1512,14 @@ class _CompileSession:
                         self._temp_store,
                         cancel=self._cancel,
                     )
-                    cached_agg = (float(agg_val), None)
+                    if is_calc_error_value(agg_val):
+                        cached_agg = (None, str(agg_val))
+                    else:
+                        f_agg = float(agg_val)
+                        if not math.isfinite(f_agg):
+                            cached_agg = (None, ERR_NUM)
+                        else:
+                            cached_agg = (f_agg, None)
                 except CalcError as exc:
                     cached_agg = (None, exc.code)
                 self._range_agg_cache[cache_key] = cached_agg
@@ -1552,12 +1601,18 @@ class _CompileSession:
             return _CompiledNode(val=cnt_e.cast(pl.Float64), err=None, kind="num")
         if canon == "SUM":
             sum_e = pl.sum_horizontal([e.fill_null(0.0) for e in num_exprs])
-            return _CompiledNode(val=sum_e, err=agg_err, kind="num")
+            return _CompiledNode(
+                val=sum_e, err=_coalesce_errs(agg_err, _overflow_err(sum_e)), kind="num"
+            )
         if canon == "AVG":
             sum_e = pl.sum_horizontal([e.fill_null(0.0) for e in num_exprs])
             div0 = pl.when(cnt_e == 0).then(pl.lit(ERR_DIV0)).otherwise(None)
             val_e = pl.when(cnt_e > 0).then(sum_e / cnt_e.cast(pl.Float64)).otherwise(None)
-            return _CompiledNode(val=val_e, err=_coalesce_errs(agg_err, div0), kind="num")
+            return _CompiledNode(
+                val=val_e,
+                err=_coalesce_errs(agg_err, div0, _overflow_err(val_e)),
+                kind="num",
+            )
         if canon == "MIN":
             min_e = pl.min_horizontal(num_exprs).fill_null(0.0)
             return _CompiledNode(val=min_e, err=agg_err, kind="num")
@@ -1672,7 +1727,10 @@ class _CompileSession:
                 )
             except CalcError as exc:
                 return _err_node(exc.code, "num")
-            return _CompiledNode(val=pl.lit(float(agg_val)), err=None, kind="num")
+            f_cagg = float(agg_val)
+            if not math.isfinite(f_cagg):
+                return _err_node(ERR_NUM, "num")
+            return _CompiledNode(val=pl.lit(f_cagg), err=None, kind="num")
 
         # Case 2: Row-wise relative criteria -> Bounded-RAM / OOC streaming left-join
         if len(crit_cols) != 1 or (sum_cols is not None and len(sum_cols) != 1):

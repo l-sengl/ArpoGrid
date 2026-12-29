@@ -258,6 +258,8 @@ def test_apply_memory_mode_eco_async_and_lock_heartbeat_async(qtbot, tmp_path: P
     engine = CsvEngine(memory_mode="auto")
     win = MainWindow(engine=engine, confirm_unsaved_on_close=False)
     qtbot.addWidget(win)
+    # Guard against persisted host QSettings forcing "eco" before the RAM-First setup
+    win.engine.set_memory_mode("auto")
     snap = win.engine.load_csv(CsvImportConfig(path=csv_path, delimiter=";"))
     win.table_model.set_snapshot(snap)
     assert win.engine.get_memory_status().in_memory_files > 0
@@ -265,9 +267,16 @@ def test_apply_memory_mode_eco_async_and_lock_heartbeat_async(qtbot, tmp_path: P
     bg_calls: list[str] = []
     orig_bg = win._run_background_task
 
-    def _spy_bg(title, initial_message, fn, on_finished, on_cancelled=None):
+    def _spy_bg(title, initial_message, fn, on_finished, on_cancelled=None, **kwargs):
         bg_calls.append(title)
-        return orig_bg(title, initial_message, fn, on_finished, on_cancelled=on_cancelled)
+        return orig_bg(
+            title,
+            initial_message,
+            fn,
+            on_finished,
+            on_cancelled=on_cancelled,
+            **kwargs,
+        )
 
     with patch.object(win, "_run_background_task", side_effect=_spy_bg):
         win.apply_memory_mode("eco", persist=False)

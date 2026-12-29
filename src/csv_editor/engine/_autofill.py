@@ -23,11 +23,13 @@ from csv_editor.engine._arrow_utils import (
     arrow_to_polars_type,
     cast_arrow_array_lossless,
     coerce_for_arrow,
+    guard_int64_to_float64_precision,
     infer_arrow_type_from_sample,
     materialize_extra_rows,
     polars_to_arrow_type,
     resolve_target_arrow_type,
     resolve_visual_rows,
+    to_sidecar_arrow_type,
     try_parse_float,
 )
 from csv_editor.engine._formula_recalc import (
@@ -389,7 +391,15 @@ def stream_fill_column_to_sidecar(
     for bucket in edits_by_batch.values():
         for _, v in bucket:
             sample_vals.append(v)
-    target_arrow_type = resolve_target_arrow_type(base_arrow_type, sample_vals)
+    target_arrow_type = to_sidecar_arrow_type(
+        guard_int64_to_float64_precision(
+            col_ref,
+            base_arrow_type,
+            resolve_target_arrow_type(base_arrow_type, sample_vals),
+            temp_store,
+            cancel=cancel,
+        )
+    )
     coerced_fill = coerce_for_arrow(fill_value, target_arrow_type)
     coerced_cyclic: list[Any] | None = (
         [coerce_for_arrow(v, target_arrow_type) for v in cyclic_pattern]
@@ -605,7 +615,7 @@ def stream_compiled_formula_to_sidecar(
 
     writer: ManagedIpcWriter | None = None
     schema: pa.Schema | None = None
-    target_arrow_type: pa.DataType = pa.string()
+    target_arrow_type: pa.DataType = pa.large_string()
     date_format_hints: dict[str, list[str]] = {}
 
     try:
@@ -713,7 +723,9 @@ def stream_compiled_formula_to_sidecar(
             else:
                 assert vals is not None
                 if writer is None:
-                    target_arrow_type = infer_arrow_type_from_sample(vals)
+                    target_arrow_type = to_sidecar_arrow_type(
+                        infer_arrow_type_from_sample(vals)
+                    )
                     schema = pa.schema([pa.field(physical_name, target_arrow_type)])
                     writer = temp_store.create_writer(sidecar_path, schema)
 
@@ -837,8 +849,8 @@ def fill_selection_on_snapshot(
     created_sidecars: list[Path] = []
 
     try:
-        if isinstance(value_or_formula, str) and value_or_formula.startswith("="):
-            compiler = FormulaCompiler(snapshot, cur_overlay, temp_store)
+        if isinstance(value_or_formula, str) and value_or_formula.lstrip().startswith("="):
+            work_snapshot = snapshot
             base_col_idx = col_idx_map[unique_col_ids[0]]
             cached_mask: tuple[tuple[int, int] | None, np.ndarray | None, list[int]] | None = None
             cached_vlist: list[int] | None = None
@@ -855,6 +867,7 @@ def fill_selection_on_snapshot(
                     target_count + cur_overlay.col_edit_count(cid) > OVERLAY_PROMOTION_THRESHOLD
                     or target_count > 10_000
                 )
+                compiler = FormulaCompiler(work_snapshot, cur_overlay, temp_store)
                 compiled = compiler.try_compile(
                     col_formula,
                     source_row=start,
@@ -871,7 +884,7 @@ def fill_selection_on_snapshot(
                         ref_cols = tuple(col_map[rcid] for rcid in compiled.referenced_col_ids)
                         new_ref, cur_overlay = stream_compiled_formula_to_sidecar(
                             col_ref=updated_cols[c_idx],
-                            snapshot=snapshot,
+                            snapshot=work_snapshot,
                             overlay=cur_overlay,
                             expr=compiled.expr,
                             ref_cols=ref_cols,
@@ -889,6 +902,8 @@ def fill_selection_on_snapshot(
                         if new_ref.ipc_path is not None:
                             created_sidecars.append(new_ref.ipc_path)
                         updated_cols[c_idx] = new_ref
+                        col_map[cid] = new_ref
+                        work_snapshot = replace(snapshot, columns=tuple(updated_cols))
                         _drop_formulas_in_target_selection(
                             new_formulas,
                             cid,
@@ -948,7 +963,7 @@ def fill_selection_on_snapshot(
                         for vrow, pid in zip(cached_vlist, cached_pids, strict=True):
                             col_fmap[pid] = shift_calc_formula(col_formula, vrow - start)
                     else:
-                        refs_self = cid in collect_referenced_col_ids(col_formula, snapshot)
+                        refs_self = cid in collect_referenced_col_ids(col_formula, work_snapshot)
                         col_updates: dict[int, Any] = {}
                         if refs_self:
                             eval_overlay, scratch_map = cur_overlay.with_mutable_scratch((cid,))
@@ -964,7 +979,7 @@ def fill_selection_on_snapshot(
                             delta = vrow - start
                             val_r = evaluate_calc_formula(
                                 col_formula,
-                                snapshot,
+                                work_snapshot,
                                 eval_overlay,
                                 temp_store,
                                 row_shift=delta,
@@ -974,6 +989,10 @@ def fill_selection_on_snapshot(
                                 scratch_col[pid] = val_r
                             if target_count <= 10_000:
                                 col_fmap[pid] = shift_calc_formula(col_formula, delta)
+                            else:
+                                col_fmap.pop(pid, None)
+                        if not col_fmap:
+                            new_formulas.pop(cid, None)
                         cur_overlay = cur_overlay.with_edits({cid: col_updates})
                 finally:
                     if compiled is not None:
@@ -1818,6 +1837,10 @@ def fill_right_columns_op(
     col_deltas: list[int] | None = None,
     cancel: CancelToken | None = None,
     progress: ProgressCallback = noop_progress,
+    *,
+    formula_errors_out: dict[str, dict[int, str | None]] | None = None,
+    recalc_out: list[RecalcResult] | None = None,
+    run_recalc: bool = True,
 ) -> tuple[tuple[ColumnRef, ...], EditOverlay, dict[str, dict[int, str]]] | None:
     """Copy/shift values and Calc formulas from `src_col_id` into `dst_col_ids`."""
     start, stop, step = row_slice.indices(snapshot.visible_rows)
@@ -1844,6 +1867,46 @@ def fill_right_columns_op(
     new_formulas = {k: dict(v) for k, v in cur_formulas.items()}
     src_col_ref = snapshot.columns[src_idx]
     created_sidecars: list[Path] = []
+    last_vrow = tgt_vrows[-1]
+
+    def _finish_fill_right(
+        cols_tuple: tuple[ColumnRef, ...],
+        ov: EditOverlay,
+    ) -> tuple[tuple[ColumnRef, ...], EditOverlay, dict[str, dict[int, str]]]:
+        final_cols = cols_tuple
+        final_ov = ov
+        if run_recalc and has_active_formulas(new_formulas):
+            recalc_snap = replace(snapshot, columns=final_cols)
+            changed_ranges = [(col_idx_map[cid], start, last_vrow) for cid in dst_col_ids]
+            recalc = recalculate_dependent_formulas(
+                snapshot=recalc_snap,
+                overlay=final_ov,
+                cur_formulas=new_formulas,
+                temp_store=temp_store,
+                changed_ranges=changed_ranges,
+                include_changed_formulas=False,
+                formula_errors_out=formula_errors_out,
+                cancel=cancel,
+                progress=progress,
+            )
+            final_ov = recalc.overlay
+            if recalc_out is not None:
+                recalc_out.append(recalc)
+        pre_promo = {c.ipc_path for c in final_cols if c.ipc_path is not None}
+        final_cols, final_ov = promote_oversized_columns(
+            columns=final_cols,
+            physical_row_count=snapshot.physical_row_count,
+            overlay=final_ov,
+            temp_store=temp_store,
+            threshold=OVERLAY_PROMOTION_THRESHOLD,
+            cancel=cancel,
+            progress=progress,
+        )
+        for c in final_cols:
+            if c.ipc_path is not None and c.ipc_path not in pre_promo:
+                created_sidecars.append(c.ipc_path)
+        progress(100, t("engine.csv_engine.fill_right_done"))
+        return final_cols, final_ov, new_formulas
 
     try:
         global_limit = global_overlay_limit_for_mode(temp_store.memory_mode)
@@ -1877,8 +1940,7 @@ def fill_right_columns_op(
                     is_date=src_col_ref.is_date,
                 )
                 new_formulas.pop(dst_cid, None)
-            progress(100, t("engine.csv_engine.fill_right_done"))
-            return tuple(updated_cols), cur_overlay, new_formulas
+            return _finish_fill_right(tuple(updated_cols), cur_overlay)
 
         # Bounded-RAM streaming sidecar path (works for identity, filtered, sorted & stepped views)
         needs_stream_fr = (
@@ -1904,7 +1966,7 @@ def fill_right_columns_op(
                 sidecar_path = temp_store.next_path(prefix="sidecar", suffix=".arrow")
                 writer: ManagedIpcWriter | None = None
                 schema: pa.Schema | None = None
-                target_arrow_type: pa.DataType = pa.string()
+                target_arrow_type: pa.DataType = pa.large_string()
                 try:
                     for b_idx in range(num_batches):
                         if cancel is not None:
@@ -2000,7 +2062,9 @@ def fill_right_columns_op(
                         else:
                             assert vals is not None
                             if writer is None:
-                                target_arrow_type = infer_arrow_type_from_sample(vals)
+                                target_arrow_type = to_sidecar_arrow_type(
+                                    infer_arrow_type_from_sample(vals)
+                                )
                                 schema = pa.schema([pa.field(physical_name, target_arrow_type)])
                                 writer = temp_store.create_writer(sidecar_path, schema)
                             assert schema is not None
@@ -2041,6 +2105,8 @@ def fill_right_columns_op(
                     physical_name=physical_name,
                     dtype=arrow_to_polars_type(target_arrow_type),
                 )
+                if dst_cid == src_col_id:
+                    src_col_ref = updated_cols[d_idx]
                 cur_overlay = cur_overlay.without_physical_edits(dst_cid, phys_count)
                 _drop_formulas_in_target_selection(
                     new_formulas,
@@ -2059,8 +2125,7 @@ def fill_right_columns_op(
                     {dst_cid: dict(ins_map) for dst_cid in dst_col_ids}
                 )
 
-            progress(100, t("engine.csv_engine.fill_right_done"))
-            return tuple(updated_cols), cur_overlay, new_formulas
+            return _finish_fill_right(tuple(updated_cols), cur_overlay)
 
         # Standard chunked overlay path (+ automatic sidecar promotion if > 100k)
         edits_by_col: dict[str, dict[int, Any]] = {cid: {} for cid in dst_col_ids}
@@ -2098,23 +2163,8 @@ def fill_right_columns_op(
             progress(pct, t("engine.csv_engine.fill_right_running"))
 
         new_overlay = cur_overlay.with_edits(edits_by_col)
-        pre_promo_paths = {c.ipc_path for c in snapshot.columns if c.ipc_path is not None}
-        new_cols, new_overlay = promote_oversized_columns(
-            columns=snapshot.columns,
-            physical_row_count=snapshot.physical_row_count,
-            overlay=new_overlay,
-            temp_store=temp_store,
-            threshold=OVERLAY_PROMOTION_THRESHOLD,
-            cancel=cancel,
-            progress=progress,
-        )
-        for c in new_cols:
-            if c.ipc_path is not None and c.ipc_path not in pre_promo_paths:
-                created_sidecars.append(c.ipc_path)
+        return _finish_fill_right(snapshot.columns, new_overlay)
     except BaseException:
         for p in created_sidecars:
             temp_store.remove_file(p)
         raise
-
-    progress(100, t("engine.csv_engine.fill_right_done"))
-    return new_cols, new_overlay, new_formulas

@@ -7,6 +7,7 @@ No PySide6 / Qt imports are permitted in this module.
 from __future__ import annotations
 
 import uuid
+from bisect import bisect_right
 from collections.abc import Iterator, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -23,6 +24,7 @@ from csv_editor.engine._arrow_utils import (
     is_filtered_unsorted,
     iter_row_id_chunks,
     iter_view_row_id_and_base_idx_chunks,
+    polars_series_to_display_str,
     resolve_visual_rows,
     write_row_id_chunks,
     write_view_row_id_chunks_with_base_idx,
@@ -92,23 +94,37 @@ def _polars_accumulate_series(
         return (n, 0, 0, 0.0, None, None)
 
     ne = stripped.filter(ne_mask)
-    f_direct = ne.cast(pl.Float64, strict=False)
+    no_underscore = ~ne.str.contains("_", literal=True)
+    f_direct = (
+        pl.DataFrame({"c": ne, "ok": no_underscore})
+        .select(
+            pl.when(pl.col("ok"))
+            .then(pl.col("c").cast(pl.Float64, strict=False))
+            .otherwise(None)
+            .alias("v")
+        )
+        .get_column("v")
+    )
 
-    # Fast check: only run German decimal normalization on values that failed direct float cast
-    # and actually contain a comma.
-    comma_mask = f_direct.is_null() & ne.str.contains(",", literal=True)
+    # Fast check: only run DE/US thousands & decimal-comma normalization on values that
+    # failed direct float cast, contain a comma, and have no underscores (matches try_parse_float).
+    comma_mask = f_direct.is_null() & no_underscore & ne.str.contains(",", literal=True)
     if comma_mask.any():
         cand = ne.filter(comma_mask)
         has_dot = cand.str.contains(".", literal=True)
-        de_single = (
-            (~has_dot)
-            & (cand.str.count_matches(",", literal=True) == 1)
+        de_single = (~has_dot) & (cand.str.count_matches(",", literal=True) == 1)
+        de_thousands = has_dot & cand.str.contains(
+            r"^[+-]?\d{1,3}(?:\.\d{3})+,\d+$", literal=False
         )
-        de_thousands = has_dot & cand.str.contains(r"\.[^,]*,[^.]*$", literal=False)
-        de_df = pl.DataFrame({"c": cand, "s": de_single, "t": de_thousands})
+        us_thousands = cand.str.contains(
+            r"^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$", literal=False
+        )
+        de_df = pl.DataFrame(
+            {"c": cand, "s": de_single, "dt": de_thousands, "ut": us_thousands}
+        )
         de_nums = (
             de_df.select(
-                pl.when(pl.col("t"))
+                pl.when(pl.col("dt"))
                 .then(
                     pl.col("c")
                     .str.replace_all(".", "", literal=True)
@@ -116,6 +132,8 @@ def _polars_accumulate_series(
                 )
                 .when(pl.col("s"))
                 .then(pl.col("c").str.replace(",", ".", literal=True))
+                .when(pl.col("ut"))
+                .then(pl.col("c").str.replace_all(",", "", literal=True))
                 .otherwise(None)
                 .cast(pl.Float64, strict=False)
                 .alias("v")
@@ -186,11 +204,17 @@ def compute_selection_stats_op(
         return SelectionStats(cell_count=0, non_empty_count=0, numeric_count=0)
 
     col_map = {c.col_id: c for c in snapshot.columns}
-    target_cols = tuple(col_map[cid] for cid in col_ids if cid in col_map)
+    seen_cids: set[str] = set()
+    unique_target_cols: list[ColumnRef] = []
+    for cid in col_ids:
+        if cid in col_map and cid not in seen_cids:
+            seen_cids.add(cid)
+            unique_target_cols.append(col_map[cid])
+    target_cols = tuple(unique_target_cols)
     if not target_cols:
         return SelectionStats(cell_count=0, non_empty_count=0, numeric_count=0)
 
-    # Normalize & merge slices
+    # Normalize, merge & deduplicate slices (including overlapping stepped slices)
     intervals: list[tuple[int, int]] = []
     extra_indices: list[int] = []
     for sl in row_ranges:
@@ -212,6 +236,21 @@ def compute_selection_stats_op(
                 merged_intervals.append((cur_s, cur_e))
                 cur_s, cur_e = s, e
         merged_intervals.append((cur_s, cur_e))
+
+    if extra_indices:
+        interval_starts = [s for s, _ in merged_intervals]
+        dedup_extra: list[int] = []
+        seen_extra: set[int] = set()
+        for r in extra_indices:
+            if r in seen_extra:
+                continue
+            if merged_intervals:
+                pos_i = bisect_right(interval_starts, r) - 1
+                if pos_i >= 0 and r < merged_intervals[pos_i][1]:
+                    continue
+            seen_extra.add(r)
+            dedup_extra.append(r)
+        extra_indices = dedup_extra
 
     row_ids_path = (
         snapshot.view_row_ids_path
@@ -1164,7 +1203,7 @@ def transform_text_op(
                 ]
                 n_g = len(g_entries)
                 phys_names = [col.physical_name or col.col_id for _idx, col in g_entries]
-                schemas = [pa.schema([pa.field(pn, pa.string())]) for pn in phys_names]
+                schemas = [pa.schema([pa.field(pn, pa.large_string())]) for pn in phys_names]
                 sidecar_paths = [
                     temp_store.next_path(prefix="sidecar", suffix=".arrow") for _ in range(n_g)
                 ]
@@ -1199,13 +1238,13 @@ def transform_text_op(
                         pn = phys_names[g_i]
                         b_edits = edits_by_col_batch[col.col_id].get(b_idx)
                         if batch_arrs[g_i] is None and not b_edits:
-                            out_arr: pa.Array = pa.nulls(expected_rows, type=pa.string())
+                            out_arr: pa.Array = pa.nulls(expected_rows, type=pa.large_string())
                         else:
                             str_series = arrow_to_string_series_with_batch_edits(
                                 batch_arrs[g_i], expected_rows, pn, b_edits
                             )
                             transformed = _apply_polars_text_transform(str_series, mode)
-                            out_arr = transformed.to_arrow().cast(pa.string())
+                            out_arr = transformed.to_arrow().cast(pa.large_string())
                         writers[g_i].write_batch(
                             pa.RecordBatch.from_arrays([out_arr], schema=schemas[g_i])
                         )
@@ -1411,6 +1450,8 @@ def split_text_to_columns_op(
     """Split `col_id` by `delimiter` into sidecar columns inserted right of `col_id`."""
     if not delimiter:
         raise ValueError("Delimiter must not be empty.")
+    if max_splits < 0:
+        raise ValueError(f"max_splits must be >= 0, got {max_splits}")
     _validate_split_quote_char(quote_char)
     col_idx = next((i for i, c in enumerate(snapshot.columns) if c.col_id == col_id), -1)
     if col_idx < 0:
@@ -1469,14 +1510,16 @@ def split_text_to_columns_op(
                 s = pl.from_arrow(src_col)
                 if not isinstance(s, pl.Series):
                     s = pl.Series("src", src_col.to_pylist())
-                return s.cast(pl.String, strict=False)
-        return read_columns_as_polars_frame(
-            (src_col_ref,),
-            range(b_idx * BATCH_SIZE, b_idx * BATCH_SIZE + expected_rows),
-            temp_store,
-            overlay=overlay,
-            use_cache=use_batch_cache,
-        )[src_col_ref.col_id].cast(pl.String, strict=False)
+                return polars_series_to_display_str(s)
+        return polars_series_to_display_str(
+            read_columns_as_polars_frame(
+                (src_col_ref,),
+                range(b_idx * BATCH_SIZE, b_idx * BATCH_SIZE + expected_rows),
+                temp_store,
+                overlay=overlay,
+                use_cache=use_batch_cache,
+            )[src_col_ref.col_id]
+        )
 
     progress(0, t("engine.operations.split_analyze", col=src_col_ref.name))
 
@@ -1545,7 +1588,7 @@ def split_text_to_columns_op(
     sidecar_path: Path | None = None
 
     if phys_count > 0:
-        schema = pa.schema([pa.field(fname, pa.string()) for fname in field_names])
+        schema = pa.schema([pa.field(fname, pa.large_string()) for fname in field_names])
         sidecar_path = temp_store.next_path(prefix="sidecar", suffix=".arrow")
         with temp_store.create_writer(sidecar_path, schema) as writer:
             for b_idx in range(num_batches):
@@ -1569,9 +1612,9 @@ def split_text_to_columns_op(
                             part_s = struct_df[field_col].cast(pl.String)
                             if trim_whitespace:
                                 part_s = part_s.str.strip_chars()
-                            arr = part_s.to_arrow().cast(pa.string())
+                            arr = part_s.to_arrow().cast(pa.large_string())
                         else:
-                            arr = pa.array([None] * len(s), type=pa.string())
+                            arr = pa.array([None] * len(s), type=pa.large_string())
                         arrays.append(arr)
                 else:
                     assert batch_q_mask is not None
@@ -1629,7 +1672,7 @@ def split_text_to_columns_op(
                             .alias(f"out_{part_i}")
                         )[f"out_{part_i}"]
                         .to_arrow()
-                        .cast(pa.string())
+                        .cast(pa.large_string())
                         for part_i in range(num_parts)
                     ]
 
@@ -1656,16 +1699,25 @@ def split_text_to_columns_op(
                     new_ov_edits[new_col_ids[i]][pid] = part
         cur_overlay = cur_overlay.with_edits(new_ov_edits)
 
-    new_col_refs = [
-        ColumnRef(
-            col_id=new_col_ids[i],
-            name=f"{src_col_ref.name}_{i + 1}",
-            ipc_path=sidecar_path,
-            physical_name=field_names[i],
-            dtype=pl.String(),
+    used_names = {c.name for c in snapshot.columns}
+    new_col_refs: list[ColumnRef] = []
+    for i in range(num_parts):
+        base_name = f"{src_col_ref.name}_{i + 1}"
+        cand_name = base_name
+        suffix_num = 2
+        while cand_name in used_names:
+            cand_name = f"{base_name}_{suffix_num}"
+            suffix_num += 1
+        used_names.add(cand_name)
+        new_col_refs.append(
+            ColumnRef(
+                col_id=new_col_ids[i],
+                name=cand_name,
+                ipc_path=sidecar_path,
+                physical_name=field_names[i],
+                dtype=pl.String(),
+            )
         )
-        for i in range(num_parts)
-    ]
 
     cols = list(snapshot.columns)
     cols[col_idx + 1 : col_idx + 1] = new_col_refs

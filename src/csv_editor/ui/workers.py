@@ -99,6 +99,7 @@ class ProgressDialog(QDialog):
         layout.setSpacing(10)
 
         self._status_label = QLabel(initial_message, self)
+        self._status_label.setTextFormat(Qt.TextFormat.PlainText)
         self._status_label.setWordWrap(True)
         layout.addWidget(self._status_label)
 
@@ -319,6 +320,10 @@ class DebouncedPageFetcher(QObject):
         self._last_target_page: int | None = None
         # Maps (generation, page_idx) -> None (all cols) or set of in-flight col_ids
         self._in_flight: dict[tuple[int, int], set[str] | None] = {}
+        # Tracks each individual active request signal so partial->full upgrades do not race
+        self._in_flight_reqs: dict[
+            tuple[int, int], dict[_PageFetchSignals, tuple[str, ...] | None]
+        ] = {}
         self._active_signals: set[_PageFetchSignals] = set()
 
         self._pool = QThreadPool(self)
@@ -407,8 +412,9 @@ class DebouncedPageFetcher(QObject):
             self._pending_pages.move_to_end(page_idx)
             restart_timer = not self._timer.isActive()
         else:
-            # Drop stale pending pages that are far outside the new viewport (> 1 page away)
-            far_pages = [p for p in self._pending_pages if abs(p - page_idx) > 1]
+            # Drop stale pending pages that are far outside the new viewport (> 2 pages away,
+            # keeping 3-page tall viewports intact while still LIFO-coalescing far jumps).
+            far_pages = [p for p in self._pending_pages if abs(p - page_idx) > 2]
             for fp in far_pages:
                 self._pending_pages.pop(fp, None)
             self._pending_pages[page_idx] = col_tuple
@@ -464,14 +470,12 @@ class DebouncedPageFetcher(QObject):
                     if not missing:
                         continue
                     req_cols = missing
-                    in_flight_cols.update(missing)
-                else:
-                    self._in_flight[key] = None
-            else:
-                self._in_flight[key] = set(req_cols) if req_cols is not None else None
 
             sig = _PageFetchSignals(self)
             self._active_signals.add(sig)
+            reqs_for_key = self._in_flight_reqs.setdefault(key, {})
+            reqs_for_key[sig] = req_cols
+            self._recompute_in_flight_key(key)
             sig.loaded.connect(self._on_loaded, Qt.ConnectionType.QueuedConnection)
             sig.failed.connect(self._on_failed, Qt.ConnectionType.QueuedConnection)
             sig.done.connect(self._on_done, Qt.ConnectionType.QueuedConnection)
@@ -487,6 +491,20 @@ class DebouncedPageFetcher(QObject):
             )
             self._pool.start(runnable)
 
+    def _recompute_in_flight_key(self, key: tuple[int, int]) -> None:
+        reqs = self._in_flight_reqs.get(key)
+        if not reqs:
+            self._in_flight_reqs.pop(key, None)
+            self._in_flight.pop(key, None)
+            return
+        cols: set[str] = set()
+        for req_cols in reqs.values():
+            if req_cols is None:
+                self._in_flight[key] = None
+                return
+            cols.update(req_cols)
+        self._in_flight[key] = cols
+
     def _on_loaded(self, generation: int, page_idx: int, data: object) -> None:
         if generation == self._generation:
             self.page_loaded.emit(generation, page_idx, data)
@@ -499,15 +517,20 @@ class DebouncedPageFetcher(QObject):
         self, generation: int, page_idx: int, col_ids: object, sig: object
     ) -> None:
         key = (generation, page_idx)
-        cur = self._in_flight.get(key)
-        if cur is None:
-            self._in_flight.pop(key, None)
-        elif isinstance(col_ids, tuple):
-            cur.difference_update(col_ids)
-            if not cur:
+        reqs = self._in_flight_reqs.get(key)
+        if reqs is not None and isinstance(sig, _PageFetchSignals):
+            reqs.pop(sig, None)
+            self._recompute_in_flight_key(key)
+        elif reqs is None:
+            cur = self._in_flight.get(key)
+            if cur is None:
                 self._in_flight.pop(key, None)
-        else:
-            self._in_flight.pop(key, None)
+            elif isinstance(col_ids, tuple):
+                cur.difference_update(col_ids)
+                if not cur:
+                    self._in_flight.pop(key, None)
+            else:
+                self._in_flight.pop(key, None)
         if isinstance(sig, _PageFetchSignals):
             self._active_signals.discard(sig)
             sig.deleteLater()

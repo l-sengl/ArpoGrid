@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import polars as pl
@@ -650,214 +651,224 @@ def repair_column_mojibake_op(
 
     progress(0, t("engine.mojibake.repairing"))
 
-    for col in snapshot.columns:
-        if col.col_id not in target_set_ids:
-            updated_cols.append(col)
-            continue
+    created_sidecars: list[Path] = []
+    try:
+        for col in snapshot.columns:
+            if col.col_id not in target_set_ids:
+                updated_cols.append(col)
+                continue
 
-        col_edits = cur_overlay.get(col.col_id) or {}
-        edits_by_batch: dict[int, list[tuple[int, Any]]] = {}
-        inserted_updates: dict[int, Any] = {}
+            col_edits = cur_overlay.get(col.col_id) or {}
+            edits_by_batch: dict[int, list[tuple[int, Any]]] = {}
+            inserted_updates: dict[int, Any] = {}
 
-        for pid, val in col_edits.items():
-            if 0 <= pid < phys_count:
-                b_idx = pid // BATCH_SIZE
-                b_off = pid % BATCH_SIZE
-                bucket = edits_by_batch.get(b_idx)
-                if bucket is None:
-                    edits_by_batch[b_idx] = [(b_off, val)]
-                else:
-                    bucket.append((b_off, val))
-            elif pid >= INSERTED_ROW_BIT:
-                repaired_ins = repair_value(
-                    val,
-                    encode_as=enc,
-                    decode_as=dec,
-                    passes=passes,
-                    only_suspicious=only_susp,
-                    target_chars=config.target_chars,
-                    _target_set=target_chars_set,
+            for pid, val in col_edits.items():
+                if 0 <= pid < phys_count:
+                    b_idx = pid // BATCH_SIZE
+                    b_off = pid % BATCH_SIZE
+                    bucket = edits_by_batch.get(b_idx)
+                    if bucket is None:
+                        edits_by_batch[b_idx] = [(b_off, val)]
+                    else:
+                        bucket.append((b_off, val))
+                elif pid >= INSERTED_ROW_BIT:
+                    repaired_ins = repair_value(
+                        val,
+                        encode_as=enc,
+                        decode_as=dec,
+                        passes=passes,
+                        only_suspicious=only_susp,
+                        target_chars=config.target_chars,
+                        _target_set=target_chars_set,
+                    )
+                    if repaired_ins != val and (
+                        live_inserted_set is None or pid in live_inserted_set
+                    ):
+                        total_changed += 1
+                    inserted_updates[pid] = repaired_ins
+
+            new_col_id = col.col_id if config.in_place else _alloc_new_col_id(col.col_id)
+            cleaned_header = clean_header_name(
+                col.name,
+                encode_as=enc,
+                decode_as=dec,
+                passes=passes,
+                only_suspicious=only_susp,
+                target_chars=config.target_chars,
+            )
+            new_col_name = (
+                cleaned_header if config.in_place else _alloc_new_col_name(cleaned_header)
+            )
+            physical_name = (col.physical_name or col.col_id) if config.in_place else new_col_id
+
+            sidecar_path: Any = None
+            if phys_count > 0:
+                schema = pa.schema([pa.field(physical_name, pa.string())])
+                sidecar_path = temp_store.next_path(prefix="sidecar", suffix=".arrow")
+                src_reader = (
+                    temp_store.open_reader(col.ipc_path) if col.ipc_path is not None else None
                 )
-                if repaired_ins != val and (
-                    live_inserted_set is None or pid in live_inserted_set
-                ):
-                    total_changed += 1
-                inserted_updates[pid] = repaired_ins
+                src_col_idx = (
+                    src_reader.schema.get_field_index(col.physical_name)
+                    if src_reader is not None
+                    else -1
+                )
 
-        new_col_id = col.col_id if config.in_place else _alloc_new_col_id(col.col_id)
-        cleaned_header = clean_header_name(
-            col.name,
-            encode_as=enc,
-            decode_as=dec,
-            passes=passes,
-            only_suspicious=only_susp,
-            target_chars=config.target_chars,
-        )
-        new_col_name = (
-            cleaned_header if config.in_place else _alloc_new_col_name(cleaned_header)
-        )
-        physical_name = (col.physical_name or col.col_id) if config.in_place else new_col_id
+                repair_memo: dict[str, str] = {}
+                with temp_store.create_writer(sidecar_path, schema) as writer:
+                    for b_idx in range(num_batches):
+                        if cancel is not None:
+                            cancel.raise_if_cancelled()
 
-        sidecar_path: Any = None
-        if phys_count > 0:
-            schema = pa.schema([pa.field(physical_name, pa.string())])
-            sidecar_path = temp_store.next_path(prefix="sidecar", suffix=".arrow")
-            src_reader = temp_store.open_reader(col.ipc_path) if col.ipc_path is not None else None
-            src_col_idx = (
-                src_reader.schema.get_field_index(col.physical_name)
-                if src_reader is not None
-                else -1
+                        expected_rows = min(BATCH_SIZE, phys_count - b_idx * BATCH_SIZE)
+                        batch_edits = edits_by_batch.get(b_idx)
+                        direct_pa_arr: pa.Array | None = None
+
+                        if (
+                            src_reader is not None
+                            and col.ipc_path is not None
+                            and src_col_idx >= 0
+                            and b_idx < src_reader.num_record_batches
+                        ):
+                            src_col = temp_store.get_column_batch(
+                                col.ipc_path, b_idx, col.physical_name, use_cache=False
+                            )
+                            if len(src_col) > expected_rows:
+                                src_col = src_col.slice(0, expected_rows)
+                            s_raw = pl.from_arrow(src_col)
+                            if isinstance(s_raw, pl.Series):
+                                s_batch = s_raw.cast(pl.String, strict=False).rename(physical_name)
+                            else:
+                                s_batch = pl.Series(
+                                    physical_name,
+                                    [None if v is None else str(v) for v in src_col.to_pylist()],
+                                    dtype=pl.String,
+                                )
+                            if len(s_batch) < expected_rows:
+                                pad = pl.repeat(
+                                    None, expected_rows - len(s_batch), dtype=pl.String, eager=True
+                                ).alias(physical_name)
+                                s_batch = pl.concat([s_batch, pad], rechunk=False)
+                            elif not batch_edits and pa.types.is_string(src_col.type):
+                                direct_pa_arr = src_col
+                        else:
+                            s_batch = pl.repeat(
+                                None, expected_rows, dtype=pl.String, eager=True
+                            ).alias(physical_name)
+
+                        if batch_edits:
+                            edit_idxs: list[int] = []
+                            edit_vals: list[str | None] = []
+                            for off, v in batch_edits:
+                                if 0 <= off < expected_rows:
+                                    edit_idxs.append(off)
+                                    edit_vals.append(
+                                        None
+                                        if v is None
+                                        else (v if isinstance(v, str) else str(v))
+                                    )
+                            if edit_idxs:
+                                s_batch = s_batch.scatter(edit_idxs, edit_vals)
+                                direct_pa_arr = None
+
+                        # Zero-copy fast-path: skip pure ASCII / all-null batches completely
+                        non_ascii_mask = s_batch.is_not_null() & s_batch.str.contains(
+                            _NON_ASCII_POLARS_RE
+                        )
+                        if not bool(non_ascii_mask.any()):
+                            if direct_pa_arr is not None:
+                                arr = direct_pa_arr
+                            else:
+                                arr = s_batch.to_arrow().cast(pa.string())
+                                if isinstance(arr, pa.ChunkedArray):
+                                    arr = arr.combine_chunks()
+                        else:
+                            b_start = b_idx * BATCH_SIZE
+                            hit_idx_s = non_ascii_mask.arg_true()
+                            hit_idxs = hit_idx_s.to_list()
+                            hit_vals = s_batch.gather(hit_idx_s).to_list()
+                            changed_idxs: list[int] = []
+                            changed_vals: list[str] = []
+                            for off_i, raw_s in zip(hit_idxs, hit_vals, strict=True):
+                                if raw_s is None:
+                                    continue
+                                rep = repair_memo.get(raw_s)
+                                if rep is None:
+                                    rep_raw = repair_value(
+                                        raw_s,
+                                        encode_as=enc,
+                                        decode_as=dec,
+                                        passes=passes,
+                                        only_suspicious=only_susp,
+                                        target_chars=config.target_chars,
+                                        _target_set=target_chars_set,
+                                    )
+                                    rep = rep_raw if isinstance(rep_raw, str) else str(rep_raw)
+                                    if len(repair_memo) < _MAX_REPAIR_MEMO_ENTRIES:
+                                        repair_memo[raw_s] = rep
+                                if rep != raw_s:
+                                    changed_idxs.append(off_i)
+                                    changed_vals.append(rep)
+                                    if live_phys_mask is None or live_phys_mask[b_start + off_i]:
+                                        total_changed += 1
+                            if changed_idxs:
+                                s_batch = s_batch.scatter(changed_idxs, changed_vals)
+                                arr = s_batch.to_arrow().cast(pa.string())
+                                if isinstance(arr, pa.ChunkedArray):
+                                    arr = arr.combine_chunks()
+                            elif direct_pa_arr is not None:
+                                arr = direct_pa_arr
+                            else:
+                                arr = s_batch.to_arrow().cast(pa.string())
+                                if isinstance(arr, pa.ChunkedArray):
+                                    arr = arr.combine_chunks()
+
+                        writer.write_batch(pa.RecordBatch.from_arrays([arr], schema=schema))
+
+                        overall_pct = min(
+                            99,
+                            int(
+                                ((processed_cols * num_batches + b_idx + 1) * 100)
+                                // max(total_target_cols * num_batches, 1)
+                            ),
+                        )
+                        progress(
+                            overall_pct,
+                            t(
+                                "engine.mojibake.batch_progress",
+                                col=col.name,
+                                batch=b_idx + 1,
+                                total=num_batches,
+                            ),
+                        )
+                created_sidecars.append(sidecar_path)
+
+            repaired_col = ColumnRef(
+                col_id=new_col_id,
+                name=new_col_name,
+                ipc_path=sidecar_path,
+                physical_name=physical_name,
+                dtype=pl.String(),
             )
 
-            repair_memo: dict[str, str] = {}
-            with temp_store.create_writer(sidecar_path, schema) as writer:
-                for b_idx in range(num_batches):
-                    if cancel is not None:
-                        cancel.raise_if_cancelled()
+            if config.in_place:
+                updated_cols.append(repaired_col)
+                cur_overlay = cur_overlay.without_columns([col.col_id])
+                if inserted_updates:
+                    cur_overlay = cur_overlay.with_edits({col.col_id: inserted_updates})
+            else:
+                # Keep original column intact, insert repaired column right beside it
+                updated_cols.append(col)
+                updated_cols.append(repaired_col)
+                if inserted_updates:
+                    cur_overlay = cur_overlay.with_edits({new_col_id: inserted_updates})
 
-                    expected_rows = min(BATCH_SIZE, phys_count - b_idx * BATCH_SIZE)
-                    batch_edits = edits_by_batch.get(b_idx)
-                    direct_pa_arr: pa.Array | None = None
+            processed_cols += 1
 
-                    if (
-                        src_reader is not None
-                        and col.ipc_path is not None
-                        and src_col_idx >= 0
-                        and b_idx < src_reader.num_record_batches
-                    ):
-                        src_col = temp_store.get_column_batch(
-                            col.ipc_path, b_idx, col.physical_name, use_cache=False
-                        )
-                        if len(src_col) > expected_rows:
-                            src_col = src_col.slice(0, expected_rows)
-                        s_raw = pl.from_arrow(src_col)
-                        if isinstance(s_raw, pl.Series):
-                            s_batch = s_raw.cast(pl.String, strict=False).rename(physical_name)
-                        else:
-                            s_batch = pl.Series(
-                                physical_name,
-                                [None if v is None else str(v) for v in src_col.to_pylist()],
-                                dtype=pl.String,
-                            )
-                        if len(s_batch) < expected_rows:
-                            pad = pl.repeat(
-                                None, expected_rows - len(s_batch), dtype=pl.String, eager=True
-                            ).alias(physical_name)
-                            s_batch = pl.concat([s_batch, pad], rechunk=False)
-                        elif not batch_edits and pa.types.is_string(src_col.type):
-                            direct_pa_arr = src_col
-                    else:
-                        s_batch = pl.repeat(
-                            None, expected_rows, dtype=pl.String, eager=True
-                        ).alias(physical_name)
-
-                    if batch_edits:
-                        edit_idxs: list[int] = []
-                        edit_vals: list[str | None] = []
-                        for off, v in batch_edits:
-                            if 0 <= off < expected_rows:
-                                edit_idxs.append(off)
-                                edit_vals.append(
-                                    None
-                                    if v is None
-                                    else (v if isinstance(v, str) else str(v))
-                                )
-                        if edit_idxs:
-                            s_batch = s_batch.scatter(edit_idxs, edit_vals)
-                            direct_pa_arr = None
-
-                    # Zero-copy fast-path: skip pure ASCII / all-null batches completely
-                    non_ascii_mask = s_batch.is_not_null() & s_batch.str.contains(
-                        _NON_ASCII_POLARS_RE
-                    )
-                    if not bool(non_ascii_mask.any()):
-                        if direct_pa_arr is not None:
-                            arr = direct_pa_arr
-                        else:
-                            arr = s_batch.to_arrow().cast(pa.string())
-                            if isinstance(arr, pa.ChunkedArray):
-                                arr = arr.combine_chunks()
-                    else:
-                        b_start = b_idx * BATCH_SIZE
-                        hit_idx_s = non_ascii_mask.arg_true()
-                        hit_idxs = hit_idx_s.to_list()
-                        hit_vals = s_batch.gather(hit_idx_s).to_list()
-                        changed_idxs: list[int] = []
-                        changed_vals: list[str] = []
-                        for off_i, raw_s in zip(hit_idxs, hit_vals, strict=True):
-                            if raw_s is None:
-                                continue
-                            rep = repair_memo.get(raw_s)
-                            if rep is None:
-                                rep_raw = repair_value(
-                                    raw_s,
-                                    encode_as=enc,
-                                    decode_as=dec,
-                                    passes=passes,
-                                    only_suspicious=only_susp,
-                                    target_chars=config.target_chars,
-                                    _target_set=target_chars_set,
-                                )
-                                rep = rep_raw if isinstance(rep_raw, str) else str(rep_raw)
-                                if len(repair_memo) < _MAX_REPAIR_MEMO_ENTRIES:
-                                    repair_memo[raw_s] = rep
-                            if rep != raw_s:
-                                changed_idxs.append(off_i)
-                                changed_vals.append(rep)
-                                if live_phys_mask is None or live_phys_mask[b_start + off_i]:
-                                    total_changed += 1
-                        if changed_idxs:
-                            s_batch = s_batch.scatter(changed_idxs, changed_vals)
-                            arr = s_batch.to_arrow().cast(pa.string())
-                            if isinstance(arr, pa.ChunkedArray):
-                                arr = arr.combine_chunks()
-                        elif direct_pa_arr is not None:
-                            arr = direct_pa_arr
-                        else:
-                            arr = s_batch.to_arrow().cast(pa.string())
-                            if isinstance(arr, pa.ChunkedArray):
-                                arr = arr.combine_chunks()
-
-                    writer.write_batch(pa.RecordBatch.from_arrays([arr], schema=schema))
-
-                    overall_pct = min(
-                        99,
-                        int(
-                            ((processed_cols * num_batches + b_idx + 1) * 100)
-                            // max(total_target_cols * num_batches, 1)
-                        ),
-                    )
-                    progress(
-                        overall_pct,
-                        t(
-                            "engine.mojibake.batch_progress",
-                            col=col.name,
-                            batch=b_idx + 1,
-                            total=num_batches,
-                        ),
-                    )
-
-        repaired_col = ColumnRef(
-            col_id=new_col_id,
-            name=new_col_name,
-            ipc_path=sidecar_path,
-            physical_name=physical_name,
-            dtype=pl.String(),
-        )
-
-        if config.in_place:
-            updated_cols.append(repaired_col)
-            cur_overlay = cur_overlay.without_columns([col.col_id])
-            if inserted_updates:
-                cur_overlay = cur_overlay.with_edits({col.col_id: inserted_updates})
-        else:
-            # Keep original column intact, insert repaired column right beside it
-            updated_cols.append(col)
-            updated_cols.append(repaired_col)
-            if inserted_updates:
-                cur_overlay = cur_overlay.with_edits({new_col_id: inserted_updates})
-
-        processed_cols += 1
+    except BaseException:
+        for p_sc in created_sidecars:
+            temp_store.remove_file(p_sc)
+        raise
 
     progress(100, t("engine.mojibake.done", changed=total_changed))
     return tuple(updated_cols), cur_overlay, total_changed

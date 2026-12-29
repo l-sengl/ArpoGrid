@@ -19,7 +19,7 @@ import math
 import re
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
-from decimal import ROUND_DOWN, ROUND_HALF_UP, ROUND_UP, Decimal, InvalidOperation
+from decimal import ROUND_DOWN, ROUND_HALF_UP, ROUND_UP, Decimal, InvalidOperation, localcontext
 from typing import Any, Literal
 
 import numpy as np
@@ -373,18 +373,16 @@ def _calc_round(val: float, digits: int) -> float:
     """LibreOffice Calc commercial rounding (half away from zero, supports negative digits)."""
     if not math.isfinite(val):
         raise CalcError(ERR_NUM, t("engine.formulas.err_invalid_num"))
-    if digits > 15:
+    if digits > 15 or (digits >= 0 and abs(val) >= float(1 << 53)):
         return 0.0 if val == 0.0 else val
     if digits < -308:
         return 0.0
     try:
-        dec = (
-            Decimal(f"{val:.15g}")
-            if digits > 0 and abs(val) < float(1 << 53)
-            else Decimal(str(val))
-        )
+        dec = Decimal(str(val))
         quant = Decimal(f"1E{-digits}")
-        rounded = float(dec.quantize(quant, rounding=ROUND_HALF_UP))
+        with localcontext() as ctx:
+            ctx.prec = 400
+            rounded = float(dec.quantize(quant, rounding=ROUND_HALF_UP))
     except (InvalidOperation, ValueError, OverflowError) as exc:
         raise CalcError(ERR_NUM, t("engine.formulas.err_invalid_num")) from exc
     if not math.isfinite(rounded):
@@ -398,14 +396,16 @@ def _calc_round_directed(val: float, digits: int, mode: Literal["up", "down"]) -
         raise CalcError(ERR_NUM, t("engine.formulas.err_invalid_num"))
     if val == 0.0:
         return 0.0
-    if digits > 15:
+    if digits > 15 or (digits >= 0 and abs(val) >= float(1 << 53)):
         return val
     if digits < -308:
         return 0.0
     try:
         dec = Decimal(str(val))
         quant = Decimal(f"1E{-digits}")
-        rounded = float(dec.quantize(quant, rounding=ROUND_UP if mode == "up" else ROUND_DOWN))
+        with localcontext() as ctx:
+            ctx.prec = 400
+            rounded = float(dec.quantize(quant, rounding=ROUND_UP if mode == "up" else ROUND_DOWN))
     except (InvalidOperation, ValueError, OverflowError) as exc:
         raise CalcError(ERR_NUM, t("engine.formulas.err_invalid_num")) from exc
     if not math.isfinite(rounded):
@@ -734,16 +734,25 @@ def _aggregate_range(
     if func_name == "COUNT":
         return num_count
     if func_name == "SUM":
+        if not math.isfinite(total_sum):
+            raise CalcError(ERR_NUM, t("engine.formulas.err_invalid_num"))
         return _normalize_scalar(total_sum)
     if num_count == 0:
         if func_name == "AVG":
             raise CalcError(ERR_DIV0, t("engine.formulas.err_div_zero"))
         return 0
     if func_name == "AVG":
-        return _normalize_scalar(total_sum / num_count)
+        avg_val = total_sum / num_count
+        if not math.isfinite(avg_val):
+            raise CalcError(ERR_NUM, t("engine.formulas.err_invalid_num"))
+        return _normalize_scalar(avg_val)
     if func_name == "MIN":
+        if min_v is not None and not math.isfinite(min_v):
+            raise CalcError(ERR_NUM, t("engine.formulas.err_invalid_num"))
         return _normalize_scalar(min_v)
     if func_name == "MAX":
+        if max_v is not None and not math.isfinite(max_v):
+            raise CalcError(ERR_NUM, t("engine.formulas.err_invalid_num"))
         return _normalize_scalar(max_v)
     return 0
 
@@ -1120,13 +1129,18 @@ def _eval_calc_func(
         if canon == "COUNT":
             return num_count
         if canon == "SUM":
+            if not math.isfinite(total_sum):
+                raise CalcError(ERR_NUM, t("engine.formulas.err_invalid_num"))
             return total_sum
         if num_count == 0:
             if canon == "AVG":
                 raise CalcError(ERR_DIV0, t("engine.formulas.err_div_zero"))
             return 0
         if canon == "AVG":
-            return total_sum / num_count
+            avg_v = total_sum / num_count
+            if not math.isfinite(avg_v):
+                raise CalcError(ERR_NUM, t("engine.formulas.err_invalid_num"))
+            return avg_v
         if canon == "MIN":
             return min_v if min_v is not None else 0
         if canon == "MAX":
@@ -1481,6 +1495,8 @@ def preview_expression_op(
     sample_rows: int,
     overlay: EditOverlay,
     temp_store: TempStore,
+    *,
+    cancel: CancelToken | None = None,
 ) -> list[tuple[Any, Any]]:
     """Evaluate `expr_text` on the first `sample_rows` visible rows -> `[(before, after), ...]`."""
     return _preview_expression_impl(
@@ -1491,6 +1507,7 @@ def preview_expression_op(
         sample_rows,
         overlay,
         temp_store,
+        cancel=cancel,
         compiler_cls=FormulaCompiler,
         validate_syntax_fn=validate_calc_formula_syntax,
         evaluate_calc_fn=evaluate_calc_formula,

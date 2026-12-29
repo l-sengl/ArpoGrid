@@ -558,3 +558,43 @@ def test_explicit_line_terminator_does_not_split_on_other_eols(tmp_csv_dir: Path
     res_crlf = sniff_csv(p_crlf, override=cfg_crlf)
     assert res_crlf.preview_rows == [["1", "line1\nline2"], ["2", "ok"]]
 
+
+def test_phase54_explicit_eol_yield_raw_parity() -> None:
+    """Phase 54: `iter_csv_rows_explicit_eol(..., yield_raw=True)` preserves parity & flags."""
+    from csv_editor.engine.sniffer import iter_csv_rows_explicit_eol
+
+    payload = (
+        '1,"legal, ""quoted""\rline2",ok\r'
+        '2,"Cafe "De Tuin" Amsterdam",ok\r'
+        '3,embedded\nnewline,ok\r'
+        '4,"unclosed at eof'
+    )
+    rows_plain = list(
+        iter_csv_rows_explicit_eol(iter((payload,)), ",", '"', "\r", yield_raw=False)
+    )
+    unclosed_hits: list[bool] = []
+    rows_raw = list(
+        iter_csv_rows_explicit_eol(
+            iter((payload,)),
+            ",",
+            '"',
+            "\r",
+            on_unclosed_quote=lambda: unclosed_hits.append(True),
+            yield_raw=True,
+        )
+    )
+    assert [r for r, _raw, _err in rows_raw] == rows_plain
+    assert len(rows_raw) == 4
+    # Row 0: legal multiline quoted -> had_quote_error=False
+    assert rows_raw[0][2] is False
+    assert rows_raw[0][1] == '1,"legal, ""quoted""\rline2",ok'
+    # Row 1: unescaped inner quote -> had_quote_error=True
+    assert rows_raw[1][2] is True
+    assert rows_raw[1][1] == '2,"Cafe "De Tuin" Amsterdam",ok'
+    # Row 2: literal \n inside cell with \r terminator -> had_quote_error=False
+    assert rows_raw[2][0] == ["3", "embedded\nnewline", "ok"]
+    assert rows_raw[2][2] is False
+    # Row 3: unclosed quote at EOF -> had_quote_error=True + callback fired
+    assert rows_raw[3][2] is True
+    assert unclosed_hits == [True]
+

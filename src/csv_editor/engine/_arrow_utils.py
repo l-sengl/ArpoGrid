@@ -29,6 +29,7 @@ from csv_editor.engine.types import (
     BATCH_SIZE,
     INSERTED_ROW_BIT,
     CancelToken,
+    ColumnRef,
     ProgressCallback,
     TableSnapshot,
 )
@@ -60,6 +61,82 @@ def polars_to_arrow_type(dtype: pl.DataType) -> pa.DataType:
     if dtype == pl.Boolean:
         return pa.bool_()
     return pa.string()
+
+
+def to_sidecar_arrow_type(arrow_type: pa.DataType) -> pa.DataType:
+    """Normalize 32-bit `pa.string()` to 64-bit `pa.large_string()` for sidecar writers."""
+    if pa.types.is_string(arrow_type):
+        return pa.large_string()
+    return arrow_type
+
+
+def guard_int64_to_float64_precision(
+    col_ref: ColumnRef,
+    base_arrow_type: pa.DataType,
+    target_arrow_type: pa.DataType,
+    temp_store: TempStore,
+    cancel: CancelToken | None = None,
+) -> pa.DataType:
+    """Promote Int64 -> Float64 sidecar target to LargeString if any IPC value exceeds 2^53."""
+    if not (
+        pa.types.is_int64(base_arrow_type)
+        and pa.types.is_float64(target_arrow_type)
+        and col_ref.ipc_path is not None
+    ):
+        return target_arrow_type
+    use_batch_cache = temp_store.memory_mode != "eco"
+    probe_reader = temp_store.open_reader(col_ref.ipc_path)
+    for pb_idx in range(probe_reader.num_record_batches):
+        if cancel is not None:
+            cancel.raise_if_cancelled()
+        p_arr = temp_store.get_column_batch(
+            col_ref.ipc_path,
+            pb_idx,
+            col_ref.physical_name,
+            use_cache=use_batch_cache,
+        )
+        if pa.types.is_int64(p_arr.type) and len(p_arr) > 0:
+            mm = pc.min_max(p_arr).as_py()
+            if mm is not None:
+                lo, hi = mm.get("min"), mm.get("max")
+                if (lo is not None and abs(int(lo)) > MAX_SAFE_FLOAT_INT) or (
+                    hi is not None and abs(int(hi)) > MAX_SAFE_FLOAT_INT
+                ):
+                    return pa.large_string()
+    return target_arrow_type
+
+
+def polars_col_to_display_str_expr(col_expr: pl.Expr, dtype: pl.DataType) -> pl.Expr:
+    """Cast a Polars column expression to display String with Python Boolean casing."""
+    if dtype == pl.Boolean:
+        return (
+            pl.when(col_expr)
+            .then(pl.lit("True"))
+            .when(~col_expr)
+            .then(pl.lit("False"))
+            .otherwise(None)
+        )
+    return col_expr.cast(pl.String, strict=False)
+
+
+def polars_series_to_display_str(series: pl.Series) -> pl.Series:
+    """Cast a Polars Series to display String with Python Boolean casing (`True`/`False`)."""
+    if series.dtype == pl.String:
+        return series
+    if series.dtype == pl.Boolean:
+        return (
+            pl.DataFrame({"_v": series})
+            .select(
+                pl.when(pl.col("_v"))
+                .then(pl.lit("True"))
+                .when(~pl.col("_v"))
+                .then(pl.lit("False"))
+                .otherwise(None)
+                .alias(series.name)
+            )
+            .to_series()
+        )
+    return series.cast(pl.String, strict=False)
 
 
 def arrow_to_polars_type(arrow_type: pa.DataType) -> pl.DataType:
@@ -1093,7 +1170,7 @@ def arrow_to_string_series_with_batch_edits(
         s = pl.from_arrow(arr)
         if not isinstance(s, pl.Series):
             s = pl.Series(physical_name, arr.to_pylist())
-        str_series = s.cast(pl.String, strict=False).alias(physical_name)
+        str_series = polars_series_to_display_str(s).alias(physical_name)
         if len(str_series) < expected_rows:
             pad = pl.repeat(None, expected_rows - len(str_series), dtype=pl.String, eager=True)
             str_series = pl.concat([str_series, pad], rechunk=False).alias(physical_name)

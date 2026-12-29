@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Literal
 
 from PySide6.QtCore import QPointF, Qt, QTimer
-from PySide6.QtGui import QFont, QMouseEvent
+from PySide6.QtGui import QCloseEvent, QFont, QMouseEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -364,7 +364,12 @@ class DateFormatDialog(QDialog):
             self.preview_table.setRowCount(0)
             return
 
-        changed = sum(1 for orig, conv in pairs if str(orig) != str(conv))
+        changed = sum(
+            1
+            for orig, conv in pairs
+            if ("" if orig is None else str(orig)) != ("" if conv is None else str(conv))
+        )
+        self.preview_info_label.setTextFormat(Qt.TextFormat.PlainText)
         self.preview_info_label.setText(
             t("dialogs.date_format.preview_changed", changed=changed, total=len(pairs))
         )
@@ -398,4 +403,19 @@ class DateFormatDialog(QDialog):
                 t("dialogs.date_format.missing_pattern_msg"),
             )
             return
+        if not self.target_format_edit.text().strip():
+            QMessageBox.warning(
+                self,
+                t("dialogs.date_format.missing_target_title"),
+                t("dialogs.date_format.missing_target_msg"),
+            )
+            return
         self.accept()
+
+    def done(self, result: int) -> None:
+        self._preview_timer.stop()
+        super().done(result)
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        self._preview_timer.stop()
+        super().closeEvent(event)

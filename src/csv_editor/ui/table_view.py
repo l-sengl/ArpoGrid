@@ -33,6 +33,7 @@ from PySide6.QtGui import (
     QAction,
     QBrush,
     QColor,
+    QFocusEvent,
     QFont,
     QKeyEvent,
     QKeySequence,
@@ -726,6 +727,8 @@ class SpreadsheetTableView(QTableView):
         self._header_sel_range: tuple[int, int] | None = None
         self._in_update_geometries: bool = False
         self._suppress_clear_header_on_current: bool = False
+        self._connected_model: Any = None
+        self._connected_sel_model: Any = None
 
         # Custom horizontal header with clickable Autofilter buttons + click-to-sort
         self._main_header = _FilterableHeaderView(self)
@@ -1226,6 +1229,7 @@ class SpreadsheetTableView(QTableView):
 
     def selectAll(self) -> None:  # noqa: N802
         """Select the entire real CSV table (`Ctrl+A`), excluding trailing phantom rows/cols."""
+        self.clear_header_focus(emit_signal=False)
         vmodel = self._get_virtual_model()
         sel_model = self.selectionModel()
         if vmodel is None or sel_model is None:
@@ -1241,13 +1245,43 @@ class SpreadsheetTableView(QTableView):
             QItemSelectionModel.SelectionFlag.ClearAndSelect,
         )
 
+    def _disconnect_model_signals(self) -> None:
+        old_sel = self._connected_sel_model
+        if old_sel is not None and shiboken6.isValid(old_sel):
+            for sig, slot in (
+                (old_sel.currentChanged, self._on_current_changed),
+                (old_sel.selectionChanged, self._on_any_selection_changed),
+            ):
+                try:
+                    sig.disconnect(slot)
+                except (RuntimeError, TypeError):
+                    pass
+        self._connected_sel_model = None
+
+        old_model = self._connected_model
+        if old_model is not None and shiboken6.isValid(old_model):
+            for sig, slot in (
+                (old_model.modelReset, self._on_model_structure_changed),
+                (old_model.columnsInserted, self._on_model_structure_changed),
+                (old_model.columnsRemoved, self._on_model_structure_changed),
+                (old_model.headerDataChanged, self._on_header_data_changed),
+            ):
+                try:
+                    sig.disconnect(slot)
+                except (RuntimeError, TypeError):
+                    pass
+        self._connected_model = None
+
     def setModel(self, model: Any) -> None:  # noqa: N802
+        self._disconnect_model_signals()
         super().setModel(model)
         self._frozen_view.setModel(model)
-        if self.selectionModel() is not None:
-            self._frozen_view.setSelectionModel(self.selectionModel())
-            self.selectionModel().currentChanged.connect(self._on_current_changed)
-            self.selectionModel().selectionChanged.connect(self._on_any_selection_changed)
+        sel_model = self.selectionModel()
+        if sel_model is not None:
+            self._frozen_view.setSelectionModel(sel_model)
+            sel_model.currentChanged.connect(self._on_current_changed)
+            sel_model.selectionChanged.connect(self._on_any_selection_changed)
+            self._connected_sel_model = sel_model
         if isinstance(model, VirtualCsvTableModel) and self._engine is None:
             self._engine = model.engine
         if model is not None:
@@ -1255,6 +1289,7 @@ class SpreadsheetTableView(QTableView):
             model.columnsInserted.connect(self._on_model_structure_changed)
             model.columnsRemoved.connect(self._on_model_structure_changed)
             model.headerDataChanged.connect(self._on_header_data_changed)
+            self._connected_model = model
         self._on_model_structure_changed()
 
     def _update_fill_handle_region(self) -> None:
@@ -1287,10 +1322,18 @@ class SpreadsheetTableView(QTableView):
 
     def _on_any_selection_changed(self, *_args: Any) -> None:
         self._update_fill_handle_region()
+        if (
+            not self._suppress_clear_header_on_current
+            and self._header_focus_col < 0
+            and self._header_sel_range is not None
+        ):
+            self.clear_header_focus(emit_signal=False)
 
     def _on_current_changed(self, current: QModelIndex, _previous: QModelIndex) -> None:
         self._update_fill_handle_region()
-        if not self._suppress_clear_header_on_current and self._header_focus_col >= 0:
+        if not self._suppress_clear_header_on_current and (
+            self._header_focus_col >= 0 or self._header_sel_range is not None
+        ):
             self.clear_header_focus(emit_signal=False)
         if current.isValid():
             self.current_cell_changed.emit(current.row(), current.column())
@@ -1496,8 +1539,47 @@ class SpreadsheetTableView(QTableView):
                 return
         super().mouseDoubleClickEvent(event)
 
+    @staticmethod
+    def _scan_adjacent_fill_end(
+        engine: CsvEngine,
+        snap: TableSnapshot,
+        s_bot: int,
+        adj_col_indices: Sequence[int],
+        *,
+        cancel: CancelToken | None = None,
+        progress: Callable[[int, str], None] | None = None,
+    ) -> int:
+        """Scan adjacent columns downward from `s_bot + 1` until the first empty cell."""
+        total = snap.visible_rows
+        for adj_idx in adj_col_indices:
+            adj_cid = snap.columns[adj_idx].col_id
+            cur = s_bot + 1
+            found_end = s_bot
+            while cur < total:
+                if cancel is not None:
+                    cancel.raise_if_cancelled()
+                take = min(4_096, total - cur)
+                vals = engine.fetch_page(cur, take, col_ids=[adj_cid]).get(adj_cid, [])
+                hit_empty = False
+                for offset, v in enumerate(vals):
+                    if v is None or (isinstance(v, str) and v == ""):
+                        hit_empty = True
+                        break
+                    found_end = cur + offset
+                if hit_empty or not vals:
+                    break
+                cur += len(vals)
+                if progress is not None:
+                    pct = min(45, int(((cur - s_bot) * 45) // max(total - s_bot, 1)))
+                    progress(pct, t("table.autofill_title"))
+            if found_end > s_bot:
+                return found_end
+        return s_bot
+
     def auto_fill_down_from_selection(self, copy_only: bool = False) -> bool:
-        """Double-click fill handle: fill down to end of adjacent column or visible_rows."""
+        """Double-click fill handle: fill down to end of contiguous adjacent column data."""
+        if self._is_read_only():
+            return False
         engine = self._get_engine()
         model = self._get_virtual_model()
         bounds = self._selection_bounds()
@@ -1509,34 +1591,63 @@ class SpreadsheetTableView(QTableView):
         if s_bot >= snap.visible_rows - 1 or s_left >= len(snap.columns):
             return False
 
-        # Determine fill target row using adjacent column (left first, then right)
-        adj_col_idx: int | None = None
-        if s_left > 0:
-            adj_col_idx = s_left - 1
-        elif s_right + 1 < len(snap.columns):
-            adj_col_idx = s_right + 1
+        # Candidate adjacent visible columns: left first, then right (Calc/Excel convention)
+        adj_col_indices: list[int] = []
+        left_cand = next(
+            (c for c in range(s_left - 1, -1, -1) if not self.isColumnHidden(c)), None
+        )
+        if left_cand is not None:
+            adj_col_indices.append(left_cand)
+        right_cand = next(
+            (c for c in range(s_right + 1, len(snap.columns)) if not self.isColumnHidden(c)),
+            None,
+        )
+        if right_cand is not None:
+            adj_col_indices.append(right_cand)
+        if not adj_col_indices:
+            return False
 
-        target_end = snap.visible_rows - 1
-        if adj_col_idx is not None and snap.visible_rows <= 100_000:
-            adj_cid = snap.columns[adj_col_idx].col_id
-            # Scan forward in small chunks until first empty cell in adjacent column
-            cur = s_bot + 1
-            found_end = s_bot
-            while cur < snap.visible_rows:
-                take = min(4_096, snap.visible_rows - cur)
-                vals = engine.fetch_page(cur, take, col_ids=[adj_cid])[adj_cid]
-                hit_empty = False
-                for offset, v in enumerate(vals):
-                    if v is None or (isinstance(v, str) and v == ""):
-                        hit_empty = True
-                        break
-                    found_end = cur + offset
-                if hit_empty:
-                    break
-                cur += take
-            if found_end > s_bot:
-                target_end = found_end
+        col_ids = [
+            snap.columns[c].col_id
+            for c in range(max(0, s_left), min(len(snap.columns), s_right + 1))
+            if not self.isColumnHidden(c)
+        ]
+        if not col_ids:
+            return False
 
+        if snap.visible_rows > 100_000 and self._task_runner is not None:
+            # Avoid blocking main thread and never blindly fill to EOF on large tables
+            def _bg_scan_and_fill(
+                cancel: CancelToken, progress: Callable[[int, str], None]
+            ) -> TableSnapshot:
+                found_end = self._scan_adjacent_fill_end(
+                    engine,
+                    snap,
+                    s_bot,
+                    adj_col_indices,
+                    cancel=cancel,
+                    progress=progress,
+                )
+                if found_end <= s_bot:
+                    return snap
+                return engine.auto_fill(
+                    source_rows=slice(s_top, s_bot + 1),
+                    target_rows=slice(s_top, found_end + 1),
+                    col_ids=col_ids,
+                    cancel=cancel,
+                    progress=progress,
+                    copy_only=copy_only,
+                )
+
+            self._execute_engine_op(
+                title=t("table.autofill_title"),
+                message=t("table.autofill_title"),
+                estimated_cells=max(1, (snap.visible_rows - s_top) * len(col_ids)),
+                fn=_bg_scan_and_fill,
+            )
+            return True
+
+        target_end = self._scan_adjacent_fill_end(engine, snap, s_bot, adj_col_indices)
         if target_end <= s_bot:
             return False
 
@@ -1652,6 +1763,12 @@ class SpreadsheetTableView(QTableView):
                 if self._header_focus_col >= 0
                 else None
             )
+        elif self._header_sel_range is not None:
+            if data_cols <= 0 or self._header_sel_range[0] >= data_cols:
+                self._header_sel_range = None
+                self._header_sel_anchor = -1
+            elif self._header_sel_range[1] >= data_cols:
+                self._header_sel_range = (self._header_sel_range[0], data_cols - 1)
         # Disable expensive per-row selection highlight scanning in vertical header on wide tables
         self._fast_vheader.setHighlightSections(data_cols <= 64)
         self._fast_vheader.updateGeometry()
@@ -2346,12 +2463,12 @@ class SpreadsheetTableView(QTableView):
             event.accept()
             return True
 
-        if key == Qt.Key.Key_Tab:
+        if key == Qt.Key.Key_Tab and not has_shift:
             self.focus_header_cell(self._next_visible_real_column(col, 1))
             event.accept()
             return True
 
-        if key == Qt.Key.Key_Backtab:
+        if key == Qt.Key.Key_Backtab or (key == Qt.Key.Key_Tab and has_shift):
             self.focus_header_cell(self._next_visible_real_column(col, -1))
             event.accept()
             return True
@@ -2450,6 +2567,32 @@ class SpreadsheetTableView(QTableView):
             return True
 
         return False
+
+    def focusInEvent(self, event: QFocusEvent) -> None:  # noqa: N802
+        # Qt auto-selects the first cell when the view gains focus without a current
+        # index (fresh document, no body edit yet). That must not drop the header focus.
+        if self.is_header_focused():
+            prev = self._suppress_clear_header_on_current
+            self._suppress_clear_header_on_current = True
+            try:
+                super().focusInEvent(event)
+            finally:
+                self._suppress_clear_header_on_current = prev
+            return
+        super().focusInEvent(event)
+
+    def event(self, event: QEvent) -> bool:
+        # Tab/Backtab would otherwise be consumed by QWidget focus-chain traversal
+        # before keyPressEvent(); keep header navigation inside the header row.
+        if (
+            event.type() == QEvent.Type.KeyPress
+            and isinstance(event, QKeyEvent)
+            and event.key() in (Qt.Key.Key_Tab, Qt.Key.Key_Backtab)
+            and self.is_header_focused()
+        ):
+            if self._handle_header_key_press(event):
+                return True
+        return super().event(event)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
         if self.is_header_focused():
@@ -3030,35 +3173,31 @@ class SpreadsheetTableView(QTableView):
         header_range = self._header_sel_range
         include_header_row = header_range is not None
 
-        has_data_rows = False
-        top = 0
-        bottom = -1
-        if ranges:
-            raw_top = max(0, min(r.top() for r in ranges))
-            raw_bottom = min(snap.visible_rows - 1, max(r.bottom() for r in ranges))
-            if raw_bottom >= raw_top:
-                has_data_rows = True
-                top = raw_top
-                bottom = raw_bottom
+        norm_ranges: list[tuple[int, int, int, int]] = []
+        for r in ranges:
+            rt = max(0, r.top())
+            rb = min(snap.visible_rows - 1, r.bottom())
+            rl = max(0, r.left())
+            rr = min(len(snap.columns) - 1, r.right())
+            if rb >= rt and rr >= rl:
+                norm_ranges.append((rt, rb, rl, rr))
 
+        has_data_rows = bool(norm_ranges)
         if not has_data_rows and not include_header_row:
             return False
 
-        if has_data_rows and include_header_row and header_range is not None:
-            left = min(min(r.left() for r in ranges), header_range[0])
-            right = max(max(r.right() for r in ranges), header_range[1])
-        elif has_data_rows:
-            left = min(r.left() for r in ranges)
-            right = max(r.right() for r in ranges)
-        else:
-            assert header_range is not None
-            left, right = header_range
+        row_slices = _merge_row_slices([(rt, rb) for rt, rb, _, _ in norm_ranges])
+        sel_col_set: set[int] = set()
+        for _rt, _rb, rl, rr in norm_ranges:
+            for c in range(rl, rr + 1):
+                if not self.isColumnHidden(c):
+                    sel_col_set.add(c)
+        if include_header_row and header_range is not None:
+            for c in range(max(0, header_range[0]), min(len(snap.columns), header_range[1] + 1)):
+                if not self.isColumnHidden(c):
+                    sel_col_set.add(c)
 
-        col_indices = [
-            c
-            for c in range(max(0, left), min(len(snap.columns), right + 1))
-            if not self.isColumnHidden(c)
-        ]
+        col_indices = sorted(sel_col_set)
         if not col_indices:
             return False
 
@@ -3079,7 +3218,7 @@ class SpreadsheetTableView(QTableView):
                 on_copied(snap)
             return True
 
-        row_count = bottom - top + 1
+        row_count = sum(sl.stop - sl.start for sl in row_slices)
         est_cells = (row_count + (1 if include_header_row else 0)) * len(col_indices)
         max_copy_cells = 2_000_000
         if est_cells > max_copy_cells:
@@ -3102,7 +3241,17 @@ class SpreadsheetTableView(QTableView):
                 return False
 
         col_ids = [snap.columns[c].col_id for c in col_indices]
-        header_vals = [snap.columns[c].name for c in col_indices] if include_header_row else None
+        header_vals: list[str] | None = None
+        if include_header_row and header_range is not None:
+            hl, hr = header_range
+            header_vals = [
+                snap.columns[c].name if (hl <= c <= hr) else "" for c in col_indices
+            ]
+
+        is_single_full_rect = (
+            len(norm_ranges) == 1
+            and all(norm_ranges[0][2] <= c <= norm_ranges[0][3] for c in col_indices)
+        )
 
         def _build_tsv(
             cancel: CancelToken | None = None,
@@ -3119,30 +3268,54 @@ class SpreadsheetTableView(QTableView):
             if header_vals is not None:
                 writer.writerow(header_vals)
             chunk_size = 8_192
-            cur_row = top
             written = 0
-            while cur_row <= bottom:
-                if cancel is not None:
-                    cancel.raise_if_cancelled()
-                take = min(chunk_size, bottom - cur_row + 1)
-                page = engine.fetch_page(cur_row, take, col_ids=col_ids)
-                ordered = [page[cid] for cid in col_ids]
-                actual = len(ordered[0]) if ordered else 0
-                for i in range(actual):
-                    writer.writerow(
-                        [
-                            ""
-                            if col_vals[i] is None
-                            else (
-                                col_vals[i] if isinstance(col_vals[i], str) else str(col_vals[i])
+            for sl in row_slices:
+                cur_row = sl.start
+                sl_bottom = sl.stop - 1
+                while cur_row <= sl_bottom:
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    take = min(chunk_size, sl_bottom - cur_row + 1)
+                    page = engine.fetch_page(cur_row, take, col_ids=col_ids)
+                    ordered = [page[cid] for cid in col_ids]
+                    actual = len(ordered[0]) if ordered else 0
+                    if is_single_full_rect:
+                        for i in range(actual):
+                            writer.writerow(
+                                [
+                                    ""
+                                    if col_vals[i] is None
+                                    else (
+                                        col_vals[i]
+                                        if isinstance(col_vals[i], str)
+                                        else str(col_vals[i])
+                                    )
+                                    for col_vals in ordered
+                                ]
                             )
-                            for col_vals in ordered
-                        ]
-                    )
-                cur_row += take
-                written += actual
-                pct = min(99, int((written * 100) // max(row_count, 1)))
-                progress(pct, t("table.copy_async_msg", count=row_count))
+                    else:
+                        for i in range(actual):
+                            abs_r = cur_row + i
+                            active_cols = [
+                                (rl, rr)
+                                for rt, rb, rl, rr in norm_ranges
+                                if rt <= abs_r <= rb
+                            ]
+                            row_out: list[str] = []
+                            for col_pos, col_vals in enumerate(ordered):
+                                c_idx = col_indices[col_pos]
+                                if any(rl <= c_idx <= rr for rl, rr in active_cols):
+                                    v = col_vals[i]
+                                    row_out.append(
+                                        "" if v is None else (v if isinstance(v, str) else str(v))
+                                    )
+                                else:
+                                    row_out.append("")
+                            writer.writerow(row_out)
+                    cur_row += take
+                    written += actual
+                    pct = min(99, int((written * 100) // max(row_count, 1)))
+                    progress(pct, t("table.copy_async_msg", count=row_count))
             return buf.getvalue()
 
         def _set_clip(text: str) -> None:
@@ -3277,15 +3450,57 @@ class SpreadsheetTableView(QTableView):
                     )
                     return True
 
-            renames = {}
-            for offset, val in enumerate(parsed_rows[0]):
-                if offset < len(visible_cols):
-                    renames[visible_cols[offset]] = val
-            if renames and model.rename_columns(renames):
+            row0 = parsed_rows[0]
+            if len(row0) <= len(visible_cols):
+                renames = {visible_cols[offset]: val for offset, val in enumerate(row0)}
+                if renames and model.rename_columns(renames):
+                    self._has_header_mode = True
+                    self._update_header_bars()
+                    self.header_renamed.emit()
+                    self.header_cell_changed.emit(self._header_focus_col)
+                return True
+
+            existing_renames: dict[str, str] = {}
+            for offset, val in enumerate(row0[: len(visible_cols)]):
+                c_idx = visible_cols[offset]
+                if snap.columns[c_idx].name != val:
+                    existing_renames[snap.columns[c_idx].col_id] = val
+            extra_names = list(row0[len(visible_cols) :])
+
+            def _apply_single_row_header_overflow(
+                cancel: CancelToken, _progress: Callable[[int, str], None]
+            ) -> TableSnapshot:
+                cur_snap = snap
+                steps_done = 0
+                try:
+                    if existing_renames:
+                        cancel.raise_if_cancelled()
+                        cur_snap = engine.rename_columns(existing_renames)
+                        steps_done += 1
+                    for new_name in extra_names:
+                        cancel.raise_if_cancelled()
+                        cur_snap = engine.insert_column(len(cur_snap.columns), new_name)
+                        steps_done += 1
+                except BaseException:
+                    for _ in range(steps_done):
+                        engine.undo()
+                    raise
+                return cur_snap
+
+            def _after_single_row_header_paste() -> None:
                 self._has_header_mode = True
                 self._update_header_bars()
                 self.header_renamed.emit()
-                self.header_cell_changed.emit(self._header_focus_col)
+                if self._header_focus_col >= 0:
+                    self.header_cell_changed.emit(self._header_focus_col)
+
+            self._execute_engine_op(
+                title=t("table.paste_tsv_title"),
+                message=t("table.paste_tsv_msg"),
+                estimated_cells=len(row0),
+                fn=_apply_single_row_header_overflow,
+                on_applied=_after_single_row_header_paste,
+            )
             return True
 
         cur = self.currentIndex()
@@ -4023,42 +4238,78 @@ class SpreadsheetTableView(QTableView):
         if not ranges:
             return
         snap = model.snapshot
-        # Use bounding range (consistent with Calc single/multi-block fill)
-        top = min(r.top() for r in ranges)
-        bottom = max(r.bottom() for r in ranges)
-        col_indices: set[int] = set()
+        if snap.visible_rows <= 0 or not snap.columns:
+            return
+
+        # Build per-block fill specs clamped to real rows so disjoint multi-range selections
+        # never collapse into a bounding box overwriting unselected cells.
+        grouped_ops: dict[tuple[int, int, int, int], list[int]] = {}
         for r in ranges:
-            for c in range(r.left(), r.right() + 1):
-                if 0 <= c < len(snap.columns) and not self.isColumnHidden(c):
-                    col_indices.add(c)
-        if not col_indices:
-            return
-        col_ids = [snap.columns[c].col_id for c in sorted(col_indices)]
-
-        if bottom > top:
+            top = max(0, r.top())
             if top >= snap.visible_rows:
-                return
-            src_slice = slice(top, top + 1)
-            tgt_slice = slice(top + 1, bottom + 1)
-        elif top > 0 and top <= snap.visible_rows:
-            src_slice = slice(top - 1, top)
-            tgt_slice = slice(top, top + 1)
-        else:
+                continue
+            bottom = min(r.bottom(), snap.visible_rows - 1)
+            if bottom < top:
+                continue
+            c_indices = [
+                c
+                for c in range(max(0, r.left()), min(len(snap.columns), r.right() + 1))
+                if not self.isColumnHidden(c)
+            ]
+            if not c_indices:
+                continue
+            if bottom > top:
+                src_start, src_stop = top, top + 1
+                tgt_start, tgt_stop = top + 1, bottom + 1
+            elif top > 0:
+                src_start, src_stop = top - 1, top
+                tgt_start, tgt_stop = top, top + 1
+            else:
+                continue
+            key = (src_start, src_stop, tgt_start, tgt_stop)
+            grouped_ops.setdefault(key, []).extend(c_indices)
+
+        fill_ops: list[tuple[slice, slice, list[str]]] = []
+        est_cells = 0
+        for (s0, s1, t0, t1), raw_cols in grouped_ops.items():
+            uniq_cols = sorted(set(raw_cols))
+            cids = [snap.columns[c].col_id for c in uniq_cols]
+            if not cids:
+                continue
+            fill_ops.append((slice(s0, s1), slice(t0, t1), cids))
+            est_cells += (t1 - t0) * len(cids)
+
+        if not fill_ops:
             return
 
-        est_cells = (tgt_slice.stop - tgt_slice.start) * len(col_ids)
+        def _apply_fill_ops(
+            cancel: CancelToken, progress: Callable[[int, str], None]
+        ) -> TableSnapshot:
+            cur_snap = snap
+            steps_done = 0
+            try:
+                for src_s, tgt_s, cids in fill_ops:
+                    cancel.raise_if_cancelled()
+                    cur_snap = engine.auto_fill(
+                        source_rows=src_s,
+                        target_rows=tgt_s,
+                        col_ids=cids,
+                        cancel=cancel,
+                        progress=progress,
+                        copy_only=True,  # Calc Ctrl+D copies
+                    )
+                    steps_done += 1
+            except BaseException:
+                for _ in range(steps_done):
+                    engine.undo()
+                raise
+            return cur_snap
+
         self._execute_engine_op(
             title=t("table.fill_down_title"),
             message=t("table.fill_down_msg", count=est_cells),
             estimated_cells=est_cells,
-            fn=lambda cancel, progress: engine.auto_fill(
-                source_rows=src_slice,
-                target_rows=tgt_slice,
-                col_ids=col_ids,
-                cancel=cancel,
-                progress=progress,
-                copy_only=True,  # Calc Ctrl+D copies
-            ),
+            fn=_apply_fill_ops,
         )
 
     def fill_right_selection(self) -> None:

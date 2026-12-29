@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QCloseEvent, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -317,6 +317,7 @@ class ColumnTypeDialog(QDialog):
             self.preview_table.setRowCount(0)
             return
 
+        self.preview_info_label.setTextFormat(Qt.TextFormat.PlainText)
         self.preview_info_label.setText(
             t("dialogs.column_type.preview_count", count=len(pairs))
         )
@@ -346,3 +347,11 @@ class ColumnTypeDialog(QDialog):
             )
             return
         self.accept()
+
+    def done(self, result: int) -> None:
+        self._preview_timer.stop()
+        super().done(result)
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        self._preview_timer.stop()
+        super().closeEvent(event)

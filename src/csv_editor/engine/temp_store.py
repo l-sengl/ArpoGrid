@@ -41,6 +41,7 @@ from csv_editor.engine.types import MemoryMode, MemoryStatus
 _logger = logging.getLogger(__name__)
 
 _SESSION_DIR_RE = re.compile(r"^csv_editor_(\d+)_[0-9a-fA-F]+$")
+_BOOTSTRAP_SPILL_DIR_RE = re.compile(r"^arpogrid_polars_ooc_(\d+)_[0-9a-fA-F]+$")
 STALE_SESSION_MIN_AGE_SECONDS: float = 24 * 3600.0
 OS_RAM_RESERVE_BYTES: int = 512 * 1024 * 1024
 ECO_CACHE_BUDGET_BYTES: int = 128 * 1024 * 1024
@@ -179,7 +180,7 @@ def cleanup_stale_sessions(
     temp_root: Path | None = None,
     min_age_seconds: float = STALE_SESSION_MIN_AGE_SECONDS,
 ) -> list[Path]:
-    """Remove orphaned `csv_editor_<dead_pid>_*` session directories left by crashes."""
+    """Remove orphaned `csv_editor_<dead_pid>_*` and `arpogrid_polars_ooc_<dead_pid>_*` dirs."""
     base_root = resolve_default_temp_root(temp_root)
     if not base_root.exists():
         return []
@@ -196,7 +197,7 @@ def cleanup_stale_sessions(
     for entry in entries:
         if not entry.is_dir():
             continue
-        match = _SESSION_DIR_RE.match(entry.name)
+        match = _SESSION_DIR_RE.match(entry.name) or _BOOTSTRAP_SPILL_DIR_RE.match(entry.name)
         if match is None:
             continue
         pid = int(match.group(1))
@@ -705,10 +706,12 @@ class TempStore:
         self._local = threading.local()
         self._reader_close_timeout: float = max(0.0, float(reader_close_timeout))
         self._counter = 0
+        self._path_id_by_path: dict[Path, int] = {}
         self._tracked_files: set[Path] = set()
         self._spilled_files: set[Path] = set()
         self._spilling_paths: set[Path] = set()
         self._active_writers: set[Path] = set()
+        self._active_polars_queries: int = 0
         self._protected_paths: dict[Path, int] = {}
         self._pending_deletes: set[Path] = set()
         self._deferred_close_readers: set[_DiskReaderEntry] = set()
@@ -881,7 +884,10 @@ class TempStore:
         """Direct Polars 2.2 temp/OOC spill files to real disk with conservative dual-budget."""
         global _POLARS_ENV_ORIGINAL
         budget_mb = int(self._cache_budget_bytes // (1024 * 1024))
-        ooc_budget_mb = max(128, min(512, budget_mb // 4))
+        if self._memory_mode == "eco":
+            ooc_budget_mb = max(32, min(96, budget_mb // 2))
+        else:
+            ooc_budget_mb = max(128, min(512, budget_mb // 4))
         desired = {
             "POLARS_TEMP_DIR": str(self._polars_temp_dir),
             "POLARS_OOC_SPILL_DIR": str(self._polars_temp_dir),
@@ -1179,6 +1185,8 @@ class TempStore:
                     parent_scope._record_created(p)  # noqa: SLF001
                 for p in scope._pinned_paths:  # noqa: SLF001
                     parent_scope._record_pin(p)  # noqa: SLF001
+                scope._created_paths.clear()  # noqa: SLF001
+                scope._created_set.clear()  # noqa: SLF001
                 scope._pinned_paths.clear()  # noqa: SLF001
             else:
                 if scope._pinned_paths:  # noqa: SLF001
@@ -1382,6 +1390,7 @@ class TempStore:
         try:
             written = self._write_batches_to_disk_lz4(resolved, schema, batches)
         except BaseException:
+            cleanup_dir = False
             with self._lock:
                 self._spilling_paths.discard(resolved)
                 cur = self._protected_paths.get(resolved, 0) - 1
@@ -1390,9 +1399,16 @@ class TempStore:
                 else:
                     self._protected_paths[resolved] = cur
                 self._spill_cond.notify_all()
+                if self._closed:
+                    self._try_unlink_path_locked(resolved)
+                    cleanup_dir = self._can_remove_closed_session_dir_locked()
+            if cleanup_dir:
+                self._cleanup_closed_session_dir()
             raise
 
         freed_bytes = 0
+        cleanup_dir = False
+        closed_abort = False
         with self._lock:
             self._disk_writes += written
             self._spilling_paths.discard(resolved)
@@ -1405,17 +1421,23 @@ class TempStore:
 
             if self._closed:
                 self._try_unlink_path_locked(resolved)
-                return False
+                cleanup_dir = self._can_remove_closed_session_dir_locked()
+                closed_abort = True
+            else:
+                popped = self._in_memory_files.pop(resolved, None)
+                if popped is not None:
+                    freed_bytes = popped[2]
+                    self._in_memory_bytes = max(0, self._in_memory_bytes - freed_bytes)
+                self._spilled_files.add(resolved)
+                self._tracked_files.add(resolved)
+                if resolved not in self._file_batch0_rows:
+                    self._file_batch0_rows[resolved] = batches[0].num_rows if batches else 0
+                self._refresh_status_snapshot_locked()
 
-            popped = self._in_memory_files.pop(resolved, None)
-            if popped is not None:
-                freed_bytes = popped[2]
-                self._in_memory_bytes = max(0, self._in_memory_bytes - freed_bytes)
-            self._spilled_files.add(resolved)
-            self._tracked_files.add(resolved)
-            if resolved not in self._file_batch0_rows:
-                self._file_batch0_rows[resolved] = batches[0].num_rows if batches else 0
-            self._refresh_status_snapshot_locked()
+        if closed_abort:
+            if cleanup_dir:
+                self._cleanup_closed_session_dir()
+            return False
 
         if freed_bytes >= _RELEASE_UNUSED_THRESHOLD_BYTES:
             pa.default_memory_pool().release_unused()
@@ -1707,20 +1729,66 @@ class TempStore:
         with self._lock:
             return len(self._open_readers)
 
+    def _is_within_session_dir(self, resolved: Path) -> bool:
+        try:
+            resolved.relative_to(self._session_dir)
+            return resolved != self._session_dir
+        except ValueError:
+            return False
+
+    @contextmanager
+    def gc_watermark(self, max_path_id: int | None) -> Iterator[None]:
+        """Thread-local upper path-id bound for race-free unlocked `release_unreferenced()`."""
+        prev = getattr(self._local, "gc_max_path_id", None)
+        self._local.gc_max_path_id = max_path_id
+        try:
+            yield
+        finally:
+            self._local.gc_max_path_id = prev
+
+    def snapshot_gc_barrier(self) -> tuple[int, set[Path]]:
+        """Capture `(next_path_id, in_flight_paths)` for race-free unlocked GC."""
+        with self._lock:
+            in_flight: set[Path] = set(self._active_writers)
+            in_flight.update(self._protected_paths.keys())
+            in_flight.update(self._spilling_paths)
+            return self._counter, in_flight
+
+    @contextmanager
+    def polars_ooc_query(self) -> Iterator[None]:
+        """Track an active Polars OOC streaming query so `_polars_ooc/` spill files stay intact."""
+        with self._lock:
+            self._active_polars_queries += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._active_polars_queries = max(0, self._active_polars_queries - 1)
+
     def next_path(self, prefix: str = "base", suffix: str = ".arrow") -> Path:
         """Allocate a new strictly monotonically increasing immutable logical path."""
+        active_scope = self.active_staging_scope()
         with self._lock:
             if self._closed:
                 raise RuntimeError("TempStore has already been closed.")
-            filename = f"{prefix}_{self._counter:04d}{suffix}"
-            self._counter += 1
+            path_id = self._counter
+            filename = f"{prefix}_{path_id:04d}{suffix}"
             if "/" not in filename and "\\" not in filename and ".." not in filename:
                 path = self._session_dir / filename
             else:
                 path = (self._session_dir / filename).resolve()
+            if path.parent != self._session_dir or not self._is_within_session_dir(path):
+                raise ValueError(f"TempStore path escapes session directory: {filename!r}")
+            self._counter = path_id + 1
+            self._path_id_by_path[path] = path_id
             self._tracked_files.add(path)
             self._resolved_cache[path] = path
-            return path
+            if active_scope is not None:
+                self._protected_paths[path] = self._protected_paths.get(path, 0) + 1
+        if active_scope is not None:
+            active_scope._record_created(path)  # noqa: SLF001
+            active_scope._record_pin(path)  # noqa: SLF001
+        return path
 
     def _evict_idle_readers_locked(self) -> None:
         """Evict oldest idle (`refcount == 0`) OSFile readers to stay under MAX_OPEN_READERS."""
@@ -1827,6 +1895,7 @@ class TempStore:
     def remove_file(self, path: Path) -> None:
         """Drop any RAM batches, close any open reader, and unlink spilled disk file."""
         resolved = self._resolve_path(path)
+        in_session = self._is_within_session_dir(resolved)
         with self._lock:
             while resolved in self._spilling_paths:
                 self._spill_cond.wait(timeout=0.05)
@@ -1836,50 +1905,108 @@ class TempStore:
         if entry is not None:
             closed_now = self._close_reader_entry(
                 entry,
-                unlink_on_defer=(resolved.parent == self._session_dir),
+                unlink_on_defer=in_session,
             )
         with self._lock:
-            has_spilled = resolved in self._spilled_files or resolved.exists()
-            still_reading = (not closed_now) or self._has_active_reader_for_path_locked(resolved)
-            if has_spilled:
-                if still_reading:
-                    if resolved.exists():
-                        self._pending_deletes.add(resolved)
-                else:
-                    self._try_unlink_path_locked(resolved)
+            if in_session:
+                has_spilled = resolved in self._spilled_files or resolved.exists()
+                still_reading = (not closed_now) or self._has_active_reader_for_path_locked(
+                    resolved
+                )
+                if has_spilled:
+                    if still_reading:
+                        if resolved.exists():
+                            self._pending_deletes.add(resolved)
+                    else:
+                        self._try_unlink_path_locked(resolved)
             self._spilled_files.discard(resolved)
             self._tracked_files.discard(resolved)
+            self._path_id_by_path.pop(resolved, None)
             self._evict_resolved_cache_locked(resolved)
             self._refresh_status_snapshot_locked()
 
-    def release_unreferenced(self, referenced_paths: set[Path]) -> list[Path]:
+    def _cleanup_polars_spill_dir(self, keep: set[Path]) -> list[Path]:
+        """Remove unused spill files/dirs inside `_polars_ooc/` without deleting the folder."""
+        cleaned: list[Path] = []
+        polars_dir = self._polars_temp_dir
+        if not polars_dir.exists():
+            return cleaned
+        try:
+            children = list(polars_dir.iterdir())
+        except OSError:
+            return cleaned
+        for child in children:
+            try:
+                resolved_child = child.resolve()
+            except OSError:
+                continue
+            if resolved_child in keep or not self._is_within_session_dir(resolved_child):
+                continue
+            try:
+                if resolved_child.is_dir() and not resolved_child.is_symlink():
+                    shutil.rmtree(resolved_child, ignore_errors=True)
+                    if not resolved_child.exists():
+                        cleaned.append(resolved_child)
+                else:
+                    resolved_child.unlink(missing_ok=True)
+                    if not resolved_child.exists():
+                        cleaned.append(resolved_child)
+            except OSError:
+                pass
+        return cleaned
+
+    def release_unreferenced(
+        self,
+        referenced_paths: set[Path],
+        *,
+        max_path_id: int | None = None,
+    ) -> list[Path]:
         """Free unreferenced RAM streams, close readers, and delete unreferenced disk files."""
         keep = {self._resolve_path(p) for p in referenced_paths}
+        eff_max_path_id = (
+            max_path_id
+            if max_path_id is not None
+            else getattr(self._local, "gc_max_path_id", None)
+        )
         removed: list[Path] = []
         to_close: list[tuple[Path, _DiskReaderEntry | None, bool, bool]] = []
+        can_clean_polars_dir = False
 
         with self._lock:
             keep.update(self._active_writers)
             keep.update(self._protected_paths.keys())
             keep.update(self._spilling_paths)
             self._retry_pending_deletes_locked(keep=keep)
+            can_clean_polars_dir = (
+                not self._closed
+                and not self._spilling_paths
+                and not self._active_writers
+                and self._active_polars_queries == 0
+            )
 
             candidates: set[Path] = set(self._tracked_files)
             candidates.update(self._in_memory_files.keys())
             candidates.update(self._spilled_files)
             candidates.update(self._open_readers.keys())
             candidates.update(k[0] for k in self._block_cache)
-            if self._session_dir.exists():
-                for child in self._session_dir.iterdir():
-                    if child.is_file():
-                        resolved_child = self._resolved_cache.get(child)
-                        if resolved_child is None:
-                            resolved_child = child.resolve()
-                        candidates.add(resolved_child)
+            if not self._closed and self._session_dir.exists():
+                try:
+                    for child in self._session_dir.iterdir():
+                        if child.is_file():
+                            resolved_child = self._resolved_cache.get(child)
+                            if resolved_child is None:
+                                resolved_child = child.resolve()
+                            candidates.add(resolved_child)
+                except OSError:
+                    pass
 
             for path in sorted(candidates):
                 if path in keep:
                     continue
+                if eff_max_path_id is not None:
+                    pid_num = self._path_id_by_path.get(path)
+                    if pid_num is not None and pid_num >= eff_max_path_id:
+                        continue
                 was_spilled = path in self._spilled_files
                 was_tracked_or_on_disk = (
                     path in self._in_memory_files
@@ -1922,8 +2049,12 @@ class TempStore:
                         removed.append(path)
                 self._spilled_files.discard(path)
                 self._tracked_files.discard(path)
+                self._path_id_by_path.pop(path, None)
                 self._evict_resolved_cache_locked(path)
             self._refresh_status_snapshot_locked()
+
+        if can_clean_polars_dir:
+            removed.extend(self._cleanup_polars_spill_dir(keep))
 
         if removed:
             pa.default_memory_pool().release_unused()
@@ -1955,6 +2086,7 @@ class TempStore:
             self._open_readers.clear()
             self._spilled_files.clear()
             self._tracked_files.clear()
+            self._path_id_by_path.clear()
             self._protected_paths.clear()
             self._resolved_cache.clear()
             self._resolved_aliases.clear()

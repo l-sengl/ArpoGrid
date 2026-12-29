@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -27,7 +27,7 @@ class _SortLevelRow(QWidget):
     def __init__(
         self,
         columns: Sequence[ColumnRef],
-        on_remove: callable,
+        on_remove: Callable[[_SortLevelRow], None],
         initial: SortSpec | None = None,
         parent: QWidget | None = None,
     ) -> None:
@@ -125,8 +125,10 @@ class SortDialog(QDialog):
         btn_row.addWidget(apply_btn)
         root.addLayout(btn_row)
 
-        if existing_sorts:
-            for spec in existing_sorts:
+        valid_col_ids = {c.col_id for c in self._columns}
+        valid_existing = [spec for spec in existing_sorts if spec.col_id in valid_col_ids]
+        if valid_existing:
+            for spec in valid_existing:
                 self.add_level(spec)
         elif self._columns:
             self.add_level()

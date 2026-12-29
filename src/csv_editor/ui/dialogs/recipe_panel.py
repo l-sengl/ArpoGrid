@@ -393,8 +393,11 @@ class RecipePanelDialog(QDialog):
         if not filename:
             return
         path = Path(filename)
-        if not path.name.endswith(".json"):
-            path = path.with_suffix(".csvrecipe.json")
+        lower_name = path.name.lower()
+        if lower_name.endswith(".csvrecipe"):
+            path = path.with_name(f"{path.name}.json")
+        elif not lower_name.endswith(".json"):
+            path = path.with_name(f"{path.name}.csvrecipe.json")
         try:
             self.build_recipe().save(path)
         except Exception as exc:  # noqa: BLE001

@@ -74,12 +74,15 @@ Lies vor jeder Änderung gezielt die passende Phase in `IMPLEMENTATION_PLAN.md` 
    - Bei **großen Dateien (`> 500` Zeilen)** (u. a. `IMPLEMENTATION_PLAN.md`, `formulas.py`, `operations.py`, `importer.py`, `main_window.py`, `table_view.py`) immer zuerst per Grep/Symbolsuche die relevanten Stellen lokalisieren und nur gezielte Zeilenbereiche lesen statt die ganze Datei.
    - Starte bei klar spezifizierten Phasen **keine Research-Subagents** (Subagents nur für echte breite Audits oder unabhängige Parallelarbeit nutzen).
 
-3. **Test-Reihenfolge (Fast-Fail) & volle Testsuite am Phasen-Ende:**
-   - Während der Implementierung zuerst `ruff check` + `mypy` (auf betroffenen Modulen) + die in der Phase genannten **`Ziel-Tests`** grün bringen.
-   - **Am Ende jeder Phase/Teilphase** läuft immer einmalig die vollständige Verifikation: `uv run --extra dev ruff check .`, `uv run --extra dev mypy` und die **volle `pytest`-Testsuite** (`uv run --extra dev pytest`) – bzw. mit `--no-sync` nach `uv sync --locked --extra dev`.
+3. **Test-Reihenfolge (Fast-Fail) & volle Testsuite gezielt einsetzen:**
+   - **Während der Implementierung und am Ende jeder isolierten Teilphase** (z. B. `52a`, `52d`) genügen `uv run --extra dev ruff check .`, `uv run --extra dev mypy` (bzw. mit `--no-sync` nach `uv sync --locked --extra dev`) und die in der Teilphase genannten **`Ziel-Tests`** (bei Locale-Änderungen zusätzlich `tests/test_i18n.py`).
+   - Die **volle `pytest`-Testsuite** (`uv run --extra dev pytest`) läuft gezielt nur dann:
+     1. **einmalig am Ende der Gesamtphase** (alle Teilpakete abgeschlossen),
+     2. **vor jedem Commit/Push**, oder
+     3. direkt nach einer Teilphase, wenn **Querschnitts-Kernmodule** geändert wurden (`types.py`, `temp_store.py`, `overlay.py`, `csv_engine.py`, `_lifecycle.py`, `_arrow_utils.py`).
 
 4. **Phasen-Abschluss-Hygiene:**
-   - Nach erfolgreicher Umsetzung und grüner Voll-Testsuite den **Status** der Phase/Teilphase in `IMPLEMENTATION_PLAN.md` auf **`abgeschlossen`** aktualisieren, damit Folge-Chats sofort den aktuellen Projektstand erkennen.
+   - Nach erfolgreicher Umsetzung und grüner Verifikation gemäß Punkt 3 den **Status** der Phase/Teilphase in `IMPLEMENTATION_PLAN.md` auf **`abgeschlossen`** aktualisieren, damit Folge-Chats sofort den aktuellen Projektstand erkennen.
 
 5. **Abhängigkeits- & CI-Workflow-Hygiene (`pyproject.toml` ↔ `uv.lock`):**
    - Nach jeder Änderung an `[project.dependencies]` oder `[project.optional-dependencies]` in `pyproject.toml` **immer** `uv lock` ausführen, `uv lock --check` prüfen und `uv.lock` mitcommitten.

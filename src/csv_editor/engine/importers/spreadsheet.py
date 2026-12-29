@@ -12,6 +12,8 @@ Notes:
 
 from __future__ import annotations
 
+import codecs
+import copy
 import datetime as dt
 import math
 import posixpath
@@ -23,13 +25,14 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator, Sequence
 from itertools import islice
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from csv_editor.engine import importer, sniffer
-from csv_editor.engine.importers import has_ole2_magic
+from csv_editor.engine.importers import SafeExpatXMLParser, has_ole2_magic
 from csv_editor.engine.temp_store import TempStore
 from csv_editor.engine.types import (
     BATCH_SIZE,
+    OVERLAY_PROMOTION_THRESHOLD,
     CancelToken,
     CsvImportConfig,
     ImportDiagnostics,
@@ -100,19 +103,149 @@ class SpreadsheetImportError(ValueError):
     """Raised for unreadable, encrypted, corrupt or non-tabular spreadsheet files."""
 
 
+class _ZipDecompressionBudget:
+    """Tracks actual decompressed byte totals across all members of a ZIP archive."""
+
+    __slots__ = ("total_bytes", "archive_size", "file_name")
+
+    def __init__(self, archive_size: int, file_name: str) -> None:
+        self.total_bytes = 0
+        self.archive_size = max(1, archive_size)
+        self.file_name = file_name
+
+
+class _BoundedZipReader:
+    """Stream wrapper enforcing entry, total, and compression-ratio caps on actual bytes."""
+
+    def __init__(
+        self,
+        member: Any,
+        info: zipfile.ZipInfo,
+        budget: _ZipDecompressionBudget,
+    ) -> None:
+        self._member = member
+        self._budget = budget
+        self._entry_bytes = 0
+        self._eof = False
+        # Clamp declared compress_size to the real archive file size so a spoofed huge
+        # compress_size cannot disguise a ZIP bomb's true ratio.
+        raw_comp = info.compress_size
+        if raw_comp > 0:
+            self._effective_comp = max(1, min(raw_comp, budget.archive_size))
+        else:
+            self._effective_comp = 1
+
+    def _account(self, nbytes: int) -> None:
+        if nbytes <= 0:
+            return
+        self._entry_bytes += nbytes
+        self._budget.total_bytes += nbytes
+        if self._entry_bytes > MAX_ZIP_ENTRY_BYTES:
+            raise SpreadsheetImportError(
+                t("engine.importer.spreadsheet_unreadable", name=self._budget.file_name)
+            )
+        if self._budget.total_bytes > MAX_ZIP_TOTAL_BYTES:
+            raise SpreadsheetImportError(
+                t("engine.importer.spreadsheet_unreadable", name=self._budget.file_name)
+            )
+        if (
+            self._entry_bytes >= _ZIP_RATIO_MIN_UNCOMPRESSED
+            and (self._entry_bytes / self._effective_comp) > MAX_ZIP_COMPRESSION_RATIO
+        ):
+            raise SpreadsheetImportError(
+                t("engine.importer.spreadsheet_unreadable", name=self._budget.file_name)
+            )
+        if (
+            self._budget.total_bytes >= _ZIP_RATIO_MIN_UNCOMPRESSED
+            and (self._budget.total_bytes / self._budget.archive_size)
+            > MAX_ZIP_COMPRESSION_RATIO
+        ):
+            raise SpreadsheetImportError(
+                t("engine.importer.spreadsheet_unreadable", name=self._budget.file_name)
+            )
+
+    def read(self, size: int = -1) -> bytes:
+        if self._eof:
+            return b""
+        if size is None or size < 0:
+            # Never perform an unbounded read into memory; read in bounded chunks.
+            chunks: list[bytes] = []
+            while True:
+                part = self.read(_SHEET_STREAM_CHUNK_BYTES)
+                if not part:
+                    break
+                chunks.append(part)
+            return b"".join(chunks)
+        chunk = self._member.read(size)
+        if not chunk:
+            self._eof = True
+            return b""
+        self._account(len(chunk))
+        return chunk
+
+    def drain(self) -> None:
+        """Consume any remaining bytes so size/ratio limits are verified across the whole entry."""
+        while not self._eof:
+            if not self.read(_SHEET_STREAM_CHUNK_BYTES):
+                break
+
+
+def _detect_utf16_encoding(head: bytes) -> str | None:
+    """Detect UTF-16 BOM or ASCII-in-UTF-16 NUL pattern in an XML head chunk."""
+    if head.startswith(codecs.BOM_UTF16_LE):
+        return "utf-16-le"
+    if head.startswith(codecs.BOM_UTF16_BE):
+        return "utf-16-be"
+    if b"\x00" in head and len(head) >= 4:
+        # Check XML start `<` in UTF-16LE (`<\x00`) or UTF-16BE (`\x00<`)
+        if head[:4] in (b"<\x00?\x00", b"<\x00w\x00") or head[1::2].count(0) > len(head) // 4:
+            return "utf-16-le"
+        if head[:4] in (b"\x00<\x00?", b"\x00<\x00w") or head[0::2].count(0) > len(head) // 4:
+            return "utf-16-be"
+    return None
+
+
+def _open_untrusted_zip_member(
+    zf: zipfile.ZipFile, info: zipfile.ZipInfo
+) -> Any:
+    """Open a ZIP member without trusting its declared `file_size` as a decompression cap.
+
+    Python's `ZipExtFile._read1()` truncates decompressed output to `info.file_size`, so an
+    attacker who spoofs a tiny `file_size` (and matching CRC) would otherwise hide a huge
+    deflate stream from Python while Rust/calamine decompresses the full stream.
+    """
+    probe_info = copy.copy(info)
+    probe_info.file_size = MAX_ZIP_ENTRY_BYTES + 1
+    return zf.open(probe_info, "r")
+
+
 def _collect_rels_worksheet_targets(
-    zf: zipfile.ZipFile, infos: list[zipfile.ZipInfo]
+    zf: zipfile.ZipFile,
+    infos: list[zipfile.ZipInfo],
+    budget: _ZipDecompressionBudget | None = None,
+    verified_indices: set[int] | None = None,
 ) -> set[str]:
     """Collect normalized ZIP member paths referenced as OOXML worksheets in `*.rels`."""
     targets: set[str] = set()
-    for info in infos:
+    for idx, info in enumerate(infos):
         norm = info.filename.replace("\\", "/").lstrip("/")
         if not norm.lower().endswith(".rels"):
             continue
         try:
-            with zf.open(info, "r") as member:
-                head = member.read(_SHEET_HEAD_SCAN_BYTES)
+            with _open_untrusted_zip_member(zf, info) as member:
+                if budget is not None:
+                    reader = _BoundedZipReader(member, info, budget)
+                    head = reader.read(_SHEET_HEAD_SCAN_BYTES)
+                    reader.drain()
+                    if verified_indices is not None:
+                        verified_indices.add(idx)
+                else:
+                    head = member.read(_SHEET_HEAD_SCAN_BYTES)
+        except SpreadsheetImportError:
+            raise
         except (zipfile.BadZipFile, OSError, ValueError):
+            if budget is not None:
+                raise
             continue
         # Resolve relative targets against the parent of `_rels/`
         # (e.g. `xl/_rels/workbook.xml.rels` -> `xl`)
@@ -148,9 +281,27 @@ def _validate_ooxml_worksheet_safety(
     info: zipfile.ZipInfo,
     head: bytes,
     file_name: str,
+    *,
+    reader: _BoundedZipReader | None = None,
 ) -> None:
     """Reject OOXML worksheets with extreme `<dimension>` or sparse cell-coordinate spans."""
-    m = _DIMENSION_REF_RE.search(head)
+    utf16_enc = _detect_utf16_encoding(head)
+    decoder = (
+        codecs.getincrementaldecoder(utf16_enc)(errors="replace")
+        if utf16_enc is not None
+        else None
+    )
+
+    def _to_scan_bytes(chunk: bytes, *, final: bool = False) -> bytes:
+        if decoder is None:
+            return chunk
+        return decoder.decode(chunk, final=final).encode("utf-8", errors="replace")
+
+    head_scan = _to_scan_bytes(head, final=False)
+
+    # Check `<dimension>` as a fast-fail pre-check, but NEVER return early when it looks small:
+    # a crafted worksheet can declare `<dimension ref="A1:A1"/>` while placing cells at XFD1048576.
+    m = _DIMENSION_REF_RE.search(head_scan)
     if m is not None:
         c1 = parse_excel_col_name(m.group(1).decode("ascii"))
         r1 = int(m.group(2))
@@ -165,11 +316,7 @@ def _validate_ooxml_worksheet_safety(
             raise SpreadsheetImportError(
                 t("engine.importer.spreadsheet_unreadable", name=file_name)
             )
-        return
 
-    # Dimension omitted in head -> stream-scan the worksheet XML in bounded chunks with
-    # small overlap so sparse-matrix bombs (e.g. A1 + XFD1048576) cannot bypass validation
-    # by padding the XML past 2 MiB with comments or whitespace.
     min_c = 1 << 30
     max_c = -1
     min_r = 1 << 30
@@ -203,19 +350,49 @@ def _validate_ooxml_worksheet_safety(
                     t("engine.importer.spreadsheet_unreadable", name=file_name)
                 )
 
-    if info.file_size <= _SHEET_HEAD_SCAN_BYTES:
-        _scan_cell_refs(head)
+    overlap_bytes = 64
+    _scan_cell_refs(head_scan)
+    tail = head_scan[-overlap_bytes:] if len(head_scan) > overlap_bytes else head_scan
+
+    if reader is not None:
+        while True:
+            chunk = reader.read(_SHEET_STREAM_CHUNK_BYTES)
+            if not chunk:
+                if decoder is not None:
+                    flushed = _to_scan_bytes(b"", final=True)
+                    if flushed:
+                        _scan_cell_refs(tail + flushed)
+                break
+            scan_chunk = _to_scan_bytes(chunk, final=False)
+            buf = tail + scan_chunk
+            _scan_cell_refs(buf)
+            tail = buf[-overlap_bytes:] if len(buf) > overlap_bytes else buf
+        return
+
+    # Fallback when called directly without an open `_BoundedZipReader`:
+    # do NOT skip streaming based on `info.file_size` because ZIP headers can be spoofed.
+    if len(head) < _SHEET_HEAD_SCAN_BYTES:
+        if decoder is not None:
+            flushed = _to_scan_bytes(b"", final=True)
+            if flushed:
+                _scan_cell_refs(tail + flushed)
         return
 
     chunk_size = _SHEET_STREAM_CHUNK_BYTES
-    overlap_bytes = 64
     tail = b""
-    with zf.open(info, "r") as member:
+    if utf16_enc is not None:
+        decoder = codecs.getincrementaldecoder(utf16_enc)(errors="replace")
+    with _open_untrusted_zip_member(zf, info) as member:
         while True:
             chunk = member.read(chunk_size)
             if not chunk:
+                if decoder is not None:
+                    flushed = _to_scan_bytes(b"", final=True)
+                    if flushed:
+                        _scan_cell_refs(tail + flushed)
                 break
-            buf = tail + chunk
+            scan_chunk = _to_scan_bytes(chunk, final=False)
+            buf = tail + scan_chunk
             _scan_cell_refs(buf)
             tail = buf[-overlap_bytes:] if len(buf) > overlap_bytes else buf
 
@@ -243,14 +420,17 @@ def _validate_ods_content_xml_safety(
     zf: zipfile.ZipFile,
     info: zipfile.ZipInfo,
     file_name: str,
+    *,
+    reader: _BoundedZipReader | None = None,
 ) -> None:
-    """Stream-inspect ODS `content.xml` against `table:number-rows/columns-repeated` bombs."""
-    with zf.open(info, "r") as probe:
-        head = probe.read(_SHEET_HEAD_SCAN_BYTES)
-    if b"<!ENTITY" in head.upper():
+    """Stream-inspect ODS `content.xml` against DTD/entity and repeat-attribute bombs."""
+
+    def _forbid_dtd() -> NoReturn:
         raise SpreadsheetImportError(
             t("engine.importer.spreadsheet_unreadable", name=file_name)
         )
+
+    safe_parser: Any = SafeExpatXMLParser(on_forbidden_dtd=_forbid_dtd)
 
     cur_row = 0
     max_used_row = -1
@@ -260,58 +440,69 @@ def _validate_ods_content_xml_safety(
     cur_col = 0
     row_has_data = False
 
+    def _walk(stream: Any) -> None:
+        nonlocal cur_row, max_used_row, max_used_col, total_non_empty_cells
+        nonlocal row_rep, cur_col, row_has_data
+        for event, elem in ET.iterparse(stream, events=("start", "end"), parser=safe_parser):
+            tag = elem.tag
+            if event == "start":
+                if tag == _ODS_TABLE_TAG:
+                    cur_row = 0
+                    max_used_row = -1
+                    max_used_col = -1
+                    total_non_empty_cells = 0
+                elif tag == _ODS_ROW_TAG:
+                    row_rep = _parse_ods_repeat(
+                        elem, _ODS_ROWS_REPEATED_ATTR, _MAX_ODS_EMPTY_ROW_REPEAT, file_name
+                    )
+                    cur_col = 0
+                    row_has_data = False
+            else:
+                if tag in _ODS_CELL_TAGS:
+                    col_rep = _parse_ods_repeat(
+                        elem, _ODS_COLS_REPEATED_ATTR, _MAX_ODS_EMPTY_COL_REPEAT, file_name
+                    )
+                    has_content = (
+                        bool(_ODS_CELL_VALUE_ATTRS.intersection(elem.attrib.keys()))
+                        or len(elem) > 0
+                        or bool(elem.text and elem.text.strip())
+                    )
+                    if has_content:
+                        row_has_data = True
+                        total_non_empty_cells += row_rep * col_rep
+                        max_used_col = max(max_used_col, cur_col + col_rep - 1)
+                        if total_non_empty_cells > MAX_SPREADSHEET_CELLS:
+                            raise SpreadsheetImportError(
+                                t("engine.importer.spreadsheet_unreadable", name=file_name)
+                            )
+                    cur_col += col_rep
+                    elem.clear()
+                elif tag == _ODS_ROW_TAG:
+                    if row_has_data:
+                        max_used_row = max(max_used_row, cur_row + row_rep - 1)
+                        if (
+                            max_used_col >= 0
+                            and (max_used_row + 1) * (max_used_col + 1)
+                            > MAX_SPREADSHEET_CELLS
+                        ):
+                            raise SpreadsheetImportError(
+                                t("engine.importer.spreadsheet_unreadable", name=file_name)
+                            )
+                    cur_row += row_rep
+                    elem.clear()
+                elif tag == _ODS_TABLE_TAG:
+                    elem.clear()
+
     try:
-        with zf.open(info, "r") as member:
-            for event, elem in ET.iterparse(member, events=("start", "end")):
-                tag = elem.tag
-                if event == "start":
-                    if tag == _ODS_TABLE_TAG:
-                        cur_row = 0
-                        max_used_row = -1
-                        max_used_col = -1
-                        total_non_empty_cells = 0
-                    elif tag == _ODS_ROW_TAG:
-                        row_rep = _parse_ods_repeat(
-                            elem, _ODS_ROWS_REPEATED_ATTR, _MAX_ODS_EMPTY_ROW_REPEAT, file_name
-                        )
-                        cur_col = 0
-                        row_has_data = False
-                else:
-                    if tag in _ODS_CELL_TAGS:
-                        col_rep = _parse_ods_repeat(
-                            elem, _ODS_COLS_REPEATED_ATTR, _MAX_ODS_EMPTY_COL_REPEAT, file_name
-                        )
-                        has_content = (
-                            bool(_ODS_CELL_VALUE_ATTRS.intersection(elem.attrib.keys()))
-                            or len(elem) > 0
-                            or bool(elem.text and elem.text.strip())
-                        )
-                        if has_content:
-                            row_has_data = True
-                            total_non_empty_cells += row_rep * col_rep
-                            max_used_col = max(max_used_col, cur_col + col_rep - 1)
-                            if total_non_empty_cells > MAX_SPREADSHEET_CELLS:
-                                raise SpreadsheetImportError(
-                                    t("engine.importer.spreadsheet_unreadable", name=file_name)
-                                )
-                        cur_col += col_rep
-                        elem.clear()
-                    elif tag == _ODS_ROW_TAG:
-                        if row_has_data:
-                            max_used_row = max(max_used_row, cur_row + row_rep - 1)
-                            if (
-                                max_used_col >= 0
-                                and (max_used_row + 1) * (max_used_col + 1)
-                                > MAX_SPREADSHEET_CELLS
-                            ):
-                                raise SpreadsheetImportError(
-                                    t("engine.importer.spreadsheet_unreadable", name=file_name)
-                                )
-                        cur_row += row_rep
-                        elem.clear()
-                    elif tag == _ODS_TABLE_TAG:
-                        elem.clear()
+        if reader is not None:
+            _walk(reader)
+        else:
+            with zf.open(info, "r") as member:
+                _walk(member)
     except ET.ParseError:
+        # Drain any remaining bytes if bounded so malformed-XML ZIP bombs are still rejected
+        if reader is not None:
+            reader.drain()
         # Let calamine produce its standard unreadable error for malformed XML
         return
 
@@ -321,6 +512,7 @@ def _validate_zip_spreadsheet_safety(file_path: Path) -> None:
     try:
         if not zipfile.is_zipfile(file_path):
             return
+        archive_size = file_path.stat().st_size
     except OSError:
         return
 
@@ -331,8 +523,17 @@ def _validate_zip_spreadsheet_safety(file_path: Path) -> None:
                 raise SpreadsheetImportError(
                     t("engine.importer.spreadsheet_unreadable", name=file_path.name)
                 )
+            # Fast O(1) header pre-check before decompressing any member
             total_uncompressed = 0
             for info in infos:
+                if info.flag_bits & 0x1:
+                    raise SpreadsheetImportError(
+                        t("engine.importer.spreadsheet_protected", name=file_path.name)
+                    )
+                if info.compress_size > archive_size:
+                    raise SpreadsheetImportError(
+                        t("engine.importer.spreadsheet_unreadable", name=file_path.name)
+                    )
                 if info.file_size > MAX_ZIP_ENTRY_BYTES:
                     raise SpreadsheetImportError(
                         t("engine.importer.spreadsheet_unreadable", name=file_path.name)
@@ -343,35 +544,70 @@ def _validate_zip_spreadsheet_safety(file_path: Path) -> None:
                         t("engine.importer.spreadsheet_unreadable", name=file_path.name)
                     )
                 if info.file_size >= _ZIP_RATIO_MIN_UNCOMPRESSED:
-                    comp = max(1, info.compress_size)
+                    comp = (
+                        max(1, min(info.compress_size, archive_size))
+                        if info.compress_size > 0
+                        else 1
+                    )
                     if (info.file_size / comp) > MAX_ZIP_COMPRESSION_RATIO:
                         raise SpreadsheetImportError(
                             t("engine.importer.spreadsheet_unreadable", name=file_path.name)
                         )
 
-            rels_worksheets = _collect_rels_worksheet_targets(zf, infos)
+            budget = _ZipDecompressionBudget(archive_size=archive_size, file_name=file_path.name)
+            verified_indices: set[int] = set()
+            rels_worksheets = _collect_rels_worksheet_targets(
+                zf, infos, budget=budget, verified_indices=verified_indices
+            )
 
-            # Inspect ALL OOXML worksheet XMLs (including custom rels targets / non-sheet* names)
-            # as well as ODS `content.xml` repeat-attribute bombs.
-            for info in infos:
+            # Single-pass bounded decompression across ALL archive members so spoofed
+            # `info.file_size` headers cannot bypass entry, total, or ratio limits, while
+            # inspecting all OOXML worksheet XMLs and ODS `content.xml` on the fly.
+            for idx, info in enumerate(infos):
+                if idx in verified_indices or info.is_dir():
+                    continue
                 norm_name = info.filename.replace("\\", "/").lstrip("/").lower()
-                if not norm_name.endswith(".xml"):
-                    continue
-                if norm_name == "content.xml" or norm_name.endswith("/content.xml"):
-                    _validate_ods_content_xml_safety(zf, info, file_path.name)
-                    continue
-                with zf.open(info, "r") as member:
-                    head = member.read(_SHEET_HEAD_SCAN_BYTES)
-                is_worksheet = (
-                    norm_name in rels_worksheets
-                    or norm_name.startswith("xl/worksheets/")
-                    or _WORKSHEET_ROOT_RE.search(head) is not None
-                )
-                if is_worksheet:
-                    _validate_ooxml_worksheet_safety(zf, info, head, file_path.name)
+                with _open_untrusted_zip_member(zf, info) as member:
+                    bounded = _BoundedZipReader(member, info, budget)
+                    if norm_name == "content.xml" or norm_name.endswith("/content.xml"):
+                        _validate_ods_content_xml_safety(
+                            zf, info, file_path.name, reader=bounded
+                        )
+                        bounded.drain()
+                    elif norm_name.endswith(".xml"):
+                        head = bounded.read(_SHEET_HEAD_SCAN_BYTES)
+                        utf16_enc = _detect_utf16_encoding(head)
+                        head_probe = (
+                            head.decode(utf16_enc, errors="replace").encode(
+                                "utf-8", errors="replace"
+                            )
+                            if utf16_enc is not None
+                            else head
+                        )
+                        is_worksheet = (
+                            norm_name in rels_worksheets
+                            or norm_name.startswith("xl/worksheets/")
+                            or _WORKSHEET_ROOT_RE.search(head_probe) is not None
+                        )
+                        if is_worksheet:
+                            _validate_ooxml_worksheet_safety(
+                                zf, info, head, file_path.name, reader=bounded
+                            )
+                        else:
+                            bounded.drain()
+                    else:
+                        try:
+                            bounded.drain()
+                        except zipfile.BadZipFile as exc:
+                            if "bad crc-32" not in str(exc).lower():
+                                raise
     except SpreadsheetImportError:
         raise
-    except (zipfile.BadZipFile, OSError, ValueError):
+    except (zipfile.BadZipFile, NotImplementedError) as exc:
+        raise SpreadsheetImportError(
+            t("engine.importer.spreadsheet_unreadable", name=file_path.name)
+        ) from exc
+    except (OSError, ValueError):
         # Let calamine produce its standard error message for corrupt archives
         return
 
@@ -445,15 +681,60 @@ def _is_empty_cell(v: Any) -> bool:
     return v is None or (type(v) is str and v == "")
 
 
+_DE_MONTH_NAMES_FULL: tuple[str, ...] = (
+    "Januar",
+    "Februar",
+    "März",
+    "April",
+    "Mai",
+    "Juni",
+    "Juli",
+    "August",
+    "September",
+    "Oktober",
+    "November",
+    "Dezember",
+)
+_DE_MONTH_NAMES_ABBR: tuple[str, ...] = (
+    "Jan",
+    "Feb",
+    "Mär",
+    "Apr",
+    "Mai",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Okt",
+    "Nov",
+    "Dez",
+)
+
+
+def _format_dt_with_de_months_and_quarter(d: dt.datetime, fmt: str) -> str:
+    """Format `d` with deterministic German `%B`/`%b` month names and quarter sentinel."""
+    eff_fmt = fmt
+    if "%B" in eff_fmt or "%b" in eff_fmt:
+        # Split on literal `%%` so escaped `%%B` / `%%b` remain untouched
+        parts = eff_fmt.split("%%")
+        m_idx = d.month - 1
+        m_full = _DE_MONTH_NAMES_FULL[m_idx]
+        m_abbr = _DE_MONTH_NAMES_ABBR[m_idx]
+        eff_fmt = "%%".join(p.replace("%B", m_full).replace("%b", m_abbr) for p in parts)
+    out = d.strftime(eff_fmt)
+    if "__CSV_ED_Q__" in out:
+        quarter = (d.month - 1) // 3 + 1
+        out = out.replace("__CSV_ED_Q__", str(quarter))
+    return out
+
+
 def _make_date_formatter(target_format: str) -> Callable[[Any], str]:
     """Return `f(date|datetime|time) -> str` honouring `import_date_target_format`."""
     from csv_editor.engine.dates import translate_calc_date_pattern
 
     try:
         fmt = translate_calc_date_pattern(target_format)
-        dt.datetime(2000, 1, 2, 3, 4, 5).strftime(fmt)
-        if "__CSV_ED_Q__" in fmt:
-            raise ValueError("unsupported quarter token")
+        _format_dt_with_de_months_and_quarter(dt.datetime(2000, 1, 2, 3, 4, 5), fmt)
     except Exception:
         fmt = "%Y-%m-%d"
     has_time = any(tok in fmt for tok in ("%H", "%I", "%M", "%S", "%p"))
@@ -462,10 +743,12 @@ def _make_date_formatter(target_format: str) -> Callable[[Any], str]:
         if isinstance(v, dt.datetime):
             midnight = v.time() == dt.time(0, 0)
             if midnight or has_time:
-                return v.strftime(fmt)
+                return _format_dt_with_de_months_and_quarter(v, fmt)
             return v.strftime("%Y-%m-%d %H:%M:%S")
         if isinstance(v, dt.date):
-            return dt.datetime(v.year, v.month, v.day).strftime(fmt)
+            return _format_dt_with_de_months_and_quarter(
+                dt.datetime(v.year, v.month, v.day), fmt
+            )
         return v.isoformat()
 
     return _fmt
@@ -851,6 +1134,7 @@ def import_spreadsheet_to_ipc(
     progress: ProgressCallback = noop_progress,
     batch_size: int = BATCH_SIZE,
     unparsable_overrides_out: dict[str, dict[int, str]] | None = None,
+    unparsable_overlay_limit: int = OVERLAY_PROMOTION_THRESHOLD,
     diagnostics_out: list[ImportDiagnostics] | None = None,
 ) -> TableSnapshot:
     """Stream one worksheet into 65,536-row Arrow IPC batches inside the `TempStore`."""
@@ -888,6 +1172,7 @@ def import_spreadsheet_to_ipc(
                     progress=progress,
                     batch_size=batch_size,
                     unparsable_overrides_out=unparsable_overrides_out,
+                    unparsable_overlay_limit=unparsable_overlay_limit,
                     diagnostics_out=inner_diag,
                 )
                 break

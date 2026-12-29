@@ -143,16 +143,29 @@ def _strict_opt_str(value: Any, field_name: str, *, allow_empty: bool = True) ->
     return _strict_str(value, field_name, allow_empty=allow_empty)
 
 
-def _strict_quote_char(value: Any, field_name: str) -> str | None:
-    if value is None:
-        return None
-    s = _strict_str(value, field_name, allow_empty=True)
-    if len(s) > 1:
+def _strict_delimiter(value: Any, field_name: str) -> str:
+    s = _strict_str(value, field_name, allow_empty=False)
+    if len(s) != 1 or s in ("\r", "\n"):
         raise ValueError(
             t(
                 "engine.recipe.err_invalid_field",
                 field=field_name,
-                reason="quote_char must be None or at most 1 character",
+                reason="delimiter must be a single character and not CR/LF",
+            )
+        )
+    return s
+
+
+def _strict_quote_char(value: Any, field_name: str) -> str | None:
+    if value is None:
+        return None
+    s = _strict_str(value, field_name, allow_empty=True)
+    if len(s) > 1 or s in ("\r", "\n"):
+        raise ValueError(
+            t(
+                "engine.recipe.err_invalid_field",
+                field=field_name,
+                reason="quote_char must be None or at most 1 character and not CR/LF",
             )
         )
     return s
@@ -406,7 +419,11 @@ class Recipe:
                     reason=f"expected object, got {type(self.export_config).__name__}",
                 )
             )
-        _validate_export_config(self.export_config)
+        default_exp_delim = self.import_config.get("delimiter", ";")
+        _validate_export_config(
+            self.export_config,
+            default_delimiter=default_exp_delim if isinstance(default_exp_delim, str) else ";",
+        )
 
         for idx, step in enumerate(self.steps):
             if not isinstance(step, RecipeStep):
@@ -506,10 +523,24 @@ class Recipe:
 def _validate_import_config(imp: Mapping[str, Any]) -> None:
     if "encoding" in imp:
         _strict_str(imp["encoding"], "import_config.encoding", allow_empty=False)
-    if "delimiter" in imp:
-        _strict_str(imp["delimiter"], "import_config.delimiter", allow_empty=False)
-    if "quote_char" in imp:
+    eff_delim = (
+        _strict_delimiter(imp["delimiter"], "import_config.delimiter")
+        if "delimiter" in imp
+        else ";"
+    )
+    eff_quote = (
         _strict_quote_char(imp["quote_char"], "import_config.quote_char")
+        if "quote_char" in imp
+        else '"'
+    )
+    if eff_quote and eff_quote == eff_delim:
+        raise ValueError(
+            t(
+                "engine.recipe.err_invalid_field",
+                field="import_config.quote_char",
+                reason="quote_char must differ from delimiter",
+            )
+        )
     if "line_terminator" in imp:
         _strict_choice(
             imp["line_terminator"], VALID_LINE_TERMINATORS, "import_config.line_terminator"
@@ -549,7 +580,7 @@ def _validate_import_config(imp: Mapping[str, Any]) -> None:
                 )
             if isinstance(k, int):
                 col_idx = k
-            elif isinstance(k, str) and k.isdigit():
+            elif isinstance(k, str) and k.isascii() and k.isdigit():
                 col_idx = int(k)
             else:
                 raise ValueError(
@@ -598,13 +629,29 @@ def _validate_import_config(imp: Mapping[str, Any]) -> None:
         _strict_bool(imp["xml_strip_namespaces"], "import_config.xml_strip_namespaces")
 
 
-def _validate_export_config(exp: Mapping[str, Any]) -> None:
+def _validate_export_config(
+    exp: Mapping[str, Any], *, default_delimiter: str = ";"
+) -> None:
     if "encoding" in exp:
         _strict_str(exp["encoding"], "export_config.encoding", allow_empty=False)
-    if "delimiter" in exp:
-        _strict_str(exp["delimiter"], "export_config.delimiter", allow_empty=False)
-    if "quote_char" in exp:
+    eff_delim = (
+        _strict_delimiter(exp["delimiter"], "export_config.delimiter")
+        if "delimiter" in exp
+        else default_delimiter
+    )
+    eff_quote = (
         _strict_quote_char(exp["quote_char"], "export_config.quote_char")
+        if "quote_char" in exp
+        else '"'
+    )
+    if eff_quote and eff_quote == eff_delim:
+        raise ValueError(
+            t(
+                "engine.recipe.err_invalid_field",
+                field="export_config.quote_char",
+                reason="quote_char must differ from delimiter",
+            )
+        )
     if "line_terminator" in exp:
         _strict_choice(
             exp["line_terminator"],
@@ -690,6 +737,17 @@ def _validate_recipe_step(step: RecipeStep, idx: int) -> None:
                             reason="expected list/set for set filter operator",
                         )
                     )
+                for item_idx, item in enumerate(flt["value"]):
+                    try:
+                        hash(item)
+                    except TypeError as exc:
+                        raise ValueError(
+                            t(
+                                "engine.recipe.err_invalid_field",
+                                field=f"{fp}.value[{item_idx}]",
+                                reason="set filter values must be hashable",
+                            )
+                        ) from exc
 
     elif kind == "sort":
         raw_sorts = p.get("sorts", [])
@@ -746,7 +804,7 @@ def _validate_recipe_step(step: RecipeStep, idx: int) -> None:
             _strict_bool(p["on_visible_only"], f"{prefix}.params.on_visible_only")
 
     elif kind == "deduplicate":
-        if "cols" in p and p["cols"] is not None:
+        if "cols" in p:
             _strict_str_list(p["cols"], f"{prefix}.params.cols")
         if "keep" in p:
             _strict_choice(p["keep"], frozenset(("first", "last")), f"{prefix}.params.keep")
@@ -813,11 +871,11 @@ def _validate_recipe_step(step: RecipeStep, idx: int) -> None:
             _strict_opt_str(p["new_name"], f"{prefix}.params.new_name")
 
     elif kind in ("drop_column", "reorder_columns"):
-        if "cols" in p and p["cols"] is not None:
+        if "cols" in p:
             _strict_str_list(p["cols"], f"{prefix}.params.cols")
 
     elif kind == "trim":
-        if "cols" in p and p["cols"] is not None:
+        if "cols" in p:
             _strict_str_list(p["cols"], f"{prefix}.params.cols")
         if "mode" in p:
             _strict_choice(p["mode"], VALID_TEXT_TRANSFORM_MODES, f"{prefix}.params.mode")
@@ -933,7 +991,15 @@ def _validate_recipe_step(step: RecipeStep, idx: int) -> None:
             _strict_str_list(p["cols"], f"{prefix}.params.cols")
         for key in ("source_start", "source_stop", "target_start"):
             if key in p:
-                _strict_int(p[key], f"{prefix}.params.{key}")
+                idx_val = _strict_int(p[key], f"{prefix}.params.{key}")
+                if idx_val < 0:
+                    raise ValueError(
+                        t(
+                            "engine.recipe.err_invalid_field",
+                            field=f"{prefix}.params.{key}",
+                            reason="must be >= 0",
+                        )
+                    )
         for key in ("source_step", "target_step"):
             if key in p:
                 sv = _strict_int(p[key], f"{prefix}.params.{key}")
@@ -946,7 +1012,15 @@ def _validate_recipe_step(step: RecipeStep, idx: int) -> None:
                         )
                     )
         if "target_stop" in p and p["target_stop"] is not None:
-            _strict_int(p["target_stop"], f"{prefix}.params.target_stop")
+            t_stop_val = _strict_int(p["target_stop"], f"{prefix}.params.target_stop")
+            if t_stop_val < 0:
+                raise ValueError(
+                    t(
+                        "engine.recipe.err_invalid_field",
+                        field=f"{prefix}.params.target_stop",
+                        reason="must be >= 0",
+                    )
+                )
         if "fill_to_end" in p:
             _strict_bool(p["fill_to_end"], f"{prefix}.params.fill_to_end")
         if "copy_only" in p:
@@ -1398,7 +1472,7 @@ class RecipeRunner:
             raw_cols = p.get("cols")
             col_ids = (
                 [_resolve_col_id(cols, name) for name in raw_cols]
-                if raw_cols
+                if raw_cols is not None
                 else [c.col_id for c in cols]
             )
             cfg = MojibakeRepairConfig(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+import shiboken6
 from PySide6.QtCore import Qt, QThreadPool, QTimer
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
@@ -24,11 +25,32 @@ from PySide6.QtWidgets import (
 )
 
 from csv_editor.engine.csv_engine import CsvEngine
-from csv_editor.engine.types import ColumnRef, ExpressionMode, excel_col_name
+from csv_editor.engine.types import CancelToken, ColumnRef, ExpressionMode, excel_col_name
 from csv_editor.i18n import t
 from csv_editor.ui.workers import TaskWorker
 
 PREVIEW_ROWS: int = 20
+_SHARED_CALC_PREVIEW_POOL: QThreadPool | None = None
+_ACTIVE_CALC_PREVIEW_TOKENS: dict[int, CancelToken] = {}
+
+
+def _get_calc_preview_pool() -> QThreadPool:
+    """Return a shared 1-thread pool whose lifetime outlives transient dialog instances."""
+    global _SHARED_CALC_PREVIEW_POOL
+    if _SHARED_CALC_PREVIEW_POOL is None or not shiboken6.isValid(_SHARED_CALC_PREVIEW_POOL):
+        pool = QThreadPool()
+        pool.setMaxThreadCount(1)
+        _SHARED_CALC_PREVIEW_POOL = pool
+    return _SHARED_CALC_PREVIEW_POOL
+
+
+def wait_for_calc_preview_pool(timeout_ms: int = 2000) -> None:
+    """Cancel and drain queued/running Calc preview tasks before closing the engine."""
+    for tok in list(_ACTIVE_CALC_PREVIEW_TOKENS.values()):
+        tok.cancel()
+    if _SHARED_CALC_PREVIEW_POOL is not None and shiboken6.isValid(_SHARED_CALC_PREVIEW_POOL):
+        _SHARED_CALC_PREVIEW_POOL.clear()
+        _SHARED_CALC_PREVIEW_POOL.waitForDone(timeout_ms)
 
 
 class PythonCalcDialog(QDialog):
@@ -158,10 +180,11 @@ class PythonCalcDialog(QDialog):
         btn_row.addWidget(self.apply_btn)
         root.addLayout(btn_row)
 
-        self._preview_pool = QThreadPool(self)
-        self._preview_pool.setMaxThreadCount(1)
+        self._preview_pool = _get_calc_preview_pool()
         self._preview_generation: int = 0
         self._preview_workers: set[TaskWorker] = set()
+        self._active_cancel_tokens: list[CancelToken] = []
+        self._closed: bool = False
 
         self._preview_timer = QTimer(self)
         self._preview_timer.setSingleShot(True)
@@ -170,6 +193,12 @@ class PythonCalcDialog(QDialog):
 
         if initial_expr:
             self.start_async_preview()
+
+    def _cancel_active_previews(self) -> None:
+        self._preview_timer.stop()
+        self._preview_generation += 1
+        for tok in list(self._active_cancel_tokens):
+            tok.cancel()
 
     def _on_target_toggled(self, new_checked: bool) -> None:
         self.new_col_name_edit.setEnabled(new_checked)
@@ -181,6 +210,10 @@ class PythonCalcDialog(QDialog):
         self._schedule_preview()
 
     def _schedule_preview(self, *_args: object) -> None:
+        self._preview_valid = False
+        self.apply_btn.setEnabled(False)
+        for tok in list(self._active_cancel_tokens):
+            tok.cancel()
         self._preview_timer.start()
 
     def _apply_preview_pairs(self, pairs: list[tuple[object, object]]) -> None:
@@ -208,6 +241,8 @@ class PythonCalcDialog(QDialog):
         """Evaluate the current expression off the main thread in a dedicated 1-thread pool."""
         self._preview_generation += 1
         gen = self._preview_generation
+        for tok in list(self._active_cancel_tokens):
+            tok.cancel()
 
         expr = self.expr_edit.text().strip()
         if not expr:
@@ -224,31 +259,44 @@ class PythonCalcDialog(QDialog):
             else None
         )
 
-        worker = TaskWorker(
-            lambda _cancel, _prog: self._engine.preview_expression(
+        tok = CancelToken()
+        self._active_cancel_tokens.append(tok)
+        _ACTIVE_CALC_PREVIEW_TOKENS[id(tok)] = tok
+
+        def _eval_preview(cancel: CancelToken, _prog: object) -> list[tuple[object, object]]:
+            cancel.raise_if_cancelled()
+            return self._engine.preview_expression(
                 expr_text=expr,
                 mode=mode,
                 source_col_id=src_col_id,
                 sample_rows=PREVIEW_ROWS,
+                cancel=cancel,
             )
-        )
+
+        worker = TaskWorker(_eval_preview, cancel_token=tok)
         self._preview_workers.add(worker)
 
-        def _on_ok(pairs: object) -> None:
+        def _cleanup_worker() -> None:
             self._preview_workers.discard(worker)
-            if gen != self._preview_generation:
+            _ACTIVE_CALC_PREVIEW_TOKENS.pop(id(tok), None)
+            if tok in self._active_cancel_tokens:
+                self._active_cancel_tokens.remove(tok)
+
+        def _on_ok(pairs: object) -> None:
+            _cleanup_worker()
+            if not shiboken6.isValid(self) or self._closed or gen != self._preview_generation:
                 return
             if isinstance(pairs, list):
                 self._apply_preview_pairs(pairs)
 
         def _on_fail(err: str) -> None:
-            self._preview_workers.discard(worker)
-            if gen != self._preview_generation:
+            _cleanup_worker()
+            if not shiboken6.isValid(self) or self._closed or gen != self._preview_generation:
                 return
             self._apply_preview_error(err)
 
         def _on_cancel() -> None:
-            self._preview_workers.discard(worker)
+            _cleanup_worker()
 
         worker.signals.finished.connect(_on_ok, Qt.ConnectionType.QueuedConnection)
         worker.signals.failed.connect(_on_fail, Qt.ConnectionType.QueuedConnection)
@@ -287,14 +335,19 @@ class PythonCalcDialog(QDialog):
 
         self._apply_preview_pairs(pairs)
 
+    def accept(self) -> None:
+        if not self._preview_valid:
+            return
+        super().accept()
+
     def done(self, result: int) -> None:
-        self._preview_timer.stop()
-        self._preview_generation += 1
+        self._closed = True
+        self._cancel_active_previews()
         super().done(result)
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
-        self._preview_timer.stop()
-        self._preview_generation += 1
+        self._closed = True
+        self._cancel_active_previews()
         super().closeEvent(event)
 
     def get_params(self) -> tuple[str, str | None, str, ExpressionMode, bool]:

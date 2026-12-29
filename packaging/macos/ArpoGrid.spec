@@ -22,10 +22,14 @@ REPO_ROOT = SPEC_DIR.parent.parent
 SRC_DIR = REPO_ROOT / "src"
 LOCALES_DIR = SRC_DIR / "csv_editor" / "locales"
 ICON_PATH = SPEC_DIR / "ArpoGrid.icns"
+ENTITLEMENTS_PATH = SPEC_DIR / "entitlements.plist"
 PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
 
 
 def _read_app_version() -> str:
+    env_version = os.environ.get("ARPOGRID_RELEASE_VERSION", "").strip()
+    if env_version:
+        return env_version
     try:
         data = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))
         version = data.get("project", {}).get("version")
@@ -140,7 +144,7 @@ exe = EXE(
     argv_emulation=False,
     target_arch=TARGET_ARCH,
     codesign_identity=None,
-    entitlements_file=None,
+    entitlements_file=str(ENTITLEMENTS_PATH) if ENTITLEMENTS_PATH.is_file() else None,
     icon=str(ICON_PATH) if ICON_PATH.is_file() else None,
 )
 

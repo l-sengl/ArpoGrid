@@ -256,13 +256,14 @@ def test_phase4_dialogs_and_mainwindow_statusbar_stats(
             has_more=True,
         )
         qtbot.addWidget(af_dlg)
-        # Uncheck "FR" and "US" -> builds in_set("AT", "DE")
+        # Uncheck "FR" and "US" with has_more=True -> builds not_in_set("FR", "US")
+        # so unseen values beyond the sample are never silently dropped (Phase 52f)
         af_dlg._value_list.item(2).setCheckState(Qt.CheckState.Unchecked)
         af_dlg._value_list.item(3).setCheckState(Qt.CheckState.Unchecked)
         conds = af_dlg.build_conditions()
         assert len(conds) == 1
-        assert conds[0].op == "in_set"
-        assert set(conds[0].value) == {"AT", "DE"}
+        assert conds[0].op == "not_in_set"
+        assert set(conds[0].value) == {"FR", "US"}
 
         # 2. SortDialog unit test
         sort_dlg = SortDialog(columns=snap.columns)

@@ -215,7 +215,8 @@ def build_parse_calc_date_expr(val_expr: pl.Expr, kind: str) -> pl.Expr:
 
     if kind == "num":
         f = val_expr.cast(pl.Float64, strict=False)
-        days = f.floor().cast(pl.Int32)
+        in_range = f.is_finite() & (f >= 0.0) & (f <= 2_958_465.0)
+        days = pl.when(in_range).then(f.floor()).otherwise(None).cast(pl.Int32, strict=False)
         adj_days = (
             pl.when((days >= 1) & (days < 60))
             .then(days + 1)
@@ -223,10 +224,7 @@ def build_parse_calc_date_expr(val_expr: pl.Expr, kind: str) -> pl.Expr:
             .then(None)
             .otherwise(days)
         )
-        valid = pl.when(f.is_finite() & (f >= 0.0) & (f <= 2_958_465.0)).then(
-            adj_days
-        ).otherwise(None)
-        return (valid + pl.lit(_EXCEL_TO_UNIX_DAYS, dtype=pl.Int32)).cast(pl.Date)
+        return (adj_days + pl.lit(_EXCEL_TO_UNIX_DAYS, dtype=pl.Int32)).cast(pl.Date)
 
     # String or mixed column: reuse dates.py vectorized UTC-offset normalization, plus Excel serial
     # fallback for arbitrary expressions (including literals or nested string formulas).
@@ -243,7 +241,13 @@ def build_parse_calc_date_expr(val_expr: pl.Expr, kind: str) -> pl.Expr:
         .otherwise(None),
     ]
     serial_num = cleaned.str.replace(",", ".", literal=True).cast(pl.Float64, strict=False)
-    s_days = serial_num.floor().cast(pl.Int32)
+    s_in_range = serial_num.is_finite() & (serial_num >= 0.0) & (serial_num <= 2_958_465.0)
+    s_days = (
+        pl.when(s_in_range)
+        .then(serial_num.floor())
+        .otherwise(None)
+        .cast(pl.Int32, strict=False)
+    )
     s_adj = (
         pl.when((s_days >= 1) & (s_days < 60))
         .then(s_days + 1)
@@ -251,12 +255,7 @@ def build_parse_calc_date_expr(val_expr: pl.Expr, kind: str) -> pl.Expr:
         .then(None)
         .otherwise(s_days)
     )
-    serial_date = (
-        pl.when(serial_num.is_finite() & (serial_num >= 0.0) & (serial_num <= 2_958_465.0))
-        .then(s_adj + pl.lit(_EXCEL_TO_UNIX_DAYS, dtype=pl.Int32))
-        .otherwise(None)
-        .cast(pl.Date)
-    )
+    serial_date = (s_adj + pl.lit(_EXCEL_TO_UNIX_DAYS, dtype=pl.Int32)).cast(pl.Date)
     dt_candidates.append(serial_date)
     return pl.coalesce(dt_candidates)
 
@@ -311,7 +310,18 @@ def parse_calc_date_series_adaptive(
         serial_expr = pl.col("_s").str.replace(",", ".", literal=True).cast(
             pl.Float64, strict=False
         )
-        s_days = serial_expr.floor().cast(pl.Int32)
+        s_in_range = (
+            (pl.col("_s").str.len_chars() > 0)
+            & serial_expr.is_finite()
+            & (serial_expr >= 0.0)
+            & (serial_expr <= 2_958_465.0)
+        )
+        s_days = (
+            pl.when(s_in_range)
+            .then(serial_expr.floor())
+            .otherwise(None)
+            .cast(pl.Int32, strict=False)
+        )
         s_adj = (
             pl.when((s_days >= 1) & (s_days < 60))
             .then(s_days + 1)
@@ -323,14 +333,7 @@ def parse_calc_date_series_adaptive(
             pl.DataFrame({"_s": rem_s})
             .lazy()
             .select(
-                pl.when(
-                    (pl.col("_s").str.len_chars() > 0)
-                    & serial_expr.is_finite()
-                    & (serial_expr >= 0.0)
-                    & (serial_expr <= 2_958_465.0)
-                )
-                .then(s_adj + pl.lit(_EXCEL_TO_UNIX_DAYS, dtype=pl.Int32))
-                .otherwise(None)
+                (s_adj + pl.lit(_EXCEL_TO_UNIX_DAYS, dtype=pl.Int32))
                 .cast(pl.Date)
                 .alias("_sd")
             )
@@ -429,9 +432,9 @@ def build_date_from_ymd_expr(
         & (m_f.abs() <= 1e7)
         & (d_f.abs() <= 1e7)
     )
-    y_i = pl.when(in_bounds).then(y_f).otherwise(2000.0).cast(pl.Int64)
-    m_i = pl.when(in_bounds).then(m_f).otherwise(1.0).cast(pl.Int64)
-    d_i = pl.when(in_bounds).then(d_f).otherwise(1.0).cast(pl.Int64)
+    y_i = pl.when(in_bounds).then(y_f).otherwise(2000.0).cast(pl.Int64, strict=False)
+    m_i = pl.when(in_bounds).then(m_f).otherwise(1.0).cast(pl.Int64, strict=False)
+    d_i = pl.when(in_bounds).then(d_f).otherwise(1.0).cast(pl.Int64, strict=False)
 
     # Euclidean floor division for month overflow/underflow
     m_zero = m_i - 1

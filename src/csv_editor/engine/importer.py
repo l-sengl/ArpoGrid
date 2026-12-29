@@ -35,6 +35,7 @@ from csv_editor.engine.dates import (
 from csv_editor.engine.numbers import (
     build_parse_float_expr,
     build_parse_int_expr,
+    detect_column_decimal_separator,
     parse_int_scalar,
     parse_number_scalar,
 )
@@ -47,6 +48,7 @@ from csv_editor.engine.types import (
     CancelToken,
     ColumnRef,
     CsvImportConfig,
+    DecimalSeparatorMode,
     ImportDiagnostics,
     LineTerminatorOption,
     MemoryMode,
@@ -120,7 +122,7 @@ def _ipc_column_has_over_53bit_int(
     return False
 
 _BOM_ENCODINGS = frozenset(
-    {"utf-8-sig", "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"}
+    {"utf-8", "utf8", "utf-8-sig", "utf8-sig", "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"}
 )
 
 _DECODE_ERROR_HANDLER_NAME = "csv_editor_count_replace"
@@ -1433,9 +1435,11 @@ def _try_polars_fast_import(
     lf: pl.LazyFrame | None = None
     pa_reader: pa_csv.CSVStreamingReader | None = None
     pa_source_stream: io.BufferedReader | None = None
+    first_pa_batch: pa.RecordBatch | None = None
     raw_headers: list[str] | None = None
     header_nul_count = 0
     pl_schema: dict[str, pl.DataType] = {}
+    col_decimal_seps: dict[int, DecimalSeparatorMode] = {}
     norm_enc = cfg.encoding.strip().lower().replace("_", "-")
     needs_transcode = norm_enc in _TRANSCODE_FAST_ENCODINGS
 
@@ -1531,6 +1535,31 @@ def _try_polars_fast_import(
                 field.name: _pa_field_to_polars_for_fast_import(field.type)
                 for field in pa_reader.schema
             }
+            if has_non_auto_overrides and any(
+                cfg.column_types.get(i, "auto") in ("integer", "float", "number")
+                for i in range(len(pl_schema))
+            ):
+                for _peek_batch in pa_reader:
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    if _peek_batch.num_rows > 0:
+                        first_pa_batch = _peek_batch
+                        break
+                if first_pa_batch is not None:
+                    sample_rows = min(first_pa_batch.num_rows, 2048)
+                    for c_i in range(len(pl_schema)):
+                        if cfg.column_types.get(c_i, "auto") in ("integer", "float", "number"):
+                            c_vals = [
+                                v
+                                for v in first_pa_batch.column(c_i)
+                                .slice(0, sample_rows)
+                                .to_pylist()
+                                if v is not None and str(v).strip()
+                            ][:512]
+                            if any(("." in str(v) or "," in str(v)) for v in c_vals):
+                                col_decimal_seps[c_i] = detect_column_decimal_separator(
+                                    c_vals, "auto"
+                                )
         except (pa.ArrowException, OSError, ValueError):
             _close_pa_resources()
             if cancel is not None:
@@ -1609,6 +1638,31 @@ def _try_polars_fast_import(
                     pl_schema = dict(lf.collect_schema())
                     if any(dt == pl.Boolean for dt in pl_schema.values()):
                         return None
+
+            if has_non_auto_overrides:
+                num_override_cols = [
+                    (c_i, orig_name)
+                    for c_i, orig_name in enumerate(pl_schema.keys())
+                    if cfg.column_types.get(c_i, "auto") in ("integer", "float", "number")
+                ]
+                if num_override_cols:
+                    sample_df = (
+                        lf.select(
+                            [
+                                pl.col(orig_name).cast(pl.String, strict=False)
+                                for _, orig_name in num_override_cols
+                            ]
+                        )
+                        .head(2048)
+                        .collect()
+                    )
+                    for c_i, orig_name in num_override_cols:
+                        c_vals = [
+                            v
+                            for v in sample_df[orig_name].drop_nulls().to_list()
+                            if str(v).strip()
+                        ][:512]
+                        col_decimal_seps[c_i] = detect_column_decimal_separator(c_vals, "auto")
         except (pl.exceptions.PolarsError, OSError, ValueError):
             return None
 
@@ -1619,6 +1673,8 @@ def _try_polars_fast_import(
             first_row_polars, _, header_nul_count = _read_fast_import_first_row(
                 cfg, file_path, cancel=cancel
             )
+            if first_row_polars is None:
+                return None
             if cfg.has_header:
                 raw_headers = first_row_polars
 
@@ -1655,10 +1711,15 @@ def _try_polars_fast_import(
             headers.append(f"{col_prefix}_{idx + 1}")
 
         raw_str_expr = pl.col(orig_name).cast(pl.String, strict=False)
+        if pa_reader is None or pl_schema.get(orig_name) == pl.Null:
+            # Parity with PyArrow (`strings_can_be_null=False`) & Gang-2 (`csv.reader`):
+            # unquoted empty cells (including all-null PyArrow columns) become "" in String columns.
+            raw_str_expr = raw_str_expr.fill_null("")
         if cfg.trim_whitespace:
             raw_str_expr = raw_str_expr.str.strip_chars()
 
         col_override = cfg.column_types.get(idx, "auto")
+        eff_sep = col_decimal_seps.get(idx, "auto")
         date_mode = import_column_type_to_date_mode(col_override)
         if date_mode is not None:
             dt_expr = build_parse_datetime_expr(orig_name, date_mode)
@@ -1666,18 +1727,28 @@ def _try_polars_fast_import(
             cast_exprs.append(pl.coalesce([fmt_expr, raw_str_expr]).alias(p_name))
             col_types.append(pa.string())
         elif col_override == "integer":
-            cast_exprs.append(build_parse_int_expr(pl.col(orig_name)).alias(p_name))
+            cast_exprs.append(
+                build_parse_int_expr(pl.col(orig_name), decimal_separator=eff_sep).alias(p_name)
+            )
             cast_exprs.append(raw_str_expr.alias(f"__raw_{idx}"))
             col_types.append(pa.int64())
             numeric_override_indices.add(idx)
         elif col_override == "float":
-            cast_exprs.append(build_parse_float_expr(pl.col(orig_name)).alias(p_name))
+            cast_exprs.append(
+                build_parse_float_expr(pl.col(orig_name), decimal_separator=eff_sep).alias(p_name)
+            )
             cast_exprs.append(raw_str_expr.alias(f"__raw_{idx}"))
             col_types.append(pa.float64())
             numeric_override_indices.add(idx)
         elif col_override == "number":
-            cast_exprs.append(build_parse_float_expr(pl.col(orig_name)).alias(p_name))
-            cast_exprs.append(build_parse_int_expr(pl.col(orig_name)).alias(f"__int_{idx}"))
+            cast_exprs.append(
+                build_parse_float_expr(pl.col(orig_name), decimal_separator=eff_sep).alias(p_name)
+            )
+            cast_exprs.append(
+                build_parse_int_expr(pl.col(orig_name), decimal_separator=eff_sep).alias(
+                    f"__int_{idx}"
+                )
+            )
             cast_exprs.append(raw_str_expr.alias(f"__raw_{idx}"))
             col_types.append(pa.int64())
             auto_number_indices.add(idx)
@@ -1961,7 +2032,13 @@ def _try_polars_fast_import(
         total_rows += n_rows
 
     def _iter_morsels() -> Iterator[pl.DataFrame]:
+        nonlocal first_pa_batch
         if pa_reader is not None:
+            if first_pa_batch is not None:
+                df_first = pl.from_arrow(first_pa_batch)
+                first_pa_batch = None
+                assert isinstance(df_first, pl.DataFrame)
+                yield df_first.select(cast_exprs)
             for pa_batch in pa_reader:
                 if cancel is not None:
                     cancel.raise_if_cancelled()
@@ -2365,6 +2442,24 @@ def import_row_iterator_to_ipc(
     too_short_row_count = 0
     col_unparsable: dict[int, dict[int, str]] = {}
     widened_to_text_cols: set[int] = set()
+    col_decimal_seps: dict[int, DecimalSeparatorMode] = {}
+    col_decimal_sep_resolved: set[int] = set()
+
+    def _get_col_decimal_sep(c_idx: int, col_vals: list[str | None]) -> DecimalSeparatorMode:
+        if c_idx in col_decimal_sep_resolved:
+            return col_decimal_seps.get(c_idx, "auto")
+        sample: list[str] = []
+        for v in col_vals[:2048]:
+            if v is not None and v.strip():
+                sample.append(v)
+                if len(sample) >= 512:
+                    break
+        if sample:
+            sep = detect_column_decimal_separator(sample, "auto")
+            col_decimal_seps[c_idx] = sep
+            col_decimal_sep_resolved.add(c_idx)
+            return sep
+        return col_decimal_seps.get(c_idx, "auto")
 
     def _close_all_writers() -> None:
         if group_writers is not None:
@@ -2381,25 +2476,31 @@ def import_row_iterator_to_ipc(
             w.abort()
 
     def _numeric_col_as_text_array(
+        c_idx: int,
         col_override: str,
         col_vals: list[str | None],
     ) -> pa.Array:
+        eff_sep = _get_col_decimal_sep(c_idx, col_vals)
         if len(col_vals) >= _VECTORIZED_COL_THRESHOLD:
             df_t = pl.DataFrame({"_raw": pl.Series("_raw", col_vals, dtype=pl.String)})
             raw_c = pl.col("_raw")
             if col_override == "integer":
-                parsed_expr = build_parse_int_expr(raw_c).cast(pl.String, strict=False)
+                parsed_expr = build_parse_int_expr(
+                    raw_c, decimal_separator=eff_sep
+                ).cast(pl.String, strict=False)
                 merged = df_t.lazy().select(
                     pl.coalesce([parsed_expr, raw_c]).alias("_m")
                 ).collect()["_m"]
             elif col_override == "float":
-                parsed_expr = build_parse_float_expr(raw_c).cast(pl.String, strict=False)
+                parsed_expr = build_parse_float_expr(
+                    raw_c, decimal_separator=eff_sep
+                ).cast(pl.String, strict=False)
                 merged = df_t.lazy().select(
                     pl.coalesce([parsed_expr, raw_c]).alias("_m")
                 ).collect()["_m"]
             else:
-                int_c = build_parse_int_expr(raw_c)
-                flt_c = build_parse_float_expr(raw_c)
+                int_c = build_parse_int_expr(raw_c, decimal_separator=eff_sep)
+                flt_c = build_parse_float_expr(raw_c, decimal_separator=eff_sep)
                 is_ovf = int_c.is_null() & raw_c.str.strip_chars().str.contains(_INT_PATTERN)
                 flt_str = (
                     pl.when(is_ovf).then(None).otherwise(flt_c.cast(pl.String, strict=False))
@@ -2419,29 +2520,36 @@ def import_row_iterator_to_ipc(
             elif not v.strip():
                 out_str.append(v)
             elif col_override == "integer":
-                iv = parse_int_scalar(v)
+                iv = parse_int_scalar(v, decimal_separator=eff_sep)
                 out_str.append(v if iv is None else str(iv))
             elif col_override == "float":
-                nv = parse_number_scalar(v)
+                nv = parse_number_scalar(v, decimal_separator=eff_sep)
                 out_str.append(v if nv is None else str(float(nv)))
             else:
-                nv = parse_number_scalar(v)
+                nv = parse_number_scalar(v, decimal_separator=eff_sep)
                 out_str.append(v if nv is None else str(nv))
         return pa.array(out_str, type=pa.string())
 
     def _infer_initial_col_type(c_idx: int, col_vals: list[str | None]) -> pa.DataType:
         c_ov = cfg.column_types.get(c_idx, "auto")
         if c_ov == "integer":
+            _get_col_decimal_sep(c_idx, col_vals)
             return pa.int64()
         if c_ov == "float":
+            _get_col_decimal_sep(c_idx, col_vals)
             return pa.float64()
         if c_ov == "number":
+            eff_sep = _get_col_decimal_sep(c_idx, col_vals)
             if len(col_vals) >= _VECTORIZED_COL_THRESHOLD:
                 df_p = pl.DataFrame({"_raw": pl.Series("_raw", col_vals, dtype=pl.String)})
                 res_p = df_p.lazy().select(
                     [
-                        build_parse_int_expr(pl.col("_raw")).alias("_i"),
-                        build_parse_float_expr(pl.col("_raw")).alias("_f"),
+                        build_parse_int_expr(pl.col("_raw"), decimal_separator=eff_sep).alias(
+                            "_i"
+                        ),
+                        build_parse_float_expr(pl.col("_raw"), decimal_separator=eff_sep).alias(
+                            "_f"
+                        ),
                         pl.col("_raw").str.strip_chars().str.contains(_INT_PATTERN).alias("_is_i"),
                     ]
                 ).collect()
@@ -2453,7 +2561,7 @@ def import_row_iterator_to_ipc(
                 if has_frac and has_over53:
                     return pa.string()
                 return pa.float64() if has_frac else pa.int64()
-            parsed_probe = [parse_number_scalar(v) for v in col_vals]
+            parsed_probe = [parse_number_scalar(v, decimal_separator=eff_sep) for v in col_vals]
             has_frac = any(isinstance(x, float) for x in parsed_probe)
             has_over53 = any(
                 isinstance(x, int) and abs(x) > _MAX_EXACT_FLOAT_INT for x in parsed_probe
@@ -2474,8 +2582,9 @@ def import_row_iterator_to_ipc(
     ) -> tuple[pa.Array | None, pa.DataType]:
         col_override = cfg.column_types.get(c_idx, "auto")
         if col_override in ("integer", "float", "number"):
+            eff_sep = _get_col_decimal_sep(c_idx, col_vals)
             if c_idx in widened_to_text_cols or pa.types.is_string(dtype):
-                return _numeric_col_as_text_array(col_override, col_vals), pa.string()
+                return _numeric_col_as_text_array(c_idx, col_override, col_vals), pa.string()
 
             if len(col_vals) >= _VECTORIZED_COL_THRESHOLD:
                 raw_s = pl.Series("_raw", col_vals, dtype=pl.String)
@@ -2486,7 +2595,9 @@ def import_row_iterator_to_ipc(
                 if col_override == "integer":
                     res_i = df_c.lazy().select(
                         [
-                            build_parse_int_expr(pl.col("_raw")).alias("_v"),
+                            build_parse_int_expr(
+                                pl.col("_raw"), decimal_separator=eff_sep
+                            ).alias("_v"),
                             non_blank_expr.alias("_nb"),
                         ]
                     ).collect()
@@ -2512,7 +2623,9 @@ def import_row_iterator_to_ipc(
                 if col_override == "float":
                     res_f = df_c.lazy().select(
                         [
-                            build_parse_float_expr(pl.col("_raw")).alias("_v"),
+                            build_parse_float_expr(
+                                pl.col("_raw"), decimal_separator=eff_sep
+                            ).alias("_v"),
                             non_blank_expr.alias("_nb"),
                         ]
                     ).collect()
@@ -2538,8 +2651,12 @@ def import_row_iterator_to_ipc(
                 # col_override == "number"
                 res_n = df_c.lazy().select(
                     [
-                        build_parse_int_expr(pl.col("_raw")).alias("_i"),
-                        build_parse_float_expr(pl.col("_raw")).alias("_f"),
+                        build_parse_int_expr(pl.col("_raw"), decimal_separator=eff_sep).alias(
+                            "_i"
+                        ),
+                        build_parse_float_expr(pl.col("_raw"), decimal_separator=eff_sep).alias(
+                            "_f"
+                        ),
                         non_blank_expr.alias("_nb"),
                         pl.col("_raw").str.strip_chars().str.contains(_INT_PATTERN).alias("_is_i"),
                     ]
@@ -2592,7 +2709,9 @@ def import_row_iterator_to_ipc(
                 return arr_nf.cast(pa.float64()), pa.float64()
 
             if col_override == "integer":
-                parsed_i: list[int | None] = [parse_int_scalar(v) for v in col_vals]
+                parsed_i: list[int | None] = [
+                    parse_int_scalar(v, decimal_separator=eff_sep) for v in col_vals
+                ]
                 for off, (raw_v, pv) in enumerate(zip(col_vals, parsed_i, strict=True)):
                     if pv is None and raw_v is not None and raw_v.strip():
                         col_unparsable.setdefault(c_idx, {})[batch_start_row + off] = raw_v
@@ -2604,7 +2723,9 @@ def import_row_iterator_to_ipc(
 
             if col_override == "float":
                 parsed_f: list[float | None] = [
-                    None if (nv := parse_number_scalar(v)) is None else float(nv)
+                    None
+                    if (nv := parse_number_scalar(v, decimal_separator=eff_sep)) is None
+                    else float(nv)
                     for v in col_vals
                 ]
                 for off, (raw_v, pv_f) in enumerate(zip(col_vals, parsed_f, strict=True)):
@@ -2617,7 +2738,7 @@ def import_row_iterator_to_ipc(
                 return pa.array(parsed_f, type=pa.float64()), pa.float64()
 
             # col_override == "number"
-            parsed_n = [parse_number_scalar(v) for v in col_vals]
+            parsed_n = [parse_number_scalar(v, decimal_separator=eff_sep) for v in col_vals]
             has_frac_n = any(isinstance(x, float) for x in parsed_n)
             has_over53_n = any(
                 isinstance(x, int) and abs(x) > _MAX_EXACT_FLOAT_INT for x in parsed_n
@@ -2879,12 +3000,17 @@ def import_row_iterator_to_ipc(
             overhang_writers[c_idx] = oh_writer
             overhang_schemas[c_idx] = oh_schema
 
-            # Backfill exact null batches for all previously written batches (no base rewrite!)
+            # Backfill all previously written batches matching `short_row_fill` (no base rewrite!)
+            use_str_fill = pa.types.is_string(final_type) and short_row_fill is not None
             for prev_rows in written_batch_row_counts:
                 if cancel is not None:
                     cancel.raise_if_cancelled()
-                null_arr = pa.nulls(prev_rows, type=final_type)
-                oh_writer.write_batch(pa.RecordBatch.from_arrays([null_arr], schema=oh_schema))
+                backfill_arr: pa.Array = (
+                    pa.array([short_row_fill] * prev_rows, type=pa.string())
+                    if use_str_fill
+                    else pa.nulls(prev_rows, type=final_type)
+                )
+                oh_writer.write_batch(pa.RecordBatch.from_arrays([backfill_arr], schema=oh_schema))
             oh_writer.write_batch(pa.RecordBatch.from_arrays([arr], schema=oh_schema))
 
         written_batch_row_counts.append(batch_len)

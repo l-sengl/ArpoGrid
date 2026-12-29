@@ -31,13 +31,14 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from csv_editor.engine import importer, sniffer
-from csv_editor.engine.importers import unique_headers
+from csv_editor.engine.importers import SafeExpatXMLParser, unique_headers
 from csv_editor.engine.temp_store import TempStore
 from csv_editor.engine.types import (
     BATCH_SIZE,
+    OVERLAY_PROMOTION_THRESHOLD,
     CancelToken,
     CsvImportConfig,
     ImportDiagnostics,
@@ -126,26 +127,19 @@ def _rewrite_xml_decl_to_utf8(text: str) -> str:
     return f"{prefix}{new_attrs}{suffix}{text[match.end():]}"
 
 
-def _create_safe_xml_parser(file_name: str) -> ET.XMLParser:
+def _create_safe_xml_parser(file_name: str) -> Any:
     """Create an Expat-backed XMLParser that strictly rejects DTD and entity declarations."""
-    parser = ET.XMLParser()
-    expat = getattr(parser, "parser", None)
-    if expat is not None:
-        def _forbid_dtd(*_args: Any) -> None:
-            raise XmlImportError(
-                t(
-                    "engine.importer.xml_invalid_detail",
-                    name=file_name,
-                    error="DTD and XML entity declarations are forbidden",
-                )
-            )
 
-        expat.StartDoctypeDeclHandler = _forbid_dtd
-        expat.EntityDeclHandler = _forbid_dtd
-        expat.UnparsedEntityDeclHandler = _forbid_dtd
-        expat.ExternalEntityRefHandler = _forbid_dtd
-        expat.NotationDeclHandler = _forbid_dtd
-    return parser
+    def _forbid_dtd() -> NoReturn:
+        raise XmlImportError(
+            t(
+                "engine.importer.xml_invalid_detail",
+                name=file_name,
+                error="DTD and XML entity declarations are forbidden",
+            )
+        )
+
+    return SafeExpatXMLParser(on_forbidden_dtd=_forbid_dtd)
 
 
 class _XmlUtf8Reader(io.RawIOBase):
@@ -876,6 +870,7 @@ def import_xml_to_ipc(
     progress: ProgressCallback = noop_progress,
     batch_size: int = BATCH_SIZE,
     unparsable_overrides_out: dict[str, dict[int, str]] | None = None,
+    unparsable_overlay_limit: int = OVERLAY_PROMOTION_THRESHOLD,
     diagnostics_out: list[ImportDiagnostics] | None = None,
 ) -> TableSnapshot:
     """Single-pass stream an XML file into 65,536-row Arrow IPC batches inside the `TempStore`.
@@ -951,6 +946,7 @@ def import_xml_to_ipc(
         progress=progress,
         batch_size=batch_size,
         unparsable_overrides_out=unparsable_overrides_out,
+        unparsable_overlay_limit=unparsable_overlay_limit,
         diagnostics_out=local_diag,
     )
     headers = unique_headers(ordered_keys)

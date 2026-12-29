@@ -679,7 +679,15 @@ def recalculate_dependent_formulas(
     affected: set[CellCoord] = set()
     visited_triggers: set[CellCoord] = set()
     queue: deque[CellCoord] = deque()
+    # Pre-collect all directly edited formula cells (deduplicated) so that if `auto_limit` is
+    # exceeded (e.g. > 2,000 changed formula cells), cells 2001..N are still evaluated directly.
     direct_formula_coords: list[CellCoord] = []
+    if include_changed_formulas:
+        seen_direct: set[CellCoord] = set()
+        for coord in changed_cells:
+            if coord in formula_nodes and coord not in seen_direct:
+                seen_direct.add(coord)
+                direct_formula_coords.append(coord)
 
     def _enqueue_affected(dep: CellCoord) -> bool:
         """Add `dep` to `affected` + BFS queue; return True if `auto_limit` exceeded."""
@@ -695,7 +703,6 @@ def recalculate_dependent_formulas(
     # Seed from individual changed cells
     for coord in changed_cells:
         if include_changed_formulas and coord in formula_nodes:
-            direct_formula_coords.append(coord)
             if _enqueue_affected(coord):
                 return _evaluate_direct_only_on_limit(
                     snapshot,

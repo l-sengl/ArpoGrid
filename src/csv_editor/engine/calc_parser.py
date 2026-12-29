@@ -809,7 +809,7 @@ def shift_calc_formula(formula: str, row_delta: int, col_delta: int = 0) -> str:
     and German decimal commas byte-for-byte. References shifted before row 1 or
     column A become `#REF!` just like in LibreOffice Calc.
     """
-    if not formula.startswith("=") or (row_delta == 0 and col_delta == 0):
+    if not formula.lstrip().startswith("=") or (row_delta == 0 and col_delta == 0):
         return formula
 
     try:

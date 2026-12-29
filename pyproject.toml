@@ -59,7 +59,12 @@ select = ["E", "F", "I", "B", "UP"]
 [tool.mypy]
 python_version = "3.11"
 mypy_path = "src"
-files = ["src/csv_editor/engine"]
+files = [
+    "src/csv_editor/engine",
+    "src/csv_editor/main.py",
+    "src/csv_editor/crash_log.py",
+    "src/csv_editor/i18n.py",
+]
 check_untyped_defs = true
 warn_unused_ignores = true
 warn_redundant_casts = true

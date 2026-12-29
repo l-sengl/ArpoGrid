@@ -31,29 +31,7 @@ from PySide6.QtWidgets import (
 from csv_editor.engine.csv_engine import CsvEngine
 from csv_editor.engine.types import FilterCondition, FilterOperator
 from csv_editor.i18n import t
-
-_CONDITION_OPERATORS: list[tuple[str, FilterOperator | None]] = [
-    ("Kein Bedingungsfilter", None),
-    ("enthält", "contains"),
-    ("enthält nicht", "not_contains"),
-    ("ist gleich (=)", "equals"),
-    ("ist ungleich (!=)", "not_equals"),
-    ("beginnt mit", "starts_with"),
-    ("endet mit", "ends_with"),
-    ("Entspricht Regex", "regex"),
-    ("Entspricht Regex nicht", "not_regex"),
-    ("größer als (>)", "gt"),
-    ("größer gleich (>=)", "gte"),
-    ("kleiner als (<)", "lt"),
-    ("kleiner gleich (<=)", "lte"),
-    ("zwischen", "between"),
-    ("(Leer)", "is_empty"),
-    ("(Nicht leer)", "not_empty"),
-    ("Nicht einzigartig (Duplikate)", "non_unique"),
-    ("Einzigartig", "is_unique"),
-]
-
-EMPTY_LABEL: str = "(Leer)"
+from csv_editor.ui._text_safety import safe_plain_dialog_text
 
 
 def _get_condition_operators() -> list[tuple[str, FilterOperator | None]]:
@@ -98,6 +76,8 @@ class AutoFilterDialog(QDialog):
         self._has_more = has_more
         self._cleared = False
         self._inclusion_mode = False
+        self._set_case_sensitive = True
+        self._extra_existing_conditions: list[FilterCondition] = []
         self._regex_error: str | None = None
         self._regex_warning: str | None = None
 
@@ -130,6 +110,7 @@ class AutoFilterDialog(QDialog):
         cond_layout.addLayout(val_row)
 
         self._regex_error_label = QLabel("", cond_group)
+        self._regex_error_label.setTextFormat(Qt.TextFormat.PlainText)
         self._regex_error_label.setWordWrap(True)
         self._regex_error_label.setStyleSheet(
             "QLabel { color: #FFFFFF; background-color: #B71C1C; "
@@ -139,6 +120,7 @@ class AutoFilterDialog(QDialog):
         cond_layout.addWidget(self._regex_error_label)
 
         self._regex_warning_label = QLabel("", cond_group)
+        self._regex_warning_label.setTextFormat(Qt.TextFormat.PlainText)
         self._regex_warning_label.setWordWrap(True)
         self._regex_warning_label.setStyleSheet(
             "QLabel { color: #FFFFFF; background-color: #B45309; "
@@ -212,11 +194,13 @@ class AutoFilterDialog(QDialog):
                 raw = cond.value if isinstance(cond.value, (list, tuple, set, frozenset)) else []
                 in_set_values = {"" if v is None else str(v) for v in raw}
                 self._inclusion_mode = True
+                self._set_case_sensitive = bool(cond.case_sensitive)
                 break
             if cond.col_id == self._col_id and cond.op == "not_in_set":
                 raw = cond.value if isinstance(cond.value, (list, tuple, set, frozenset)) else []
                 not_in_set_values = {"" if v is None else str(v) for v in raw}
                 self._inclusion_mode = False
+                self._set_case_sensitive = bool(cond.case_sensitive)
                 break
 
         empty_label = t("dialogs.autofilter.empty_label")
@@ -235,19 +219,25 @@ class AutoFilterDialog(QDialog):
             item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
 
     def _populate_existing_condition(self, existing_conditions: Sequence[FilterCondition]) -> None:
+        matched_first = False
+        self._extra_existing_conditions = []
         for cond in existing_conditions:
             if cond.col_id != self._col_id or cond.op in ("in_set", "not_in_set"):
                 continue
-            for idx in range(self._op_combo.count()):
-                if self._op_combo.itemData(idx) == cond.op:
-                    self._op_combo.setCurrentIndex(idx)
-                    break
-            if cond.value is not None:
-                self._val1_edit.setText(str(cond.value))
-            if cond.value2 is not None:
-                self._val2_edit.setText(str(cond.value2))
-            self._case_check.setChecked(cond.case_sensitive)
-            break
+            if not matched_first:
+                for idx in range(self._op_combo.count()):
+                    if self._op_combo.itemData(idx) == cond.op:
+                        self._op_combo.setCurrentIndex(idx)
+                        break
+                if cond.value is not None:
+                    self._val1_edit.setText(str(cond.value))
+                if cond.value2 is not None:
+                    self._val2_edit.setText(str(cond.value2))
+                self._case_check.setChecked(cond.case_sensitive)
+                matched_first = True
+            else:
+                # Preserve additional conditions on the same column (e.g. from StandardFilterDialog)
+                self._extra_existing_conditions.append(cond)
 
     @property
     def regex_error(self) -> str | None:
@@ -375,7 +365,7 @@ class AutoFilterDialog(QDialog):
                 QMessageBox.warning(
                     self,
                     t("dialogs.autofilter.invalid_regex_title"),
-                    self._regex_error,
+                    safe_plain_dialog_text(self._regex_error),
                 )
                 return
         self.accept()
@@ -408,24 +398,30 @@ class AutoFilterDialog(QDialog):
                             op=op,
                             value=v1,
                             value2=v2,
-                            case_sensitive=self._case_check.isChecked(),
+                            case_sensitive=False,
                         )
                     )
             else:
                 v1 = self._val1_edit.text()
                 if v1 != "":
+                    cs = self._case_check.isChecked() if self._case_check.isEnabled() else False
                     conditions.append(
                         FilterCondition(
                             col_id=self._col_id,
                             op=op,
                             value=v1,
-                            case_sensitive=self._case_check.isChecked(),
+                            case_sensitive=cs,
                         )
                     )
 
+        if self._extra_existing_conditions:
+            conditions.extend(self._extra_existing_conditions)
+
         # Add value-set condition only when user unchecked at least one value.
-        # When `has_more=True` and the user unchecked items from the default all-checked list,
-        # emit `not_in_set` so unseen distinct values past the 1,000-item sample are preserved.
+        # When `has_more=True` and the user unchecked items from the default all-checked list
+        # (exclusion mode), ALWAYS emit `not_in_set` so unseen distinct values past the
+        # 1,000-item sample are never silently dropped even when >50% of sampled values are
+        # unchecked.
         total_items = self._value_list.count()
         if total_items > 0:
             checked_vals: list[str] = []
@@ -438,17 +434,13 @@ class AutoFilterDialog(QDialog):
                 else:
                     unchecked_vals.append(val_s)
             if len(checked_vals) < total_items:
-                if (
-                    self._has_more
-                    and not self._inclusion_mode
-                    and 0 < len(unchecked_vals) < len(checked_vals)
-                ):
+                if self._has_more and not self._inclusion_mode and unchecked_vals:
                     conditions.append(
                         FilterCondition(
                             col_id=self._col_id,
                             op="not_in_set",
                             value=tuple(unchecked_vals),
-                            case_sensitive=True,
+                            case_sensitive=self._set_case_sensitive,
                         )
                     )
                 else:
@@ -457,7 +449,7 @@ class AutoFilterDialog(QDialog):
                             col_id=self._col_id,
                             op="in_set",
                             value=tuple(checked_vals),
-                            case_sensitive=True,
+                            case_sensitive=self._set_case_sensitive,
                         )
                     )
 

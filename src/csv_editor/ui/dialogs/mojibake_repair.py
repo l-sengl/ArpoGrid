@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shiboken6
 from PySide6.QtCore import Qt, QThreadPool
 from PySide6.QtGui import QCloseEvent, QFont
 from PySide6.QtWidgets import (
@@ -62,7 +63,7 @@ class MojibakeRepairDialog(QDialog):
         self._candidates: list[MojibakeCandidate] = []
         self._updating_controls = False
         self._sample_workers: set[TaskWorker] = set()
-        self._active_cancel_tokens: set[CancelToken] = set()
+        self._active_cancel_tokens: list[CancelToken] = []
         self._sample_generation = 0
         self._ok_btn: QPushButton | None = None
 
@@ -170,6 +171,7 @@ class MojibakeRepairDialog(QDialog):
         cand_group = QGroupBox(t("dialogs.mojibake.group_candidates"), self)
         cand_layout = QVBoxLayout(cand_group)
         self.status_label = QLabel("", self)
+        self.status_label.setTextFormat(Qt.TextFormat.PlainText)
         cand_layout.addWidget(self.status_label)
         self.candidate_list = QListWidget(self)
         self.candidate_list.setMaximumHeight(115)
@@ -289,7 +291,7 @@ class MojibakeRepairDialog(QDialog):
         self.preview_table.setRowCount(0)
 
         tok = CancelToken()
-        self._active_cancel_tokens.add(tok)
+        self._active_cancel_tokens.append(tok)
         worker = TaskWorker(
             fn=lambda cancel_tok, _prog: self._engine.sample_non_ascii_values_multi(
                 col_ids, max_samples=200, max_scan_batches=20, cancel_token=cancel_tok
@@ -300,18 +302,19 @@ class MojibakeRepairDialog(QDialog):
 
         def _cleanup() -> None:
             self._sample_workers.discard(worker)
-            self._active_cancel_tokens.discard(tok)
+            if tok in self._active_cancel_tokens:
+                self._active_cancel_tokens.remove(tok)
 
         def _on_loaded(result: object) -> None:
             _cleanup()
-            if gen != self._sample_generation:
+            if not shiboken6.isValid(self) or gen != self._sample_generation:
                 return
             self._samples = list(result) if isinstance(result, list) else []
             self._reanalyze_samples()
 
         def _on_failed(err: str) -> None:
             _cleanup()
-            if gen != self._sample_generation:
+            if not shiboken6.isValid(self) or gen != self._sample_generation:
                 return
             self.status_label.setText(t("dialogs.mojibake.analyze_error", error=err))
 
@@ -445,7 +448,7 @@ class MojibakeRepairDialog(QDialog):
             self.preview_table.setItem(r_idx, 1, rep_item)
 
     def selected_col_ids(self) -> list[str]:
-        """Return all checked column IDs (falling back to a specific preview column if chosen)."""
+        """Return all checked column IDs (never silently falling back to preview combo)."""
         ids: list[str] = []
         for i in range(self.col_list.count()):
             item = self.col_list.item(i)
@@ -453,10 +456,6 @@ class MojibakeRepairDialog(QDialog):
                 cid = item.data(Qt.ItemDataRole.UserRole)
                 if isinstance(cid, str):
                     ids.append(cid)
-        if not ids:
-            cur_cid = self.preview_col_combo.currentData()
-            if isinstance(cur_cid, str) and cur_cid != "__all__":
-                ids.append(cur_cid)
         return ids
 
     def get_config(self) -> MojibakeRepairConfig:

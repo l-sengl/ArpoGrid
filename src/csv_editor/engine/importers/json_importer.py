@@ -22,6 +22,7 @@ import dataclasses
 import io
 import json
 import os
+import re
 import threading
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -35,6 +36,7 @@ from csv_editor.engine.importers import unique_headers
 from csv_editor.engine.temp_store import TempStore
 from csv_editor.engine.types import (
     BATCH_SIZE,
+    OVERLAY_PROMOTION_THRESHOLD,
     CancelToken,
     CsvImportConfig,
     ImportDiagnostics,
@@ -140,7 +142,7 @@ class _Utf8Reader(io.RawIOBase):
                     if "\x00" in text:
                         if self._stats is not None:
                             self._stats.nul_byte_count += text.count("\x00")
-                        text = text.replace("\x00", "")
+                        text = text.replace("\x00", "\ufffd")
                     self._pending.extend(text.encode("utf-8"))
         finally:
             _json_decode_tls.counter = prev
@@ -198,7 +200,7 @@ def _open_file(path: Path) -> tuple[Any, str]:
 def _parse_line(text: str) -> Any:
     """Parse one NDJSON line; raises `ValueError` for broken lines."""
     if "\x00" in text:
-        text = text.replace("\x00", "")
+        text = text.replace("\x00", "\ufffd")
     return _NDJSON_DECODER.decode(text)
 
 
@@ -233,7 +235,61 @@ def _read_sample(path: Path) -> tuple[str, bool, bool]:
         text = dec.decode(raw, final=not truncated)
     finally:
         _json_decode_tls.counter = prev
-    return text.replace("\x00", ""), truncated, sample_stats.decoding_error_count > 0
+    return text.replace("\x00", "\ufffd"), truncated, sample_stats.decoding_error_count > 0
+
+
+def _is_ndjson_dict_array(value: Any) -> bool:
+    return isinstance(value, list) and bool(value) and all(isinstance(x, dict) for x in value)
+
+
+_TRUNCATED_JSON_TAIL_RE = re.compile(
+    r"(?:(?<!\\)(?:\\\\)*\\(?:u[0-9a-fA-F]{0,3})?"
+    r"|(?:^|[\s,:\[{])(?:t|tr|tru|f|fa|fal|fals|n|nu|nul|-|-?\d+\.|-?\d+(?:\.\d+)?[eE][+-]?))$"
+)
+
+
+def _starts_as_valid_standard_json(sample: str, truncated: bool) -> bool:
+    """Return True if a multi-line sample beginning with `{`/`[` is valid standard JSON."""
+    stripped = sample.lstrip("\ufeff \t\r\n")
+    if not stripped or stripped[0] not in "[{":
+        return False
+    if not truncated:
+        try:
+            _NDJSON_DECODER.decode(stripped)
+            return True
+        except ValueError:
+            return False
+    ijson = _require_ijson()
+    try:
+        for _ in ijson.parse(io.BytesIO(stripped.encode("utf-8")), use_float=True):
+            pass
+        return True
+    except Exception as exc:  # noqa: BLE001
+        msg = str(exc).lower()
+        if "premature eof" in msg or "incomplete" in msg or "unexpected end" in msg:
+            return True
+        if (
+            "invalid number" in msg
+            or "invalid string" in msg
+            or "invalid json" in msg
+            or "lexical error" in msg
+        ):
+            m = _TRUNCATED_JSON_TAIL_RE.search(stripped)
+            if m is not None:
+                trimmed = stripped[: m.start()].rstrip()
+                if trimmed and trimmed[0] in "[{":
+                    try:
+                        for _ in ijson.parse(io.BytesIO(trimmed.encode("utf-8")), use_float=True):
+                            pass
+                        return True
+                    except Exception as exc2:  # noqa: BLE001
+                        msg2 = str(exc2).lower()
+                        return (
+                            "premature eof" in msg2
+                            or "incomplete" in msg2
+                            or "unexpected end" in msg2
+                        )
+        return False
 
 
 def _sample_is_ndjson(sample: str, truncated: bool, path: Path) -> bool:
@@ -244,10 +300,21 @@ def _sample_is_ndjson(sample: str, truncated: bool, path: Path) -> bool:
     if not lines:
         return is_ndjson_ext
 
-    probe = lines[:10]
+    if not is_ndjson_ext:
+        first_line = lines[0].lstrip("\ufeff").strip()
+        first_parses = False
+        if first_line.startswith(("{", "[")):
+            try:
+                _parse_line(first_line)
+                first_parses = True
+            except ValueError:
+                first_parses = False
+        if not first_parses and _starts_as_valid_standard_json(sample, truncated):
+            return False
+
     valid_any = 0
-    valid_objs = 0
-    for idx, raw_line in enumerate(probe):
+    valid_record_lines = 0
+    for idx, raw_line in enumerate(lines):
         line = raw_line.lstrip("\ufeff").strip() if idx == 0 else raw_line.strip()
         if not line.startswith(("{", "[")):
             continue
@@ -256,10 +323,12 @@ def _sample_is_ndjson(sample: str, truncated: bool, path: Path) -> bool:
         except ValueError:
             continue
         valid_any += 1
-        if isinstance(parsed, dict):
-            valid_objs += 1
-            if is_ndjson_ext or valid_objs >= 2:
+        if isinstance(parsed, dict) or _is_ndjson_dict_array(parsed):
+            valid_record_lines += 1
+            if is_ndjson_ext or valid_record_lines >= 2:
                 return True
+        elif is_ndjson_ext:
+            return True
 
     if is_ndjson_ext:
         return valid_any >= 1
@@ -431,8 +500,6 @@ def _iter_ndjson(
     path: Path, stats: _Stats, cancel: CancelToken | None, position_cb: Any
 ) -> Iterator[Any]:
     fh, enc = _open_file(path)
-    prev = getattr(_json_decode_tls, "counter", None)
-    _json_decode_tls.counter = stats
     try:
         wrapper = io.TextIOWrapper(
             fh, encoding=enc, errors=_JSON_DECODE_HANDLER, newline=None
@@ -443,7 +510,12 @@ def _iter_ndjson(
                 if cancel is not None:
                     cancel.raise_if_cancelled()
                 position_cb(fh.tell())
-            line = wrapper.readline(MAX_NDJSON_LINE_BYTES + 1)
+            prev = getattr(_json_decode_tls, "counter", None)
+            _json_decode_tls.counter = stats
+            try:
+                line = wrapper.readline(MAX_NDJSON_LINE_BYTES + 1)
+            finally:
+                _json_decode_tls.counter = prev
             if not line:
                 break
             if len(line) > MAX_NDJSON_LINE_BYTES and not line.endswith(("\n", "\r")):
@@ -465,12 +537,11 @@ def _iter_ndjson(
             except ValueError:
                 stats.skipped += 1
                 continue
-            if isinstance(value, list) and value and all(isinstance(x, dict) for x in value):
+            if _is_ndjson_dict_array(value):
                 yield from value  # a whole record array on a single line
             else:
                 yield value
     finally:
-        _json_decode_tls.counter = prev
         fh.close()
 
 
@@ -549,12 +620,19 @@ def _sample_records(path: Path, layout: JsonLayout, limit: int) -> tuple[list[An
         if truncated and len(lines) > 1:
             lines = lines[:-1]
         records: list[Any] = []
-        for ln in lines:
+        for idx, ln in enumerate(lines):
+            text = ln.lstrip("\ufeff").strip() if idx == 0 else ln.strip()
             try:
-                value = _parse_line(ln.strip())
+                value = _parse_line(text)
             except ValueError:
                 continue
-            records.append(value)
+            if _is_ndjson_dict_array(value):
+                for item in value:
+                    records.append(item)
+                    if len(records) >= limit:
+                        break
+            else:
+                records.append(value)
             if len(records) >= limit:
                 break
         return records, had_repl
@@ -650,6 +728,7 @@ def import_json_to_ipc(
     progress: ProgressCallback = noop_progress,
     batch_size: int = BATCH_SIZE,
     unparsable_overrides_out: dict[str, dict[int, str]] | None = None,
+    unparsable_overlay_limit: int = OVERLAY_PROMOTION_THRESHOLD,
     diagnostics_out: list[ImportDiagnostics] | None = None,
 ) -> TableSnapshot:
     """Single-pass stream a JSON/NDJSON file into 65,536-row Arrow IPC batches via `TempStore`.
@@ -710,6 +789,7 @@ def import_json_to_ipc(
             progress=progress,
             batch_size=batch_size,
             unparsable_overrides_out=unparsable_overrides_out,
+            unparsable_overlay_limit=unparsable_overlay_limit,
             diagnostics_out=local_diag,
         )
         headers = unique_headers(ordered_keys)

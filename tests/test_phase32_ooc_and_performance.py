@@ -327,7 +327,7 @@ def test_temp_store_sets_and_restores_polars_ooc_env(tmp_path: Path) -> None:
     try:
         assert Path(os.environ["POLARS_TEMP_DIR"]) == store.polars_temp_dir
         assert Path(os.environ["POLARS_OOC_SPILL_DIR"]) == store.polars_temp_dir
-        assert int(os.environ["POLARS_OOC_MEMORY_BUDGET_MB"]) >= 128
+        assert 32 <= int(os.environ["POLARS_OOC_MEMORY_BUDGET_MB"]) <= 96
 
         store.set_memory_mode("turbo", custom_budget_mb=1024)
         # Phase 40a dual-budget coordination: max(128, min(512, budget_mb // 4))

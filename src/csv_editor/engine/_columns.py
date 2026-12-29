@@ -680,6 +680,17 @@ def sample_non_ascii_values_multi_op(
 # ---------------------------------------------------------------------------
 
 
+def _sorted_set_values(values: set[Any] | frozenset[Any]) -> list[Any]:
+    """Deterministically serialize set filter values even when containing `None` or mixed types."""
+    try:
+        return sorted(values)
+    except TypeError:
+        return sorted(
+            values,
+            key=lambda v: (v is None, type(v).__name__, "" if v is None else str(v)),
+        )
+
+
 def build_filter_sort_recipe_steps(
     snapshot: TableSnapshot,
     filters: list[FilterCondition],
@@ -694,7 +705,7 @@ def build_filter_sort_recipe_steps(
                 "col": col_name_map.get(f.col_id, f.col_id),
                 "op": f.op,
                 "value": (
-                    sorted(f.value)
+                    _sorted_set_values(f.value)
                     if isinstance(f.value, (set, frozenset))
                     else (list(f.value) if isinstance(f.value, tuple) else f.value)
                 ),
@@ -1083,5 +1094,7 @@ def serialize_export_config(cfg: CsvExportConfig, only_visible: bool) -> dict[st
         "quote_char": cfg.quote_char,
         "line_terminator": cfg.line_terminator,
         "include_header": cfg.include_header,
+        "strict_encoding": cfg.strict_encoding,
+        "sanitize_formulas": cfg.sanitize_formulas,
         "only_visible": only_visible,
     }

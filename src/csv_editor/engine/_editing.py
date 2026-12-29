@@ -792,7 +792,7 @@ def paste_tsv_block_op(
                     rename_steps.append(
                         RecipeStep(
                             kind="rename_column",
-                            params={"col_id": col_obj.col_id, "new_name": target_name},
+                            params={"old_name": old_name, "new_name": target_name},
                             label=t(
                                 "engine.csv_engine.rename_col_label",
                                 old=old_name,

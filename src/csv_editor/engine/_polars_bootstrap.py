@@ -77,7 +77,7 @@ def _match_mount_fstype(target_norm: str, mounts: list[tuple[str, str]]) -> str 
             mp_clean = mp.rstrip("/")
             matched = target_norm == mp_clean or target_norm.startswith(mp_clean + "/")
             mp_len = len(mp_clean)
-        if matched and mp_len > best_len:
+        if matched and mp_len >= best_len:
             best_len = mp_len
             best_fs = fstype
     return best_fs

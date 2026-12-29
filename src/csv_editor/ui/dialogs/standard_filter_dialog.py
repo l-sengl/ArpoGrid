@@ -38,6 +38,7 @@ from csv_editor.engine.types import (
     excel_col_name,
 )
 from csv_editor.i18n import t
+from csv_editor.ui._text_safety import safe_plain_dialog_text
 from csv_editor.ui.dialogs._widgets import LazyPopupComboBox
 
 _NO_VALUE_OPS: frozenset[str] = frozenset(("is_empty", "not_empty", "non_unique", "is_unique"))
@@ -87,18 +88,69 @@ def _format_set_values_display(values: object) -> str:
     if not isinstance(values, (list, tuple, set, frozenset)):
         return "" if values is None else str(values)
     empty_lbl = t("dialogs.autofilter.empty_label")
-    return "; ".join(empty_lbl if (v is None or v == "") else str(v) for v in values)
+    rendered: list[str] = []
+    for v in values:
+        if v is None or v == "":
+            rendered.append(empty_lbl)
+        else:
+            s = str(v)
+            if ";" in s or '"' in s or s.strip() != s:
+                s = '"' + s.replace('"', '""') + '"'
+            rendered.append(s)
+    return "; ".join(rendered)
 
 
 def _parse_set_values_text(text: str) -> tuple[str, ...]:
     empty_lbl = t("dialogs.autofilter.empty_label")
+    if not text.strip():
+        return ()
     parts: list[str] = []
-    for raw in text.split(";"):
-        item = raw.strip()
-        if item == empty_lbl:
-            parts.append("")
-        elif item != "":
-            parts.append(item)
+    n = len(text)
+    i = 0
+    while i < n:
+        # Skip leading horizontal whitespace before each `;`-delimited token
+        while i < n and text[i] in (" ", "\t"):
+            i += 1
+        if i >= n:
+            break
+        if text[i] == '"':
+            i += 1
+            buf: list[str] = []
+            while i < n:
+                ch = text[i]
+                if ch == '"':
+                    if i + 1 < n and text[i + 1] == '"':
+                        buf.append('"')
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                buf.append(ch)
+                i += 1
+            # Advance past trailing whitespace up to the next `;`
+            while i < n and text[i] != ";":
+                if text[i] not in (" ", "\t"):
+                    buf.append(text[i])
+                i += 1
+            item = "".join(buf)
+            if item == empty_lbl:
+                parts.append("")
+            elif item != "":
+                parts.append(item)
+        else:
+            sep = text.find(";", i)
+            if sep < 0:
+                item = text[i:].strip()
+                i = n
+            else:
+                item = text[i:sep].strip()
+                i = sep
+            if item == empty_lbl:
+                parts.append("")
+            elif item != "":
+                parts.append(item)
+        if i < n and text[i] == ";":
+            i += 1
     return tuple(parts)
 
 
@@ -177,6 +229,7 @@ class _ConditionRow(QWidget):
         outer.addLayout(row)
 
         self.regex_error_label = QLabel("", self)
+        self.regex_error_label.setTextFormat(Qt.TextFormat.PlainText)
         self.regex_error_label.setWordWrap(True)
         self.regex_error_label.setStyleSheet(
             "QLabel { color: #FFFFFF; background-color: #B71C1C; "
@@ -186,6 +239,7 @@ class _ConditionRow(QWidget):
         outer.addWidget(self.regex_error_label)
 
         self.regex_warning_label = QLabel("", self)
+        self.regex_warning_label.setTextFormat(Qt.TextFormat.PlainText)
         self.regex_warning_label.setWordWrap(True)
         self.regex_warning_label.setStyleSheet(
             "QLabel { color: #FFFFFF; background-color: #B45309; "
@@ -624,6 +678,7 @@ class StandardFilterDialog(QDialog):
         preview_layout = QVBoxLayout(preview_group)
         preview_layout.setContentsMargins(8, 6, 8, 6)
         self.preview_label = QLabel(t("dialogs.standard_filter.preview_empty"), preview_group)
+        self.preview_label.setTextFormat(Qt.TextFormat.PlainText)
         self.preview_label.setWordWrap(True)
         self.preview_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         preview_layout.addWidget(self.preview_label)
@@ -670,11 +725,13 @@ class StandardFilterDialog(QDialog):
         self._refresh_ui()
 
     def _populate_existing(self, existing_filters: Sequence[FilterCondition]) -> None:
-        if not existing_filters:
+        valid_col_ids = {c.col_id for c in self._columns}
+        valid_filters = [c for c in existing_filters if c.col_id in valid_col_ids]
+        if not valid_filters:
             self.add_stage(combinator="and")
             return
         grouped: dict[int, list[FilterCondition]] = {}
-        for cond in existing_filters:
+        for cond in valid_filters:
             grouped.setdefault(cond.stage, []).append(cond)
         for st_key in sorted(grouped):
             conds = grouped[st_key]
@@ -808,7 +865,7 @@ class StandardFilterDialog(QDialog):
                     QMessageBox.warning(
                         self,
                         t("dialogs.autofilter.invalid_regex_title"),
-                        row.regex_error,
+                        safe_plain_dialog_text(row.regex_error),
                     )
                     return
         self._cleared = False

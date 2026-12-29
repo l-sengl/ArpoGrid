@@ -52,6 +52,47 @@ def staging_op_context(
                     temp_store.remove_file(path)
 
 
+def prune_engine_caches_locked(
+    temp_store: TempStore,
+    live_snapshots: list[TableSnapshot],
+    pinned_snapshots: list[TableSnapshot],
+    is_retained_fn: Callable[[TableSnapshot], bool],
+    overlays: dict[int, EditOverlay],
+    formulas_map: dict[int, dict[str, dict[int, str]]],
+    formula_errors: dict[int, dict[str, dict[int, str | None]]],
+    recipe_steps_by_snap: dict[int, tuple[RecipeStep, ...]],
+    stale_by_snap: dict[int, _formula_recalc.FilteredStaleState] | None = None,
+) -> tuple[
+    set[Path],
+    int,
+    dict[int, EditOverlay],
+    dict[int, dict[str, dict[int, str]]],
+    dict[int, dict[str, dict[int, str | None]]],
+    dict[int, tuple[RecipeStep, ...]],
+    bool,
+]:
+    """Prune per-snapshot caches under lock and build an unlocked TempStore GC plan."""
+    referenced = _arrow_utils.collect_referenced_paths(live_snapshots)
+    watermark, in_flight = temp_store.snapshot_gc_barrier()
+    referenced.update(in_flight)
+    active_vers = {0, *(s.overlay_version for s in live_snapshots)}
+    new_overlays = {k: v for k, v in overlays.items() if k in active_vers}
+    new_formulas = {k: v for k, v in formulas_map.items() if k in active_vers}
+    new_errors = {k: v for k, v in formula_errors.items() if k in active_vers}
+    active_sids = {id(s) for s in live_snapshots}
+    new_steps = {k: v for k, v in recipe_steps_by_snap.items() if k in active_sids}
+    if stale_by_snap:
+        if not active_sids:
+            stale_by_snap.clear()
+        else:
+            for sid in [k for k in stale_by_snap if k not in active_sids]:
+                stale_by_snap.pop(sid, None)
+    gc_needed = temp_store.has_pending_deletes or any(
+        not is_retained_fn(s) for s in pinned_snapshots
+    )
+    return referenced, watermark, new_overlays, new_formulas, new_errors, new_steps, gc_needed
+
+
 def gc_engine_store(
     temp_store: TempStore,
     live_snapshots: list[TableSnapshot],
@@ -71,23 +112,70 @@ def gc_engine_store(
     bool,
 ]:
     """Release unreferenced temp files and prune per-snapshot engine caches."""
-    removed = temp_store.release_unreferenced(
-        _arrow_utils.collect_referenced_paths(live_snapshots)
+    (
+        referenced,
+        watermark,
+        new_overlays,
+        new_formulas,
+        new_errors,
+        new_steps,
+        _gc_needed,
+    ) = prune_engine_caches_locked(
+        temp_store,
+        live_snapshots,
+        pinned_snapshots,
+        is_retained_fn,
+        overlays,
+        formulas_map,
+        formula_errors,
+        recipe_steps_by_snap,
+        stale_by_snap,
     )
-    active_vers = {0, *(s.overlay_version for s in live_snapshots)}
-    new_overlays = {k: v for k, v in overlays.items() if k in active_vers}
-    new_formulas = {k: v for k, v in formulas_map.items() if k in active_vers}
-    new_errors = {k: v for k, v in formula_errors.items() if k in active_vers}
-    active_sids = {id(s) for s in live_snapshots}
-    new_steps = {k: v for k, v in recipe_steps_by_snap.items() if k in active_sids}
-    if stale_by_snap:
-        stale_by_snap.clear() if not active_sids else None
-        for sid in [k for k in stale_by_snap if k not in active_sids]:
-            stale_by_snap.pop(sid, None)
+    with temp_store.gc_watermark(watermark):
+        removed = temp_store.release_unreferenced(referenced)
     gc_needed = temp_store.has_pending_deletes or any(
         not is_retained_fn(s) for s in pinned_snapshots
     )
     return removed, new_overlays, new_formulas, new_errors, new_steps, gc_needed
+
+
+def finish_gc_unlocked(
+    temp_store: TempStore,
+    lock: threading.RLock,
+    referenced: set[Path],
+    watermark: int,
+    pinned_snapshots: list[TableSnapshot],
+    is_retained_fn: Callable[[TableSnapshot], bool],
+    set_gc_needed_locked: Callable[[bool], None],
+) -> list[Path]:
+    """Run `TempStore.release_unreferenced` outside `lock`, then refresh `gc_needed`."""
+    with temp_store.gc_watermark(watermark):
+        removed = temp_store.release_unreferenced(referenced)
+    with lock:
+        set_gc_needed_locked(
+            temp_store.has_pending_deletes
+            or any(not is_retained_fn(s) for s in pinned_snapshots)
+        )
+    return removed
+
+
+def run_commit_with_unlocked_gc(
+    lock: threading.RLock,
+    commit_locked_fn: Callable[[], tuple[TableSnapshot, tuple[set[Path], int] | None]],
+    gc_on_abort: Callable[[], Any],
+    finish_gc_unlocked: Callable[[set[Path], int], Any],
+) -> TableSnapshot:
+    """Execute a locked commit callback and run TempStore GC after releasing `lock`."""
+    gc_plan: tuple[set[Path], int] | None = None
+    try:
+        with lock:
+            pushed, gc_plan = commit_locked_fn()
+    except (eng_types.OperationCancelledError, eng_types.ConcurrentModificationError):
+        gc_on_abort()
+        raise
+    if gc_plan is not None:
+        finish_gc_unlocked(gc_plan[0], gc_plan[1])
+    return pushed
 
 
 def check_commit_locked(
@@ -98,18 +186,20 @@ def check_commit_locked(
     expected_snap: TableSnapshot | None,
     expected_gen: int | None,
     cancel: CancelToken | None,
-    gc_fn: Callable[[], list[Path]],
+    gc_fn: Callable[[], Any] | None = None,
 ) -> None:
     """Enforce closing, cancellation, and optimistic CAS guards before committing a snapshot."""
     if closing:
         raise eng_types.OperationCancelledError("Engine is closing.")
     if cancel is not None and cancel.is_cancelled:
-        gc_fn()
+        if gc_fn is not None:
+            gc_fn()
         cancel.raise_if_cancelled()
     if (expected_gen is not None and doc_generation != expected_gen) or (
         expected_snap is not None and current_snapshot is not expected_snap
     ):
-        gc_fn()
+        if gc_fn is not None:
+            gc_fn()
         raise eng_types.ConcurrentModificationError("Document snapshot changed concurrently.")
 
 
@@ -157,6 +247,7 @@ def run_staged_import(
         ],
     ],
     cancel: CancelToken | None,
+    post_commit_gc_unlocked: Callable[[], Any] | None = None,
 ) -> tuple[TableSnapshot, jagged_repair.JaggedRepairSummary | None]:
     """Execute an import inside `staging_scope()` with monotonic import-sequence gating."""
     with lock:
@@ -167,7 +258,9 @@ def run_staged_import(
         with lock:
             out = commit_import_locked(my_seq, snap, overlay, diag, summary, cancel)
             scope.mark_committed()
-            return out, summary
+    if post_commit_gc_unlocked is not None:
+        post_commit_gc_unlocked()
+    return out, summary
 
 
 def wait_for_pinned_drain_locked(
@@ -195,6 +288,9 @@ def resolve_cell_formula_error(
     formula_errors_by_ver: dict[int, dict[str, dict[int, str | None]]],
     visual_row: int,
     col_id: str,
+    *,
+    get_doc_generation_locked: Callable[[], int] | None = None,
+    is_version_shared_locked: Callable[[int], bool] | None = None,
 ) -> str | None:
     """Diagnose and cache the Calc formula error for `(visual_row, col_id)`."""
     hit = _arrow_utils.resolve_cell_formula_pid_and_str(
@@ -204,13 +300,29 @@ def resolve_cell_formula_error(
         return None
     pid, formula, ver = hit[0], hit[1], snap.overlay_version
     with lock:
-        col_errs = formula_errors_by_ver.get(ver, {}).get(col_id)
-        if col_errs is not None and pid in col_errs:
-            return col_errs[pid]
+        doc_gen = get_doc_generation_locked() if get_doc_generation_locked is not None else None
+        is_shared = (
+            is_version_shared_locked(ver) if is_version_shared_locked is not None else False
+        )
+        if not snap.active_filters and not is_shared:
+            col_errs = formula_errors_by_ver.get(ver, {}).get(col_id)
+            if col_errs is not None and pid in col_errs:
+                return col_errs[pid]
     _, err = formulas.diagnose_calc_formula(formula, snap, ov, temp_store)
     with lock:
-        if ver in formulas_by_ver:
-            formula_errors_by_ver.setdefault(ver, {}).setdefault(col_id, {})[pid] = err
+        same_doc = (
+            doc_gen is None
+            or get_doc_generation_locked is None
+            or get_doc_generation_locked() == doc_gen
+        )
+        shared_now = (
+            is_version_shared_locked(ver) if is_version_shared_locked is not None else False
+        )
+        if same_doc and ver in formulas_by_ver and not snap.active_filters and not shared_now:
+            prev_ver_map = formula_errors_by_ver.get(ver)
+            next_ver_map = {c: dict(m) for c, m in prev_ver_map.items()} if prev_ver_map else {}
+            next_ver_map.setdefault(col_id, {})[pid] = err
+            formula_errors_by_ver[ver] = next_ver_map
     return err
 
 
@@ -420,7 +532,8 @@ def try_pin_snapshot_context(
     get_formulas: Callable[[TableSnapshot], dict[str, dict[int, str]]],
     pinned_snapshots: list[TableSnapshot],
     is_retained_locked: Callable[[TableSnapshot], bool],
-    mark_gc_and_collect_locked: Callable[[], None],
+    mark_gc_and_collect_locked: Callable[[], Any],
+    finish_gc_unlocked: Callable[[Any], Any] | None = None,
 ) -> Iterator[tuple[TableSnapshot, EditOverlay, dict[str, dict[int, str]]] | None]:
     """Pin the current snapshot + overlay + formulas safely across background reads/ops."""
     with lock:
@@ -434,6 +547,8 @@ def try_pin_snapshot_context(
     try:
         yield snap, ov, cur_f
     finally:
+        gc_plan: Any = None
+        should_finish_gc = False
         with lock:
             if snap in pinned_snapshots:
                 pinned_snapshots.remove(snap)
@@ -445,7 +560,10 @@ def try_pin_snapshot_context(
                 and snap not in pinned_snapshots
                 and not is_retained_locked(snap)
             ):
-                mark_gc_and_collect_locked()
+                gc_plan = mark_gc_and_collect_locked()
+                should_finish_gc = finish_gc_unlocked is not None
+        if should_finish_gc and finish_gc_unlocked is not None and gc_plan is not None:
+            finish_gc_unlocked(gc_plan)
 
 
 def replace_all_payload(
@@ -530,11 +648,11 @@ def execute_replace_all(
         with lock:
             cur_f = get_formulas_for(snap)
             new_f = _columns.drop_cleared_formulas(cur_f, res[3])
-            return commit_with_overlay(
-                snap, source_snapshot=snap, columns=res[0], overlay=res[1],
-                description=res[4], formulas=new_f if new_f is not None else cur_f,
-                cancel=cancel,
-            ), res[2]
+        return commit_with_overlay(
+            snap, source_snapshot=snap, columns=res[0], overlay=res[1],
+            description=res[4], formulas=new_f if new_f is not None else cur_f,
+            cancel=cancel,
+        ), res[2]
     glob = replace_all_payload(
         snap, ov, temp_store, query, replacement, col_ids,
         regex, case_sensitive, cancel, progress,
@@ -570,6 +688,63 @@ def mojibake_repair_payload(
     return new_cols, new_ov, desc, step
 
 
+def execute_commit_with_overlay(
+    *,
+    lock: threading.RLock,
+    snapshot_tpl: TableSnapshot,
+    source_snapshot: TableSnapshot,
+    description: str | None,
+    columns: tuple[Any, ...] | None,
+    overlay: EditOverlay | None,
+    formulas_arg: dict[str, dict[int, str]] | None,
+    drop_formula_cols: Any | None,
+    recipe_steps: list[RecipeStep] | None,
+    alloc_version: bool,
+    expected_generation: int | None,
+    cancel: CancelToken | None,
+    formula_errors: dict[str, dict[int, str | None]] | None,
+    recalc: _formula_recalc.RecalcResult | None,
+    stale_override: tuple[_formula_recalc.FilteredStaleState | None] | None,
+    check_commit_locked_fn: Callable[[TableSnapshot | None, int | None, CancelToken | None], None],
+    get_formulas_for: Callable[[TableSnapshot], dict[str, dict[int, str]]],
+    alloc_overlay_version: Callable[[], int],
+    push_snapshot_locked_fn: Callable[..., tuple[TableSnapshot, tuple[set[Path], int] | None]],
+    set_last_recalc_locked: Callable[[tuple[int, _formula_recalc.RecalcResult] | None], None],
+    gc_on_abort: Callable[[], Any],
+    finish_gc_unlocked_fn: Callable[[set[Path], int], Any],
+) -> TableSnapshot:
+    """Commit an overlay/column mutation under lock, then run any needed GC unlocked."""
+    def _locked() -> tuple[TableSnapshot, tuple[set[Path], int] | None]:
+        check_commit_locked_fn(source_snapshot, expected_generation, cancel)
+        next_snap, final_formulas = build_overlay_commit_payload(
+            snapshot_tpl=snapshot_tpl,
+            source_snapshot=source_snapshot,
+            description=description,
+            columns=columns,
+            formulas_arg=formulas_arg,
+            drop_formula_cols=drop_formula_cols,
+            get_formulas_for=get_formulas_for,
+            alloc_overlay_version=alloc_overlay_version,
+            alloc_version=alloc_version,
+        )
+        pushed, gc_plan = push_snapshot_locked_fn(
+            next_snap,
+            overlay=overlay,
+            formulas=final_formulas,
+            recipe_steps=recipe_steps,
+            expected_snapshot=source_snapshot,
+            expected_generation=expected_generation,
+            cancel=cancel,
+            formula_errors=formula_errors,
+            stale_override=stale_override,
+            recalc_completed=bool(recalc is not None and not recalc.limit_exceeded),
+        )
+        set_last_recalc_locked((pushed.overlay_version, recalc) if recalc else None)
+        return pushed, gc_plan
+
+    return run_commit_with_unlocked_gc(lock, _locked, gc_on_abort, finish_gc_unlocked_fn)
+
+
 def clear_caches_on_close_locked(
     *,
     pinned_snapshots: list[TableSnapshot],
@@ -602,6 +777,7 @@ def run_engine_staged_import(
     get_state_locked: Callable[[], tuple[bool, int]],
     bump_import_seq_locked: Callable[[], int],
     reset_doc_locked: Callable[..., TableSnapshot],
+    post_commit_gc_unlocked: Callable[[], Any] | None = None,
 ) -> tuple[TableSnapshot, jagged_repair.JaggedRepairSummary | None]:
     """Coordinate `_staged_import` begin/commit hooks for `CsvEngine`."""
     def _begin() -> int:
@@ -639,6 +815,7 @@ def run_engine_staged_import(
         commit_import_locked=_commit,
         run_fn=run_fn,
         cancel=cancel,
+        post_commit_gc_unlocked=post_commit_gc_unlocked,
     )
 
 
@@ -655,12 +832,16 @@ def execute_export_csv(
     cancel: CancelToken | None,
     progress: eng_types.ProgressCallback,
     expected_fingerprint: Any | None,
+    get_doc_gen_locked: Callable[[], int] | None = None,
+    is_closing_locked: Callable[[], bool] | None = None,
+    set_recipe_export_cfg_locked: Callable[[dict[str, Any]], None] | None = None,
 ) -> None:
     """Recalculate stale formulas (if any) and stream CSV export via `exporter`."""
     from csv_editor.engine import exporter as exporter_mod
 
     with lock:
         stale_state = stale_by_snap.get(id(snapshot))
+        export_gen = get_doc_gen_locked() if get_doc_gen_locked is not None else None
     export_snap = snapshot
     export_overlay = overlay
     if (
@@ -702,6 +883,18 @@ def execute_export_csv(
         progress=progress,
         expected_fingerprint=expected_fingerprint,
     )
+    if set_recipe_export_cfg_locked is not None:
+        with lock:
+            closing = is_closing_locked() if is_closing_locked is not None else False
+            same_gen = (
+                export_gen is None
+                or get_doc_gen_locked is None
+                or get_doc_gen_locked() == export_gen
+            )
+            if not closing and same_gen:
+                set_recipe_export_cfg_locked(
+                    _columns.serialize_export_config(cfg, only_visible)
+                )
 
 
 def execute_recalculate_formulas(
@@ -718,6 +911,7 @@ def execute_recalculate_formulas(
     commit_with_overlay: Callable[..., TableSnapshot],
     cancel: CancelToken | None,
     progress: eng_types.ProgressCallback,
+    is_version_shared_locked: Callable[[int], bool] | None = None,
 ) -> TableSnapshot:
     """Coordinate `CsvEngine.recalculate_formulas` (`F9`) outside the facade."""
     with lock:
@@ -731,8 +925,15 @@ def execute_recalculate_formulas(
     if final_cols is None or final_ov is None:
         with lock:
             if snap is get_current_snapshot_locked():
-                if errs:
-                    formula_errors[snap.overlay_version] = errs
+                shared_ver = (
+                    is_version_shared_locked(snap.overlay_version)
+                    if is_version_shared_locked is not None
+                    else False
+                )
+                if errs and not shared_ver and not snap.active_filters:
+                    formula_errors[snap.overlay_version] = {
+                        c: dict(m) for c, m in errs.items()
+                    }
                 if not snap.active_filters:
                     stale_by_snap.pop(id(snap), None)
                 set_last_recalc_locked((snap.overlay_version, recalc))
@@ -740,7 +941,8 @@ def execute_recalculate_formulas(
     return commit_with_overlay(
         snap, source_snapshot=snap, description=t("engine.formulas.recalc_desc"),
         columns=final_cols, overlay=final_ov, formulas=cur_f, cancel=cancel,
-        formula_errors=errs or None, recalc=recalc, stale_override=(next_stale,),
+        formula_errors=(errs or None) if not snap.active_filters else None,
+        recalc=recalc, stale_override=(next_stale,),
     )
 
 
@@ -854,16 +1056,25 @@ def execute_apply_filters_and_sort(
             formulas=cur_f, recipe_steps=steps, cancel=cancel,
             formula_errors=errs or None, recalc=recalc, stale_override=(next_stale,),
         )
+    if errs:
+        with lock:
+            prev_errs = formula_errors.get(snap.overlay_version, {})
+            merged_errs: dict[str, dict[int, str | None]] = {
+                c: dict(m) for c, m in prev_errs.items()
+            }
+        for cid, col_m in errs.items():
+            merged_errs.setdefault(cid, {}).update(col_m)
+        return commit_with_overlay(
+            new_snap, source_snapshot=snap, overlay=ov, formulas=cur_f,
+            recipe_steps=steps, cancel=cancel, formula_errors=merged_errs,
+            recalc=recalc, stale_override=(next_stale,),
+        )
     pushed = push_snapshot(
         new_snap, recipe_steps=steps, expected_snapshot=snap, cancel=cancel,
         stale_override=(next_stale,),
     )
-    if recalc is not None or errs:
+    if recalc is not None:
         with lock:
             if pushed is get_current_snapshot_locked():
-                _formula_recalc.merge_formula_errors_for_version(
-                    formula_errors, pushed.overlay_version, errs
-                )
-                if recalc is not None:
-                    set_last_recalc_locked((pushed.overlay_version, recalc))
+                set_last_recalc_locked((pushed.overlay_version, recalc))
     return pushed

@@ -71,6 +71,7 @@ class FindReplaceDialog(QDialog):
         root.addLayout(opts_row)
 
         self.regex_error_label = QLabel("", self)
+        self.regex_error_label.setTextFormat(Qt.TextFormat.PlainText)
         self.regex_error_label.setWordWrap(True)
         self.regex_error_label.setStyleSheet(
             "QLabel { color: #FFFFFF; background-color: #B71C1C; "
@@ -80,6 +81,7 @@ class FindReplaceDialog(QDialog):
         root.addWidget(self.regex_error_label)
 
         self.regex_warning_label = QLabel("", self)
+        self.regex_warning_label.setTextFormat(Qt.TextFormat.PlainText)
         self.regex_warning_label.setWordWrap(True)
         self.regex_warning_label.setStyleSheet(
             "QLabel { color: #FFFFFF; background-color: #B45309; "
@@ -94,6 +96,7 @@ class FindReplaceDialog(QDialog):
         root.addWidget(self.selection_only_check)
 
         self.status_label = QLabel("", self)
+        self.status_label.setTextFormat(Qt.TextFormat.PlainText)
         root.addWidget(self.status_label)
 
         btn_row = QHBoxLayout()

@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Literal
 
 import polars as pl
@@ -77,7 +78,7 @@ SOURCE_MODE_OPTIONS: tuple[tuple[str, DateOrderMode], ...] = (
     ("Automatisch — Europa (TMJ bevorzugt)", "auto_dmy"),
     ("Tag-Monat-Jahr (TMJ / Deutsch)", "dmy"),
     ("Monat-Tag-Jahr (MTJ / US)", "mdy"),
-    ("Jahr-Monat-Tag (JMT / ISO)", "ymd"),
+    ("Jahr-Monat-Tag (1999-12-31 · JJJJ-MM-TT)", "ymd"),
     ("Excel-Serienzahl (z. B. 45658)", "excel_serial"),
     ("Unix-Zeitstempel (Sek. / Millisek.)", "unix_ts"),
     ("Benutzerdefiniertes Quellformat", "custom"),
@@ -197,16 +198,38 @@ _MDY_DATETIME_FORMATS: tuple[str, ...] = (
     "%m.%d.%y",
 )
 
+_YMD_2Y_DATETIME_FORMATS: tuple[str, ...] = (
+    "%y-%m-%dT%H:%M:%S",
+    "%y-%m-%d %H:%M:%S",
+    "%y-%m-%dT%H:%M",
+    "%y-%m-%d %H:%M",
+    "%y-%m-%d",
+    "%y/%m/%d %H:%M:%S",
+    "%y/%m/%d %H:%M",
+    "%y/%m/%d",
+    "%y.%m.%d %H:%M:%S",
+    "%y.%m.%d %H:%M",
+    "%y.%m.%d",
+)
+
+_YMD_2Y_AUTO_DATETIME_FORMATS: tuple[str, ...] = tuple(
+    f for f in _YMD_2Y_DATETIME_FORMATS if "." not in f
+)
+
+_DMY_DATETIME_FORMATS_SET: frozenset[str] = frozenset(_DMY_DATETIME_FORMATS)
 _MDY_DATETIME_FORMATS_SET: frozenset[str] = frozenset(_MDY_DATETIME_FORMATS)
 _COMPACT_YMD_TOKEN: str = "__COMPACT_YMD__"
 
 # Pre-filtered date-only format subsets (used when a batch contains no ':')
 _YMD_DATE_ONLY_FORMATS: tuple[str, ...] = tuple(f for f in _YMD_DATETIME_FORMATS if ":" not in f)
+_YMD_2Y_DATE_ONLY_FORMATS: tuple[str, ...] = tuple(
+    f for f in _YMD_2Y_DATETIME_FORMATS if ":" not in f
+)
 _DMY_DATE_ONLY_FORMATS: tuple[str, ...] = tuple(f for f in _DMY_DATETIME_FORMATS if ":" not in f)
 _MDY_DATE_ONLY_FORMATS: tuple[str, ...] = tuple(f for f in _MDY_DATETIME_FORMATS if ":" not in f)
 
 _CALC_TOKEN_RE = re.compile(
-    r"(JJJJ|YYYY|JJ|YY|MMMM|MMM|MM|mm|TT|DD|HH|hh|SS|ss|WW|KW|Q)"
+    r"(JJJJ|YYYY|JJ|YY|MMMM|MMM|MM|mm|TT|DD|HH|hh|SS|ss|WW|KW|(?<![A-Za-z0-9])Q(?![A-Za-z0-9]))"
 )
 
 # Sentinel for quarter replacement in formatted output (not a valid strftime code)
@@ -226,6 +249,7 @@ _SORT_DATE_RE = re.compile(
 # Year-width guard patterns so Polars/chrono '%Y' never silently accepts 2-digit years (e.g.
 # '01.02.24' -> year 0024 or 0001) and '%y' only matches 2-digit years.
 _YMD_FMT_HEAD_RE = re.compile(r"^%Y([./-])%m\1%d")
+_YMD_2Y_FMT_HEAD_RE = re.compile(r"^%y([./-])%m\1%d")
 _DMY_OR_MDY_4Y_HEAD_RE = re.compile(r"^%(?:d|m)([./-])%(?:m|d)\1%Y")
 _DMY_OR_MDY_2Y_HEAD_RE = re.compile(r"^%(?:d|m)([./-])%(?:m|d)\1%y")
 _YEAR_GUARD_CACHE: dict[str, str | None] = {}
@@ -241,18 +265,23 @@ def _get_year_width_guard_regex(fmt: str) -> str | None:
         sep = re.escape(m.group(1))
         guard = rf"^\d{{4}}{sep}\d{{1,2}}{sep}\d{{1,2}}(?:[ T]|$)"
     else:
-        m = _DMY_OR_MDY_4Y_HEAD_RE.match(fmt)
+        m = _YMD_2Y_FMT_HEAD_RE.match(fmt)
         if m is not None:
             sep = re.escape(m.group(1))
-            guard = rf"^\d{{1,2}}{sep}\d{{1,2}}{sep}\d{{4}}(?:[ T]|$)"
+            guard = rf"^\d{{2}}{sep}\d{{1,2}}{sep}\d{{1,2}}(?:[ T]|$)"
         else:
-            m = _DMY_OR_MDY_2Y_HEAD_RE.match(fmt)
+            m = _DMY_OR_MDY_4Y_HEAD_RE.match(fmt)
             if m is not None:
                 sep = re.escape(m.group(1))
-                guard = rf"^\d{{1,2}}{sep}\d{{1,2}}{sep}\d{{2}}(?:[ T]|$)"
-            elif "%Y" in fmt and "%y" not in fmt and "%Y%" not in fmt:
-                # Custom format with separated 4-digit year (e.g. '%d. %b %Y')
-                guard = r"(?:^|\D)\d{4}(?:\D|$)"
+                guard = rf"^\d{{1,2}}{sep}\d{{1,2}}{sep}\d{{4}}(?:[ T]|$)"
+            else:
+                m = _DMY_OR_MDY_2Y_HEAD_RE.match(fmt)
+                if m is not None:
+                    sep = re.escape(m.group(1))
+                    guard = rf"^\d{{1,2}}{sep}\d{{1,2}}{sep}\d{{2}}(?:[ T]|$)"
+                elif "%Y" in fmt and "%y" not in fmt and "%Y%" not in fmt:
+                    # Custom format with separated 4-digit year (e.g. '%d. %b %Y')
+                    guard = r"(?:^|\D)\d{4}(?:\D|$)"
     _YEAR_GUARD_CACHE[fmt] = guard
     return guard
 
@@ -263,23 +292,45 @@ _EXCEL_EPOCH_US = int(
 _ONE_DAY_US: int = 86_400_000_000
 _MIN_DATETIME_US: int = -62_135_596_800_000_000  # 0001-01-01T00:00:00
 _MAX_DATETIME_US: int = 253_402_300_799_999_999  # 9999-12-31T23:59:59.999999
-_TWO_PART_DATE_RE = re.compile(r"^(\d{1,2})([./-])(\d{1,2})\2(\d{2}|\d{4})(?:\b|$)")
+_ExtendedDateOrderMode = DateOrderMode | Literal["auto", "auto_mdy", "auto_ymd"]
+_TWO_PART_DATE_RE = re.compile(r"^(\d{1,2})([./-])(\d{1,2})\2(\d{2}|\d{4})(?:[ T]|$)")
+_ISO_YMD_DATE_RE = re.compile(r"^\d{4}([./-])\d{1,2}\1\d{1,2}(?:[ T]|$)")
+
+
+def _is_valid_iso_ymd_sample(s: str) -> bool:
+    if _ISO_YMD_DATE_RE.match(s) is not None:
+        return True
+    if len(s) == 8 and s.isdigit():
+        try:
+            datetime.strptime(s, "%Y%m%d")
+            return True
+        except ValueError:
+            return False
+    return False
 
 
 def resolve_column_date_mode(
     samples: Sequence[Any],
     requested_mode: DateOrderMode = "auto_dmy",
-) -> DateOrderMode:
-    """Resolve column-wide DMY vs MDY order in `auto_dmy` mode to prevent row-wise flipping."""
+) -> _ExtendedDateOrderMode:
+    """Resolve column-wide DMY vs MDY order in `auto_dmy` mode to prevent row-wise flipping.
+
+    When ISO/YMD dates coexist with DMY or MDY dates in the same column, keeps an `auto_*`
+    mode (`"auto_dmy"` / `"auto_mdy"`) so ISO rows are preserved instead of dropped.
+    """
     if requested_mode != "auto_dmy":
         return requested_mode
     dmy_only = 0
     mdy_only = 0
+    has_ymd = False
     for val in samples:
         if val is None:
             continue
         s = str(val).strip()
         if not s:
+            continue
+        if _is_valid_iso_ymd_sample(s):
+            has_ymd = True
             continue
         m = _TWO_PART_DATE_RE.match(s)
         if m is None:
@@ -291,9 +342,9 @@ def resolve_column_date_mode(
         elif p2 > 12 and 1 <= p1 <= 12:
             mdy_only += 1
     if mdy_only > 0 and dmy_only == 0:
-        return "mdy"
+        return "auto_mdy" if has_ymd else "mdy"
     if dmy_only > 0 and mdy_only == 0:
-        return "dmy"
+        return "auto_dmy" if has_ymd else "dmy"
     return "auto_dmy"
 
 
@@ -439,7 +490,7 @@ def _coalesce_datetime_formats(
 
 def build_parse_datetime_expr(
     col_name: str,
-    source_mode: DateOrderMode = "auto_dmy",
+    source_mode: DateOrderMode | Literal["auto", "auto_mdy", "auto_ymd"] = "auto_dmy",
     custom_source_format: str = "",
     *,
     normalize_tz: bool = True,
@@ -459,6 +510,25 @@ def build_parse_datetime_expr(
     if source_mode == "ymd":
         parsed = _coalesce_datetime_formats(
             cleaned, _YMD_DATETIME_FORMATS, include_compact_ymd=True
+        )
+        return apply_tz_utc_normalization(parsed, raw_col) if normalize_tz else parsed
+
+    if source_mode == "auto_mdy":
+        parsed = _coalesce_datetime_formats(
+            cleaned,
+            _YMD_DATETIME_FORMATS + _MDY_DATETIME_FORMATS + _DMY_DATETIME_FORMATS,
+            include_compact_ymd=True,
+        )
+        return apply_tz_utc_normalization(parsed, raw_col) if normalize_tz else parsed
+
+    if source_mode == "auto_ymd":
+        parsed = _coalesce_datetime_formats(
+            cleaned,
+            _YMD_DATETIME_FORMATS
+            + _YMD_2Y_AUTO_DATETIME_FORMATS
+            + _DMY_DATETIME_FORMATS
+            + _MDY_DATETIME_FORMATS,
+            include_compact_ymd=True,
         )
         return apply_tz_utc_normalization(parsed, raw_col) if normalize_tz else parsed
 
@@ -640,7 +710,7 @@ def _try_parse_single_format(
 
 def parse_datetime_series_adaptive(
     series: pl.Series,
-    source_mode: DateOrderMode = "auto_dmy",
+    source_mode: DateOrderMode | Literal["auto", "auto_mdy", "auto_ymd"] = "auto_dmy",
     custom_source_format: str = "",
     *,
     normalize_tz: bool = True,
@@ -715,6 +785,40 @@ def parse_datetime_series_adaptive(
             if has_colon
             else (*_YMD_DATE_ONLY_FORMATS, _COMPACT_YMD_TOKEN)
         )
+    elif source_mode == "auto_mdy":
+        candidates = (
+            (
+                *_YMD_DATETIME_FORMATS,
+                *_MDY_DATETIME_FORMATS,
+                *_DMY_DATETIME_FORMATS,
+                _COMPACT_YMD_TOKEN,
+            )
+            if has_colon
+            else (
+                *_YMD_DATE_ONLY_FORMATS,
+                *_MDY_DATE_ONLY_FORMATS,
+                *_DMY_DATE_ONLY_FORMATS,
+                _COMPACT_YMD_TOKEN,
+            )
+        )
+    elif source_mode == "auto_ymd":
+        candidates = (
+            (
+                *_YMD_DATETIME_FORMATS,
+                *_YMD_2Y_DATETIME_FORMATS,
+                *_DMY_DATETIME_FORMATS,
+                *_MDY_DATETIME_FORMATS,
+                _COMPACT_YMD_TOKEN,
+            )
+            if has_colon
+            else (
+                *_YMD_DATE_ONLY_FORMATS,
+                *_YMD_2Y_DATE_ONLY_FORMATS,
+                *_DMY_DATE_ONLY_FORMATS,
+                *_MDY_DATE_ONLY_FORMATS,
+                _COMPACT_YMD_TOKEN,
+            )
+        )
     else:
         candidates = (
             (
@@ -733,12 +837,19 @@ def parse_datetime_series_adaptive(
         )
 
     # Promote cached hint format to front only when 100% precedence-safe
+    def _is_hint_unsafe(fmt: str) -> bool:
+        if source_mode in ("auto_dmy", "auto"):
+            return fmt in _MDY_DATETIME_FORMATS_SET
+        if source_mode == "auto_mdy":
+            return fmt in _DMY_DATETIME_FORMATS_SET
+        if source_mode == "auto_ymd":
+            return fmt in _DMY_DATETIME_FORMATS_SET or fmt in _MDY_DATETIME_FORMATS_SET
+        return False
+
     promoted_fmt: str | None = None
     if format_hint and not is_custom:
         hint = format_hint[0]
-        if hint in candidates and (
-            source_mode != "auto_dmy" or hint not in _MDY_DATETIME_FORMATS_SET
-        ):
+        if hint in candidates and not _is_hint_unsafe(hint):
             promoted_fmt = hint
     elif not is_custom and rem_non_null > 512 and len(candidates) > 1:
         # Probe a 16-row sample (<0.2 ms) so cold batches hit the right format on try #1
@@ -749,7 +860,7 @@ def parse_datetime_series_adaptive(
         best_fmt: str | None = None
         best_hits = 0
         for cand_fmt in candidates:
-            if source_mode == "auto_dmy" and cand_fmt in _MDY_DATETIME_FORMATS_SET:
+            if _is_hint_unsafe(cand_fmt):
                 continue
             if cand_fmt != _COMPACT_YMD_TOKEN:
                 if "-" in cand_fmt and not s_dash:
@@ -854,7 +965,7 @@ def parse_datetime_series_adaptive(
 def convert_series_date_format(
     series: pl.Series,
     *,
-    source_mode: DateOrderMode = "auto_dmy",
+    source_mode: _ExtendedDateOrderMode = "auto_dmy",
     custom_source_format: str = "",
     target_format: str = "TT.MM.JJJJ",
     locale: Literal["de", "en"] = "de",
@@ -921,7 +1032,7 @@ def import_column_type_to_date_mode(col_type: ImportColumnType) -> DateOrderMode
 def convert_single_date_value(
     value: Any,
     *,
-    source_mode: DateOrderMode = "auto_dmy",
+    source_mode: _ExtendedDateOrderMode = "auto_dmy",
     custom_source_format: str = "",
     target_format: str = "TT.MM.JJJJ",
     locale: Literal["de", "en"] = "de",
@@ -947,7 +1058,7 @@ def convert_single_date_value(
 # ---------------------------------------------------------------------------
 
 
-def detect_date_sort_mode(sample_values: list[str]) -> DateOrderMode | None:
+def detect_date_sort_mode(sample_values: list[str]) -> _ExtendedDateOrderMode | None:
     """Detect whether a sample of non-empty string values represents chronological dates.
 
     Returns a `DateOrderMode` (`"dmy"` or `"ymd"`) if at least 70% of non-empty sample
@@ -974,7 +1085,7 @@ def detect_date_sort_mode(sample_values: list[str]) -> DateOrderMode | None:
 
 def parse_series_to_sort_timestamp(
     series: pl.Series,
-    mode: DateOrderMode = "auto_dmy",
+    mode: _ExtendedDateOrderMode = "auto_dmy",
     *,
     format_hint: list[str] | None = None,
 ) -> pl.Series:
@@ -1126,114 +1237,137 @@ def apply_date_conversion_op(
 
     progress(0, t("engine.dates.converting"))
 
-    for col in snapshot.columns:
-        if col.col_id not in target_set_ids:
-            updated_cols.append(col)
-            continue
+    created_sidecars: list[Path] = []
+    try:
+        for col in snapshot.columns:
+            if col.col_id not in target_set_ids:
+                updated_cols.append(col)
+                continue
 
-        col_edits = cur_overlay.get(col.col_id) or {}
-        edits_by_batch: dict[int, list[tuple[int, Any]]] = {}
-        inserted_updates: dict[int, Any] = {}
+            col_edits = cur_overlay.get(col.col_id) or {}
+            edits_by_batch: dict[int, list[tuple[int, Any]]] = {}
+            inserted_updates: dict[int, Any] = {}
 
-        # Column-wide DMY vs MDY resolution in auto_dmy mode (prevents per-row flipping)
-        eff_source_mode = config.source_mode
-        if eff_source_mode == "auto_dmy":
-            col_date_sample: list[Any] = []
-            for pid, val in col_edits.items():
-                if live_phys_mask is not None and 0 <= pid < phys_count and not live_phys_mask[pid]:
-                    continue
-                if (
-                    live_inserted_set is not None
-                    and pid >= INSERTED_ROW_BIT
-                    and pid not in live_inserted_set
-                ):
-                    continue
-                if val is not None:
-                    col_date_sample.append(val)
-                if len(col_date_sample) >= 512:
-                    break
-            if len(col_date_sample) < 512 and col.ipc_path is not None and phys_count > 0:
-                s_reader = temp_store.open_reader(col.ipc_path)
-                if s_reader.num_record_batches > 0:
-                    b0 = temp_store.get_column_batch(col.ipc_path, 0, col.physical_name)
-                    take_n = min(len(b0), min(phys_count, 2048))
-                    for off, v in enumerate(b0.slice(0, take_n).to_pylist()):
-                        if live_phys_mask is not None and not live_phys_mask[off]:
-                            continue
-                        if v is not None:
-                            col_date_sample.append(v)
-                        if len(col_date_sample) >= 512:
-                            break
-            eff_source_mode = resolve_column_date_mode(col_date_sample, config.source_mode)
-
-        for pid, val in col_edits.items():
-            if 0 <= pid < phys_count:
-                b_idx = pid // BATCH_SIZE
-                b_off = pid % BATCH_SIZE
-                bucket = edits_by_batch.get(b_idx)
-                if bucket is None:
-                    edits_by_batch[b_idx] = [(b_off, val)]
-                else:
-                    bucket.append((b_off, val))
-            elif pid >= INSERTED_ROW_BIT:
-                conv_ins = convert_single_date_value(
-                    val,
-                    source_mode=eff_source_mode,
-                    custom_source_format=config.custom_source_format,
-                    target_format=config.target_format,
-                    locale=config.locale,
-                    keep_unparsed=config.keep_unparsed,
-                )
-                if conv_ins != val and (
-                    live_inserted_set is None or pid in live_inserted_set
-                ):
-                    total_changed += 1
-                inserted_updates[pid] = conv_ins
-
-        new_col_id = col.col_id if config.in_place else _alloc_col_id(col.col_id)
-        requested_name = config.new_col_name if len(target_set_ids) == 1 else None
-        new_col_name = (
-            col.name if config.in_place else _alloc_col_name(col.name, requested_name)
-        )
-        physical_name = (col.physical_name or col.col_id) if config.in_place else new_col_id
-
-        sidecar_path: Any = None
-        if phys_count > 0:
-            schema = pa.schema([pa.field(physical_name, pa.string())])
-            sidecar_path = temp_store.next_path(prefix="sidecar", suffix=".arrow")
-            src_reader = (
-                temp_store.open_reader(col.ipc_path) if col.ipc_path is not None else None
-            )
-            src_col_idx = (
-                src_reader.schema.get_field_index(col.physical_name)
-                if src_reader is not None
-                else -1
-            )
-
-            col_format_hint: list[str] = []
-            with temp_store.create_writer(sidecar_path, schema) as writer:
-                for b_idx in range(num_batches):
-                    if cancel is not None:
-                        cancel.raise_if_cancelled()
-
-                    expected_rows = min(BATCH_SIZE, phys_count - b_idx * BATCH_SIZE)
-                    batch_edits = edits_by_batch.get(b_idx)
-
+            # Column-wide DMY vs MDY resolution in auto_dmy mode (prevents per-row flipping)
+            eff_source_mode: _ExtendedDateOrderMode = config.source_mode
+            if eff_source_mode == "auto_dmy":
+                col_date_sample: list[Any] = []
+                for pid, val in col_edits.items():
                     if (
-                        src_reader is not None
-                        and col.ipc_path is not None
-                        and src_col_idx >= 0
-                        and b_idx < src_reader.num_record_batches
+                        live_phys_mask is not None
+                        and 0 <= pid < phys_count
+                        and not live_phys_mask[pid]
                     ):
-                        src_col = temp_store.get_column_batch(
-                            col.ipc_path, b_idx, col.physical_name, use_cache=False
-                        )
-                        if len(src_col) > expected_rows:
-                            src_col = src_col.slice(0, expected_rows)
-                        if batch_edits or len(src_col) < expected_rows:
-                            vals = src_col.to_pylist()
-                            if len(vals) < expected_rows:
-                                vals.extend([None] * (expected_rows - len(vals)))
+                        continue
+                    if (
+                        live_inserted_set is not None
+                        and pid >= INSERTED_ROW_BIT
+                        and pid not in live_inserted_set
+                    ):
+                        continue
+                    if val is not None:
+                        col_date_sample.append(val)
+                    if len(col_date_sample) >= 512:
+                        break
+                if len(col_date_sample) < 512 and col.ipc_path is not None and phys_count > 0:
+                    s_reader = temp_store.open_reader(col.ipc_path)
+                    if s_reader.num_record_batches > 0:
+                        b0 = temp_store.get_column_batch(col.ipc_path, 0, col.physical_name)
+                        take_n = min(len(b0), min(phys_count, 2048))
+                        for off, v in enumerate(b0.slice(0, take_n).to_pylist()):
+                            if live_phys_mask is not None and not live_phys_mask[off]:
+                                continue
+                            if v is not None:
+                                col_date_sample.append(v)
+                            if len(col_date_sample) >= 512:
+                                break
+                eff_source_mode = resolve_column_date_mode(col_date_sample, config.source_mode)
+
+            for pid, val in col_edits.items():
+                if 0 <= pid < phys_count:
+                    b_idx = pid // BATCH_SIZE
+                    b_off = pid % BATCH_SIZE
+                    bucket = edits_by_batch.get(b_idx)
+                    if bucket is None:
+                        edits_by_batch[b_idx] = [(b_off, val)]
+                    else:
+                        bucket.append((b_off, val))
+                elif pid >= INSERTED_ROW_BIT:
+                    conv_ins = convert_single_date_value(
+                        val,
+                        source_mode=eff_source_mode,
+                        custom_source_format=config.custom_source_format,
+                        target_format=config.target_format,
+                        locale=config.locale,
+                        keep_unparsed=config.keep_unparsed,
+                    )
+                    if conv_ins != val and (
+                        live_inserted_set is None or pid in live_inserted_set
+                    ):
+                        total_changed += 1
+                    inserted_updates[pid] = conv_ins
+
+            new_col_id = col.col_id if config.in_place else _alloc_col_id(col.col_id)
+            requested_name = config.new_col_name if len(target_set_ids) == 1 else None
+            new_col_name = (
+                col.name if config.in_place else _alloc_col_name(col.name, requested_name)
+            )
+            physical_name = (col.physical_name or col.col_id) if config.in_place else new_col_id
+
+            sidecar_path: Any = None
+            if phys_count > 0:
+                schema = pa.schema([pa.field(physical_name, pa.string())])
+                sidecar_path = temp_store.next_path(prefix="sidecar", suffix=".arrow")
+                src_reader = (
+                    temp_store.open_reader(col.ipc_path) if col.ipc_path is not None else None
+                )
+                src_col_idx = (
+                    src_reader.schema.get_field_index(col.physical_name)
+                    if src_reader is not None
+                    else -1
+                )
+
+                col_format_hint: list[str] = []
+                with temp_store.create_writer(sidecar_path, schema) as writer:
+                    for b_idx in range(num_batches):
+                        if cancel is not None:
+                            cancel.raise_if_cancelled()
+
+                        expected_rows = min(BATCH_SIZE, phys_count - b_idx * BATCH_SIZE)
+                        batch_edits = edits_by_batch.get(b_idx)
+
+                        if (
+                            src_reader is not None
+                            and col.ipc_path is not None
+                            and src_col_idx >= 0
+                            and b_idx < src_reader.num_record_batches
+                        ):
+                            src_col = temp_store.get_column_batch(
+                                col.ipc_path, b_idx, col.physical_name, use_cache=False
+                            )
+                            if len(src_col) > expected_rows:
+                                src_col = src_col.slice(0, expected_rows)
+                            if batch_edits or len(src_col) < expected_rows:
+                                vals = src_col.to_pylist()
+                                if len(vals) < expected_rows:
+                                    vals.extend([None] * (expected_rows - len(vals)))
+                                if batch_edits:
+                                    for b_off, edit_val in batch_edits:
+                                        if 0 <= b_off < expected_rows:
+                                            vals[b_off] = edit_val
+                                in_series = pl.Series(
+                                    physical_name,
+                                    [None if v is None else str(v) for v in vals],
+                                    dtype=pl.String,
+                                )
+                            else:
+                                arrow_obj = pl.from_arrow(src_col)
+                                if isinstance(arrow_obj, pl.Series):
+                                    in_series = arrow_obj.rename(physical_name)
+                                else:
+                                    in_series = pl.Series(physical_name, src_col.to_pylist())
+                        else:
+                            vals = [None] * expected_rows
                             if batch_edits:
                                 for b_off, edit_val in batch_edits:
                                     if 0 <= b_off < expected_rows:
@@ -1243,90 +1377,81 @@ def apply_date_conversion_op(
                                 [None if v is None else str(v) for v in vals],
                                 dtype=pl.String,
                             )
-                        else:
-                            arrow_obj = pl.from_arrow(src_col)
-                            if isinstance(arrow_obj, pl.Series):
-                                in_series = arrow_obj.rename(physical_name)
+
+                        out_series, batch_changed = convert_series_date_format(
+                            in_series,
+                            source_mode=eff_source_mode,
+                            custom_source_format=config.custom_source_format,
+                            target_format=config.target_format,
+                            locale=config.locale,
+                            keep_unparsed=config.keep_unparsed,
+                            format_hint=col_format_hint,
+                        )
+                        if live_phys_mask is not None:
+                            b_start = b_idx * BATCH_SIZE
+                            sub_live = live_phys_mask[b_start : b_start + expected_rows]
+                            orig_s = in_series.cast(pl.String)
+                            conv_s = out_series.cast(pl.String)
+                            if config.keep_unparsed:
+                                changed_mask = conv_s.is_not_null() & (
+                                    conv_s != orig_s.fill_null("")
+                                )
                             else:
-                                in_series = pl.Series(physical_name, src_col.to_pylist())
-                    else:
-                        vals = [None] * expected_rows
-                        if batch_edits:
-                            for b_off, edit_val in batch_edits:
-                                if 0 <= b_off < expected_rows:
-                                    vals[b_off] = edit_val
-                        in_series = pl.Series(
-                            physical_name,
-                            [None if v is None else str(v) for v in vals],
-                            dtype=pl.String,
-                        )
-
-                    out_series, batch_changed = convert_series_date_format(
-                        in_series,
-                        source_mode=eff_source_mode,
-                        custom_source_format=config.custom_source_format,
-                        target_format=config.target_format,
-                        locale=config.locale,
-                        keep_unparsed=config.keep_unparsed,
-                        format_hint=col_format_hint,
-                    )
-                    if live_phys_mask is not None:
-                        b_start = b_idx * BATCH_SIZE
-                        sub_live = live_phys_mask[b_start : b_start + expected_rows]
-                        orig_s = in_series.cast(pl.String)
-                        conv_s = out_series.cast(pl.String)
-                        if config.keep_unparsed:
-                            changed_mask = conv_s.is_not_null() & (conv_s != orig_s.fill_null(""))
-                        else:
-                            changed_mask = (
-                                (conv_s.is_not_null() & (conv_s != orig_s.fill_null("")))
-                                | (conv_s.is_null() & orig_s.is_not_null() & (orig_s != ""))
+                                changed_mask = (
+                                    (conv_s.is_not_null() & (conv_s != orig_s.fill_null("")))
+                                    | (conv_s.is_null() & orig_s.is_not_null() & (orig_s != ""))
+                                )
+                            total_changed += int(
+                                changed_mask.filter(pl.Series("_m", sub_live)).sum() or 0
                             )
-                        total_changed += int(
-                            changed_mask.filter(pl.Series("_m", sub_live)).sum() or 0
+                        else:
+                            total_changed += batch_changed
+
+                        out_arrow = out_series.cast(pl.String).to_arrow()
+                        if isinstance(out_arrow, pa.ChunkedArray):
+                            out_arrow = out_arrow.combine_chunks()
+                        writer.write_batch(pa.RecordBatch.from_arrays([out_arrow], schema=schema))
+
+                        done_units = processed_cols * max(1, num_batches) + (b_idx + 1)
+                        total_units = len(target_set_ids) * max(1, num_batches)
+                        pct = min(99, int((done_units * 100) // total_units))
+                        progress(
+                            pct,
+                            t(
+                                "engine.dates.batch_progress",
+                                col=col.name,
+                                batch=b_idx + 1,
+                                total=num_batches,
+                            ),
                         )
-                    else:
-                        total_changed += batch_changed
+                created_sidecars.append(sidecar_path)
 
-                    out_arrow = out_series.cast(pl.String).to_arrow()
-                    if isinstance(out_arrow, pa.ChunkedArray):
-                        out_arrow = out_arrow.combine_chunks()
-                    writer.write_batch(pa.RecordBatch.from_arrays([out_arrow], schema=schema))
+            new_col = ColumnRef(
+                col_id=new_col_id,
+                name=new_col_name,
+                ipc_path=sidecar_path,
+                physical_name=physical_name,
+                dtype=pl.String(),
+                is_date=True,
+            )
 
-                    done_units = processed_cols * max(1, num_batches) + (b_idx + 1)
-                    total_units = len(target_set_ids) * max(1, num_batches)
-                    pct = min(99, int((done_units * 100) // total_units))
-                    progress(
-                        pct,
-                        t(
-                            "engine.dates.batch_progress",
-                            col=col.name,
-                            batch=b_idx + 1,
-                            total=num_batches,
-                        ),
-                    )
+            if config.in_place:
+                updated_cols.append(new_col)
+                cur_overlay = cur_overlay.without_columns([col.col_id])
+                if inserted_updates:
+                    cur_overlay = cur_overlay.with_edits({col.col_id: inserted_updates})
+            else:
+                updated_cols.append(col)
+                updated_cols.append(new_col)
+                if inserted_updates:
+                    cur_overlay = cur_overlay.with_edits({new_col_id: inserted_updates})
 
-        new_col = ColumnRef(
-            col_id=new_col_id,
-            name=new_col_name,
-            ipc_path=sidecar_path,
-            physical_name=physical_name,
-            dtype=pl.String(),
-            is_date=True,
-        )
+            processed_cols += 1
 
-        if config.in_place:
-            updated_cols.append(new_col)
-            cur_overlay = cur_overlay.without_columns([col.col_id])
-            if inserted_updates:
-                cur_overlay = cur_overlay.with_edits({col.col_id: inserted_updates})
-        else:
-            updated_cols.append(col)
-            updated_cols.append(new_col)
-            if inserted_updates:
-                cur_overlay = cur_overlay.with_edits({new_col_id: inserted_updates})
-
-        processed_cols += 1
+    except BaseException:
+        for p_sc in created_sidecars:
+            temp_store.remove_file(p_sc)
+        raise
 
     desc = (
         t("engine.dates.desc_single", fmt=config.target_format, changed=total_changed)
@@ -1451,10 +1576,10 @@ def build_date_series_fn(values: list[Any]) -> Any:
     if first is None:
         return None
     g1, sep0, _g2, g3, _ts, _hh, _mm, _ss = first.groups()
-    if sep0 == "." or (sep0 == "-" and len(g1) != 4):
-        orders: tuple[str, ...] = ("dmy",)
-    elif len(g1) == 4:
-        orders = ("ymd",)
+    if len(g1) == 4:
+        orders: tuple[str, ...] = ("ymd",)
+    elif sep0 == ".":
+        orders = ("dmy",)
     else:
         orders = ("dmy", "mdy")
 

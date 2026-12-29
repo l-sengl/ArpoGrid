@@ -123,7 +123,15 @@ def _current_hostname() -> str:
 
 
 def _open_nofollow_flags() -> int:
-    return int(getattr(os, "O_NOFOLLOW", 0))
+    return int(getattr(os, "O_NOFOLLOW", 0)) | int(getattr(os, "O_BINARY", 0))
+
+
+def _json_str_field(raw: object, default: str) -> str:
+    if isinstance(raw, str):
+        return raw
+    if raw is None:
+        return default
+    return str(raw)
 
 
 def _read_lock_info(lock_path: Path) -> FileLockInfo | None:
@@ -150,13 +158,13 @@ def _read_lock_info(lock_path: Path) -> FileLockInfo | None:
         if not isinstance(data, dict):
             return None
         return FileLockInfo(
-            owner_user=str(data.get("owner_user", "unknown")),
-            hostname=str(data.get("hostname", "unknown")),
+            owner_user=_json_str_field(data.get("owner_user"), "unknown"),
+            hostname=_json_str_field(data.get("hostname"), "unknown"),
             pid=int(data.get("pid", -1)),
-            acquired_at=str(data.get("acquired_at", "")),
+            acquired_at=_json_str_field(data.get("acquired_at"), ""),
             heartbeat_at=float(data.get("heartbeat_at", 0.0)),
             lock_path=lock_path,
-            token=str(data.get("token", "")),
+            token=_json_str_field(data.get("token"), ""),
         )
     except (
         OSError,
@@ -399,22 +407,28 @@ class DocumentLockManager:
                 lock_path=lpath,
             )
 
-    def _serialize_payload(self, now_ts: float) -> bytes:
+    def _serialize_payload(
+        self,
+        now_ts: float,
+        *,
+        acquired_at: str | None = None,
+        token: str | None = None,
+    ) -> bytes:
         payload = {
             "owner_user": self._owner_user,
             "hostname": self._hostname,
             "pid": self._pid,
-            "acquired_at": self._acquired_at,
+            "acquired_at": self._acquired_at if acquired_at is None else acquired_at,
             "heartbeat_at": now_ts,
-            "token": self._token,
+            "token": self._token if token is None else token,
         }
         return json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
     def _try_create_exclusive(self, lock_path: Path) -> None:
         now_ts = time.time()
-        self._acquired_at = datetime.datetime.now().isoformat(timespec="seconds")
-        self._token = uuid.uuid4().hex
-        raw = self._serialize_payload(now_ts)
+        new_acquired_at = datetime.datetime.now().isoformat(timespec="seconds")
+        new_token = uuid.uuid4().hex
+        raw = self._serialize_payload(now_ts, acquired_at=new_acquired_at, token=new_token)
         fd = os.open(
             str(lock_path),
             os.O_CREAT | os.O_EXCL | os.O_WRONLY | _open_nofollow_flags(),
@@ -431,6 +445,8 @@ class DocumentLockManager:
                 pass
         finally:
             os.close(fd)
+        self._acquired_at = new_acquired_at
+        self._token = new_token
 
     def acquire(
         self,

@@ -6,9 +6,11 @@ No PySide6 / Qt imports are permitted in this module.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal
 
@@ -17,9 +19,13 @@ import polars as pl
 import pyarrow.compute as pc
 
 from csv_editor.engine._arrow_utils import (
+    INT64_MAX,
+    INT64_MIN,
+    MAX_SAFE_FLOAT_INT,
     build_pid_membership,
     iter_row_id_chunks,
     iter_view_row_id_and_base_idx_chunks,
+    polars_col_to_display_str_expr,
     try_parse_float,
     write_row_id_chunks,
     write_view_row_id_chunks_with_base_idx,
@@ -111,10 +117,101 @@ def _numeric_expr(col_name: str, dtype: pl.DataType) -> pl.Expr:
     return build_parse_float_expr(col)
 
 
+def _parse_int64_bound(raw: Any) -> tuple[int, bool] | None:
+    """Parse a numeric filter threshold into `(int_floor, has_positive_frac)` without >2^53 loss.
+
+    Returns `(n, False)` when `raw` represents exact integer `n`, or `(floor(f), True)`
+    when `raw` represents a finite non-integral float `f` (so `n < f < n + 1`).
+    """
+    iv = parse_int_scalar(raw)
+    if iv is not None:
+        return (iv, False)
+    if isinstance(raw, (str, Decimal)):
+        s = str(raw).strip().replace("\u00a0", "").replace("\u202f", "")
+        if s:
+            from csv_editor.engine.numbers import normalize_numeric_string
+
+            cand = s if isinstance(raw, Decimal) else normalize_numeric_string(s, "auto")
+            if cand is not None:
+                try:
+                    d = Decimal(cand)
+                    if d.is_finite():
+                        if d.adjusted() > 20:
+                            return (
+                                (INT64_MIN - 1, False) if d < 0 else (INT64_MAX + 1, False)
+                            )
+                        if d > Decimal(INT64_MAX) + 1:
+                            return (INT64_MAX + 1, False)
+                        if d < Decimal(INT64_MIN) - 1:
+                            return (INT64_MIN - 1, False)
+                        fl_d = int(d.to_integral_value(rounding="ROUND_FLOOR"))
+                        return (fl_d, d > fl_d)
+                except (InvalidOperation, ValueError, OverflowError):
+                    pass
+    fv = try_parse_float(raw)
+    if fv is None or not math.isfinite(fv):
+        return None
+    if abs(fv) >= float(MAX_SAFE_FLOAT_INT):
+        return (int(fv), False)
+    fl = math.floor(fv)
+    return (fl, fv > float(fl))
+
+
+def _int64_cmp_expr(col: pl.Expr, op: str, raw_v1: Any, raw_v2: Any = None) -> pl.Expr:
+    """Build an exact `Int64` comparison expression preserving full 64-bit precision (> 2^53)."""
+    b1 = _parse_int64_bound(raw_v1)
+    if b1 is None:
+        return pl.lit(False)
+    n1, frac1 = b1
+
+    def _ge_expr(lo: int) -> pl.Expr:
+        if lo <= INT64_MIN:
+            return col.is_not_null()
+        if lo > INT64_MAX:
+            return pl.lit(False)
+        return (col >= lo).fill_null(False)
+
+    def _le_expr(hi: int) -> pl.Expr:
+        if hi >= INT64_MAX:
+            return col.is_not_null()
+        if hi < INT64_MIN:
+            return pl.lit(False)
+        return (col <= hi).fill_null(False)
+
+    if op == "gt":
+        # col > n1 + frac1  <=>  col >= n1 + 1
+        return _ge_expr(n1 + 1)
+    if op == "gte":
+        # col >= n1 + frac1  <=>  col >= (n1 + 1 if frac1 else n1)
+        return _ge_expr(n1 + 1 if frac1 else n1)
+    if op == "lt":
+        # col < n1 + frac1  <=>  col <= (n1 if frac1 else n1 - 1)
+        return _le_expr(n1 if frac1 else n1 - 1)
+    if op == "lte":
+        # col <= n1 + frac1  <=>  col <= n1
+        return _le_expr(n1)
+
+    # op == "between"
+    b2 = _parse_int64_bound(raw_v2)
+    if b2 is None:
+        return pl.lit(False)
+    n2, frac2 = b2
+    if (n1, 1 if frac1 else 0) <= (n2, 1 if frac2 else 0):
+        lo_n, lo_frac = n1, frac1
+        hi_n = n2
+    else:
+        lo_n, lo_frac = n2, frac2
+        hi_n = n1
+    eff_lo = lo_n + 1 if lo_frac else lo_n
+    if eff_lo > hi_n:
+        return pl.lit(False)
+    return _ge_expr(eff_lo) & _le_expr(hi_n)
+
+
 def _build_filter_expr(cond: FilterCondition, dtype: pl.DataType) -> pl.Expr:
     """Translate a `FilterCondition` into a vectorized Polars boolean expression."""
     col = pl.col(cond.col_id)
-    as_str = col.cast(pl.String, strict=False)
+    as_str = polars_col_to_display_str_expr(col, dtype)
     op = cond.op
 
     if op == "is_empty":
@@ -147,6 +244,8 @@ def _build_filter_expr(cond: FilterCondition, dtype: pl.DataType) -> pl.Expr:
         return (~expr) if op == "not_in_set" else expr
 
     if op in ("gt", "gte", "lt", "lte", "between"):
+        if dtype == pl.Int64:
+            return _int64_cmp_expr(col, op, cond.value, cond.value2)
         num_col = _numeric_expr(cond.col_id, dtype)
         v1 = try_parse_float(cond.value)
         if v1 is None:

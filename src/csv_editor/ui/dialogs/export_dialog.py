@@ -30,6 +30,7 @@ from csv_editor.ui.dialogs._widgets import (
     get_delimiter_presets,
     get_export_eol_options,
     get_export_quote_options,
+    is_valid_text_encoding,
 )
 
 
@@ -203,25 +204,60 @@ class ExportDialog(QDialog):
         if filename:
             self.path_edit.setText(filename)
 
+    def _validate_format_controls(self) -> bool:
+        delim_data = self.delimiter_combo.currentData()
+        if delim_data == "__custom__":
+            delimiter = self.custom_delimiter_edit.text()
+            if len(delimiter) != 1 or delimiter in ("\r", "\n"):
+                QMessageBox.warning(
+                    self,
+                    t("common.invalid_delimiter_title"),
+                    t("common.invalid_delimiter_msg"),
+                )
+                return False
+        else:
+            delimiter = str(delim_data)
+
+        quote_char = str(self.quote_combo.currentData() or "")
+        if quote_char and quote_char == delimiter:
+            QMessageBox.warning(
+                self,
+                t("common.invalid_delimiter_title"),
+                t("common.delimiter_equals_quote_msg"),
+            )
+            return False
+
+        enc = self.encoding_combo.currentText().strip() or "utf-8"
+        if not is_valid_text_encoding(enc):
+            QMessageBox.warning(
+                self,
+                t("dialogs.settings.invalid_encoding_title"),
+                safe_plain_dialog_text(t("dialogs.settings.invalid_encoding_msg", encoding=enc)),
+            )
+            return False
+        return True
+
     def _validate_and_accept(self) -> None:
-        if not self.path_edit.text().strip():
+        raw_path = self.path_edit.text().strip()
+        if not raw_path:
             QMessageBox.warning(
                 self,
                 t("dialogs.export.missing_target_title"),
                 t("dialogs.export.missing_target_msg"),
             )
             return
-        if (
-            self.delimiter_combo.currentData() == "__custom__"
-            and len(self.custom_delimiter_edit.text()) != 1
-        ):
+        if not self._validate_format_controls():
+            return
+        target_path = Path(raw_path)
+        if target_path.is_dir():
             QMessageBox.warning(
                 self,
-                t("common.invalid_delimiter_title"),
-                t("common.invalid_delimiter_msg"),
+                t("dialogs.export.target_is_dir_title"),
+                safe_plain_dialog_text(
+                    t("dialogs.export.target_is_dir_msg", name=target_path.name or str(target_path))
+                ),
             )
             return
-        target_path = Path(self.path_edit.text().strip())
         if target_path.exists():
             reply = QMessageBox.question(
                 self,
@@ -236,15 +272,7 @@ class ExportDialog(QDialog):
 
     def save_as_default(self) -> UserConfig:
         """Persist current export format settings as defaults in `UserConfig`."""
-        if (
-            self.delimiter_combo.currentData() == "__custom__"
-            and len(self.custom_delimiter_edit.text()) != 1
-        ):
-            QMessageBox.warning(
-                self,
-                t("common.invalid_delimiter_title"),
-                t("common.invalid_delimiter_msg"),
-            )
+        if not self._validate_format_controls():
             return self._user_config
 
         delim_data = self.delimiter_combo.currentData()

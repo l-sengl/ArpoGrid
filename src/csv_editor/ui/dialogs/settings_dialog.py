@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import codecs
 import json
 from pathlib import Path
 from typing import Literal
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -38,12 +38,14 @@ from csv_editor.engine.user_config import (
     save_user_config,
 )
 from csv_editor.i18n import t
+from csv_editor.ui._text_safety import safe_plain_dialog_text
 from csv_editor.ui.dialogs._widgets import (
     EXPORT_ENCODINGS,
     get_delimiter_presets,
     get_export_eol_options,
     get_export_quote_options,
     get_import_date_target_formats,
+    is_valid_text_encoding,
 )
 
 
@@ -83,6 +85,7 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self._config_path = config_path if config_path is not None else default_config_path()
         self._formula_manual_recalc_notice_shown: bool = False
+        self._last_open_dir: str = ""
 
         self.setWindowTitle(t("dialogs.settings.title"))
         self.resize(820, 520)
@@ -244,8 +247,10 @@ class SettingsDialog(QDialog):
         self.config_path_label = QLabel(
             t("dialogs.settings.config_file", path=self._config_path), self
         )
+        self.config_path_label.setTextFormat(Qt.TextFormat.PlainText)
         self.config_path_label.setWordWrap(True)
         self.status_label = QLabel("", self)
+        self.status_label.setTextFormat(Qt.TextFormat.PlainText)
         info_row.addWidget(self.config_path_label, 1)
         info_row.addWidget(self.status_label)
         root.addLayout(info_row)
@@ -367,6 +372,7 @@ class SettingsDialog(QDialog):
             self.date_locale_combo.setCurrentIndex(loc_idx)
         self.enable_python_code_check.setChecked(cfg.enable_python_code_expressions)
         self._formula_manual_recalc_notice_shown = bool(cfg.formula_manual_recalc_notice_shown)
+        self._last_open_dir = str(cfg.last_open_dir or "")
 
     def reset_to_defaults(self) -> UserConfig:
         """Reset all controls in the dialog to factory `UserConfig` defaults."""
@@ -387,7 +393,7 @@ class SettingsDialog(QDialog):
             QMessageBox.warning(
                 self,
                 t("dialogs.settings.import_failed_title"),
-                t("dialogs.settings.import_failed_msg", error=exc),
+                safe_plain_dialog_text(t("dialogs.settings.import_failed_msg", error=exc)),
             )
             return False
 
@@ -405,7 +411,7 @@ class SettingsDialog(QDialog):
             QMessageBox.warning(
                 self,
                 t("dialogs.settings.export_failed_title"),
-                t("dialogs.settings.export_failed_msg", error=exc),
+                safe_plain_dialog_text(t("dialogs.settings.export_failed_msg", error=exc)),
             )
             return False
 
@@ -433,25 +439,34 @@ class SettingsDialog(QDialog):
             self.export_to_json(Path(filename))
 
     def _validate_controls(self) -> bool:
-        if (
-            self.export_delimiter_combo.currentData() == "__custom__"
-            and len(self.export_custom_delimiter_edit.text()) != 1
-        ):
+        delim_data = self.export_delimiter_combo.currentData()
+        if delim_data == "__custom__":
+            delimiter = self.export_custom_delimiter_edit.text()
+            if len(delimiter) != 1 or delimiter in ("\r", "\n"):
+                QMessageBox.warning(
+                    self,
+                    t("common.invalid_delimiter_title"),
+                    t("common.invalid_export_delimiter_msg"),
+                )
+                return False
+        else:
+            delimiter = str(delim_data)
+
+        quote_char = str(self.export_quote_combo.currentData() or "")
+        if quote_char and quote_char == delimiter:
             QMessageBox.warning(
                 self,
                 t("common.invalid_delimiter_title"),
-                t("common.invalid_export_delimiter_msg"),
+                t("common.delimiter_equals_quote_msg"),
             )
             return False
 
         enc = self.export_encoding_combo.currentText().strip() or "utf-8"
-        try:
-            codecs.lookup(enc)
-        except LookupError:
+        if not is_valid_text_encoding(enc):
             QMessageBox.warning(
                 self,
                 t("dialogs.settings.invalid_encoding_title"),
-                t("dialogs.settings.invalid_encoding_msg", encoding=enc),
+                safe_plain_dialog_text(t("dialogs.settings.invalid_encoding_msg", encoding=enc)),
             )
             return False
         return True
@@ -499,4 +514,5 @@ class SettingsDialog(QDialog):
             date_dialog_locale=date_locale,
             formula_manual_recalc_notice_shown=self._formula_manual_recalc_notice_shown,
             enable_python_code_expressions=self.enable_python_code_check.isChecked(),
+            last_open_dir=self._last_open_dir,
         )

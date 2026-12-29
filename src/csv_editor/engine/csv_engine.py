@@ -98,27 +98,47 @@ class CsvEngine:
             return self._doc_generation
 
     def _iter_live_snapshots(self) -> list[TableSnapshot]:
-        snaps = [self._current_snapshot] if self._current_snapshot is not None else []
-        return [*snaps, *self._undo_stack, *self._redo_stack, *self._pinned_snapshots]
-
-    def _is_snapshot_retained_locked(self, snap: TableSnapshot) -> bool:
-        return (
-            snap is self._current_snapshot or snap in self._undo_stack or snap in self._redo_stack
+        cur = [self._current_snapshot] if self._current_snapshot is not None else []
+        return [*cur, *self._undo_stack, *self._redo_stack, *self._pinned_snapshots]
+    def _is_snapshot_retained_locked(self, s: TableSnapshot) -> bool:
+        return s is self._current_snapshot or s in self._undo_stack or s in self._redo_stack
+    def _is_version_shared_locked(self, ver: int) -> bool:
+        cur = self._current_snapshot
+        return any(
+            s.overlay_version == ver and s is not cur
+            for s in (*self._undo_stack, *self._redo_stack)
         )
-
     def _collect_referenced_paths(self) -> set[Path]:
         return _arrow_utils.collect_referenced_paths(self._iter_live_snapshots())
 
-    def _gc_temp_store(self) -> list[Path]:
+    def _prepare_gc_locked(self, *, mark_needed: bool = False) -> tuple[set[Path], int]:
+        if mark_needed:
+            self._gc_needed = True
         (
-            removed, self._overlays, self._formulas, self._formula_errors,
+            refs, wm, self._overlays, self._formulas, self._formula_errors,
             self._recipe_steps_by_snap, self._gc_needed,
-        ) = _lifecycle.gc_engine_store(
+        ) = _lifecycle.prune_engine_caches_locked(
             self._temp_store, self._iter_live_snapshots(), self._pinned_snapshots,
             self._is_snapshot_retained_locked, self._overlays, self._formulas,
             self._formula_errors, self._recipe_steps_by_snap, self._stale_formulas_by_snap,
         )
-        return removed
+        return refs, wm
+
+    def _finish_gc_unlocked(self, referenced: set[Path], watermark: int) -> list[Path]:
+        return _lifecycle.finish_gc_unlocked(
+            self._temp_store, self._lock, referenced, watermark, self._pinned_snapshots,
+            self._is_snapshot_retained_locked, lambda f: setattr(self, "_gc_needed", f),
+        )
+    def _gc_temp_store(self) -> list[Path]:
+        with self._lock:
+            plan = self._prepare_gc_locked()
+        return self._finish_gc_unlocked(*plan)
+    def _run_commit(
+        self, fn: Callable[[], tuple[TableSnapshot, tuple[set[Path], int] | None]]
+    ) -> TableSnapshot:
+        return _lifecycle.run_commit_with_unlocked_gc(
+            self._lock, fn, self._gc_temp_store, self._finish_gc_unlocked
+        )
 
     @contextmanager
     def _staging_op(self) -> Iterator[None]:
@@ -126,10 +146,6 @@ class CsvEngine:
             self._temp_store, self._lock, self._collect_referenced_paths
         ):
             yield
-
-    def _mark_gc_and_collect_locked(self) -> None:
-        self._gc_needed = True
-        self._gc_temp_store()
 
     @contextmanager
     def _try_pin_snapshot_with_formulas(
@@ -141,15 +157,14 @@ class CsvEngine:
             get_overlay=self._get_overlay_for, get_formulas=self._get_formulas_for,
             pinned_snapshots=self._pinned_snapshots,
             is_retained_locked=self._is_snapshot_retained_locked,
-            mark_gc_and_collect_locked=self._mark_gc_and_collect_locked,
+            mark_gc_and_collect_locked=lambda: self._prepare_gc_locked(mark_needed=True),
+            finish_gc_unlocked=lambda plan: self._finish_gc_unlocked(*plan),
         ) as pinned:
             yield pinned
-
     @contextmanager
     def _pin_snapshot(self) -> Iterator[tuple[TableSnapshot, EditOverlay]]:
         with self._pin_snapshot_with_formulas() as (snap, ov, _f):
             yield snap, ov
-
     @contextmanager
     def _pin_snapshot_with_formulas(
         self,
@@ -163,9 +178,9 @@ class CsvEngine:
         with self._lock:
             start_idx = self._next_inserted_row_idx
             self._next_inserted_row_idx = start_idx + count
-        bit = np.uint32(eng_types.INSERTED_ROW_BIT)
-        return np.arange(start_idx, start_idx + count, dtype=np.uint32) | bit
-
+        return np.arange(start_idx, start_idx + count, dtype=np.uint32) | np.uint32(
+            eng_types.INSERTED_ROW_BIT
+        )
     def _alloc_overlay_version(self) -> int:
         ver = self._next_overlay_version
         self._next_overlay_version += 1
@@ -187,8 +202,8 @@ class CsvEngine:
         self._recipe_steps_by_snap = {id(snapshot): ()}
         self._last_import_diagnostics = diagnostics or eng_types.ImportDiagnostics()
         self._last_import_config, self._last_repair_summary = import_cfg_obj, repair_summary
-        self._last_recalc_info, self._stale_formulas_by_snap = None, {}
-        self._gc_temp_store()
+        self._last_recalc_info, self._stale_formulas_by_snap, self._gc_needed = None, {}, True
+        self._prepare_gc_locked()
         return snapshot
 
     def _check_commit_locked(
@@ -198,10 +213,10 @@ class CsvEngine:
         _lifecycle.check_commit_locked(
             closing=self._closing, current_snapshot=self._current_snapshot,
             doc_generation=self._doc_generation, expected_snap=expected_snap,
-            expected_gen=expected_gen, cancel=cancel, gc_fn=self._gc_temp_store,
+            expected_gen=expected_gen, cancel=cancel, gc_fn=None,
         )
 
-    def _push_snapshot(
+    def _push_snapshot_locked(
         self, snapshot: TableSnapshot,
         overlay: EditOverlay | Mapping[str, Mapping[int, Any]] | None = None,
         formulas: dict[str, dict[int, str]] | None = None,
@@ -211,13 +226,10 @@ class CsvEngine:
         formula_errors: dict[str, dict[int, str | None]] | None = None,
         stale_override: tuple[_formula_recalc.FilteredStaleState | None] | None = None,
         recalc_completed: bool = False,
-    ) -> TableSnapshot:
-        """Commit an immutable snapshot with CAS check, MAX_UNDO_STEPS, and targeted GC."""
-        with self._lock:
-            self._check_commit_locked(expected_snapshot, expected_generation, cancel)
-            (
-                self._next_overlay_version, had_redo, evicted_undo, undo_off_drop,
-            ) = _lifecycle.apply_push_caches_locked(
+    ) -> tuple[TableSnapshot, tuple[set[Path], int] | None]:
+        self._check_commit_locked(expected_snapshot, expected_generation, cancel)
+        self._next_overlay_version, had_redo, evicted_undo, undo_off = (
+            _lifecycle.apply_push_caches_locked(
                 cur=self._current_snapshot, snapshot=snapshot, overlay=overlay,
                 formulas_arg=formulas, formula_errors_arg=formula_errors,
                 recipe_steps=recipe_steps, overlays=self._overlays, formulas_map=self._formulas,
@@ -228,16 +240,20 @@ class CsvEngine:
                 stale_by_snap=self._stale_formulas_by_snap, stale_override=stale_override,
                 recalc_completed=recalc_completed,
             )
-            self._current_snapshot = snapshot
-            if (active_scope := self._temp_store.active_staging_scope()) is not None:
-                active_scope.mark_committed()
-            if _lifecycle.should_gc_after_push_locked(
-                had_redo=had_redo, evicted_undo=evicted_undo, undo_off_drop=undo_off_drop,
-                gc_needed=self._gc_needed, temp_store=self._temp_store,
-                referenced_paths=self._collect_referenced_paths(),
-            ):
-                self._gc_temp_store()
-            return snapshot
+        )
+        self._current_snapshot = snapshot
+        if (active_scope := self._temp_store.active_staging_scope()) is not None:
+            active_scope.mark_committed()
+        need_gc = _lifecycle.should_gc_after_push_locked(
+            had_redo=had_redo, evicted_undo=evicted_undo, undo_off_drop=undo_off,
+            gc_needed=self._gc_needed, temp_store=self._temp_store,
+            referenced_paths=self._collect_referenced_paths(),
+        )
+        return snapshot, (self._prepare_gc_locked() if need_gc else None)
+
+    def _push_snapshot(self, snapshot: TableSnapshot, *args: Any, **kwargs: Any) -> TableSnapshot:
+        """Commit an immutable snapshot with CAS check, MAX_UNDO_STEPS, and unlocked GC."""
+        return self._run_commit(lambda: self._push_snapshot_locked(snapshot, *args, **kwargs))
 
     def _commit_with_overlay(
         self, snapshot_tpl: TableSnapshot, *, source_snapshot: TableSnapshot,
@@ -250,24 +266,19 @@ class CsvEngine:
         recalc: _formula_recalc.RecalcResult | None = None,
         stale_override: tuple[_formula_recalc.FilteredStaleState | None] | None = None,
     ) -> TableSnapshot:
-        with self._lock:
-            self._check_commit_locked(source_snapshot, expected_generation, cancel)
-            next_snap, final_formulas = _lifecycle.build_overlay_commit_payload(
-                snapshot_tpl=snapshot_tpl, source_snapshot=source_snapshot,
-                description=description, columns=columns, formulas_arg=formulas,
-                drop_formula_cols=drop_formula_cols, get_formulas_for=self._get_formulas_for,
-                alloc_overlay_version=self._alloc_overlay_version, alloc_version=alloc_version,
-            )
-            pushed = self._push_snapshot(
-                next_snap, overlay=overlay, formulas=final_formulas, recipe_steps=recipe_steps,
-                expected_snapshot=source_snapshot, expected_generation=expected_generation,
-                cancel=cancel, formula_errors=formula_errors, stale_override=stale_override,
-                recalc_completed=bool(recalc is not None and not recalc.limit_exceeded),
-            )
-            self._last_recalc_info = (
-                (pushed.overlay_version, recalc) if recalc is not None else None
-            )
-            return pushed
+        return _lifecycle.execute_commit_with_overlay(
+            lock=self._lock, snapshot_tpl=snapshot_tpl, source_snapshot=source_snapshot,
+            description=description, columns=columns, overlay=overlay, formulas_arg=formulas,
+            drop_formula_cols=drop_formula_cols, recipe_steps=recipe_steps,
+            alloc_version=alloc_version, expected_generation=expected_generation, cancel=cancel,
+            formula_errors=formula_errors, recalc=recalc, stale_override=stale_override,
+            check_commit_locked_fn=self._check_commit_locked,
+            get_formulas_for=self._get_formulas_for,
+            alloc_overlay_version=self._alloc_overlay_version,
+            push_snapshot_locked_fn=self._push_snapshot_locked,
+            set_last_recalc_locked=self._set_last_recalc_locked,
+            gc_on_abort=self._gc_temp_store, finish_gc_unlocked_fn=self._finish_gc_unlocked,
+        )
 
     def _commit_materialized_result(
         self, snapshot: TableSnapshot,
@@ -283,20 +294,15 @@ class CsvEngine:
             formula_errors=formula_errors, recalc=recalc,
         )
 
-    def _get_overlay_for(self, snapshot: TableSnapshot) -> EditOverlay:
-        return self._overlays.get(snapshot.overlay_version, EditOverlay())
-
-    def _get_formulas_for(self, snapshot: TableSnapshot) -> dict[str, dict[int, str]]:
-        return self._formulas.get(snapshot.overlay_version, {})
-
-    def _active_row_ids_path(self, snapshot: TableSnapshot) -> Path | None:
-        return _arrow_utils.active_row_ids_path(snapshot)
-
+    def _get_overlay_for(self, s: TableSnapshot) -> EditOverlay:
+        return self._overlays.get(s.overlay_version, EditOverlay())
+    def _get_formulas_for(self, s: TableSnapshot) -> dict[str, dict[int, str]]:
+        return self._formulas.get(s.overlay_version, {})
+    def _active_row_ids_path(self, s: TableSnapshot) -> Path | None:
+        return _arrow_utils.active_row_ids_path(s)
     def _resolve_visual_rows(self, s: TableSnapshot, visual_rows: Sequence[int]) -> list[int]:
         return _arrow_utils.resolve_visual_rows(s, visual_rows, self._temp_store)
-
     def __enter__(self) -> CsvEngine: return self
-
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None: self.close()
 
     # --- Lifecycle & CSV I/O (Phase 1 & Phase 2) ---
@@ -320,6 +326,7 @@ class CsvEngine:
             get_state_locked=lambda: (self._closing, self._import_seq),
             bump_import_seq_locked=self._bump_import_seq_locked,
             reset_doc_locked=self._reset_document_state_locked,
+            post_commit_gc_unlocked=self._gc_temp_store,
         )
 
     def load_csv(
@@ -337,12 +344,10 @@ class CsvEngine:
     def last_import_diagnostics(self) -> eng_types.ImportDiagnostics:
         with self._lock:
             return self._last_import_diagnostics
-
     @property
     def last_import_config(self) -> CsvImportConfig | None:
         with self._lock:
             return self._last_import_config
-
     @property
     def last_repair_summary(self) -> jagged_repair.JaggedRepairSummary | None:
         with self._lock:
@@ -368,9 +373,12 @@ class CsvEngine:
             if self._closing:
                 raise RuntimeError("CsvEngine is closing.")
             self._import_seq += 1
-            return self._reset_document_state_locked(
+            out = self._reset_document_state_locked(
                 snapshot, EditOverlay(), t("engine.recipe.untitled"), {}
             )
+            gc_plan = self._prepare_gc_locked()
+        self._finish_gc_unlocked(*gc_plan)
+        return out
 
     def export_csv(
         self, cfg: CsvExportConfig, only_visible: bool = False,
@@ -383,9 +391,10 @@ class CsvEngine:
                 temp_store=self._temp_store, lock=self._lock,
                 stale_by_snap=self._stale_formulas_by_snap, cancel=cancel, progress=progress,
                 expected_fingerprint=expected_fingerprint,
+                get_doc_gen_locked=lambda: self._doc_generation,
+                is_closing_locked=lambda: self._closing,
+                set_recipe_export_cfg_locked=lambda c: setattr(self, "_recipe_export_config", c),
             )
-        with self._lock:
-            self._recipe_export_config = _columns.serialize_export_config(cfg, only_visible)
 
     def close(self, *, timeout: float = 5.0) -> None:
         with self._lock:
@@ -491,6 +500,7 @@ class CsvEngine:
                 stale_by_snap=self._stale_formulas_by_snap, formula_errors=self._formula_errors,
                 set_last_recalc_locked=self._set_last_recalc_locked,
                 commit_with_overlay=self._commit_with_overlay, cancel=cancel, progress=progress,
+                is_version_shared_locked=self._is_version_shared_locked,
             )
 
     def get_cell_formula(self, visual_row: int, col_id: str) -> str | None:
@@ -504,22 +514,21 @@ class CsvEngine:
             return None if p is None else _lifecycle.resolve_cell_formula_error(
                 p[0], p[1], p[2], self._temp_store, self._lock,
                 self._formulas, self._formula_errors, visual_row, col_id,
+                get_doc_generation_locked=lambda: self._doc_generation,
+                is_version_shared_locked=self._is_version_shared_locked,
             )
 
     def can_undo(self) -> bool:
         with self._lock:
             return bool(self._undo_stack)
-
     def can_redo(self) -> bool:
         with self._lock:
             return bool(self._redo_stack)
-
     @property
     def undo_description(self) -> str | None:
         with self._lock:
             cur = self._current_snapshot
             return cur.description or None if self._undo_stack and cur is not None else None
-
     @property
     def redo_description(self) -> str | None:
         with self._lock:
@@ -529,7 +538,8 @@ class CsvEngine:
         with self._lock:
             self._undo_stack.clear()
             self._redo_stack.clear()
-            return self._gc_temp_store()
+            gc_plan = self._prepare_gc_locked()
+        return self._finish_gc_unlocked(*gc_plan)
 
     def _step_history(
         self, src: list[TableSnapshot], dst: list[TableSnapshot], msg: str
@@ -543,7 +553,6 @@ class CsvEngine:
 
     def undo(self) -> TableSnapshot:
         return self._step_history(self._undo_stack, self._redo_stack, "Nothing to undo.")
-
     def redo(self) -> TableSnapshot:
         return self._step_history(self._redo_stack, self._undo_stack, "Nothing to redo.")
 
@@ -707,9 +716,10 @@ class CsvEngine:
         progress: ProgressCallback = noop_progress,
     ) -> TableSnapshot:
         return self._run_fill_overlay_edit(
-            lambda snap, ov, cur_f, _e, _r: _autofill.fill_right_columns_op(
+            lambda snap, ov, cur_f, err_out, recalc_flag: _autofill.fill_right_columns_op(
                 snap, src_col_id, dst_col_ids, row_slice, ov, cur_f, self._temp_store,
                 col_deltas=col_deltas, cancel=cancel, progress=progress,
+                formula_errors_out=err_out, recalc_out=recalc_flag,
             ), t("engine.csv_engine.fill_right_desc"), cancel=cancel,
         )
 
@@ -718,18 +728,22 @@ class CsvEngine:
     def _commit_meta_op(
         self, op_fn: Callable[[TableSnapshot], tuple[TableSnapshot, Any] | None]
     ) -> TableSnapshot:
-        with self._lock:
+        def _locked() -> tuple[TableSnapshot, tuple[set[Path], int] | None]:
             res = op_fn(self.current_snapshot)
             if res is None:
-                return self.current_snapshot
+                return self.current_snapshot, None
             steps = res[1] if isinstance(res[1], list) else [res[1]]
-            return self._push_snapshot(res[0], recipe_steps=steps)
+            return self._push_snapshot_locked(res[0], recipe_steps=steps)
+        return self._run_commit(_locked)
 
     def rename_column(self, col_id: str, new_name: str) -> TableSnapshot:
         return self._commit_meta_op(lambda s: _columns.rename_column_op(s, col_id, new_name))
-
     def rename_columns(self, renames: Mapping[str, str]) -> TableSnapshot:
         return self._commit_meta_op(lambda s: _columns.rename_columns_op(s, renames))
+    def insert_column(self, at_idx: int, name: str) -> TableSnapshot:
+        return self._commit_meta_op(lambda s: _columns.insert_column_op(s, at_idx, name))
+    def reorder_columns(self, col_ids: list[str]) -> TableSnapshot:
+        return self._commit_meta_op(lambda s: _columns.reorder_columns_op(s, col_ids))
 
     def promote_row_to_header(
         self, visual_row: int, *, delete_above: bool = False,
@@ -750,9 +764,6 @@ class CsvEngine:
                 new_snap, source_snapshot=snap, overlay=new_ov, recipe_steps=[step]
             )
 
-    def insert_column(self, at_idx: int, name: str) -> TableSnapshot:
-        return self._commit_meta_op(lambda s: _columns.insert_column_op(s, at_idx, name))
-
     def delete_columns(self, col_ids: list[str]) -> TableSnapshot:
         with self._staging_op(), self._pin_snapshot_with_formulas() as (snap, cur_ov, cur_f):
             res = _columns.delete_columns_op(snap, col_ids, cur_ov, cur_f, self._temp_store)
@@ -761,28 +772,23 @@ class CsvEngine:
                 recipe_steps=[res[3]], alloc_version=res[4],
             )
 
-    def reorder_columns(self, col_ids: list[str]) -> TableSnapshot:
-        return self._commit_meta_op(lambda s: _columns.reorder_columns_op(s, col_ids))
-
     def duplicate_column(
         self, col_id: str, target_idx: int | None = None, new_name: str | None = None
     ) -> TableSnapshot:
-        with self._lock:
-            snap = self.current_snapshot
-            new_snap, new_ov, new_f, step = _columns.duplicate_column_op(
-                snap, col_id, self._get_overlay_for(snap), self._get_formulas_for(snap),
+        def _locked() -> tuple[TableSnapshot, tuple[set[Path], int] | None]:
+            s = self.current_snapshot
+            ns, ov, f, step = _columns.duplicate_column_op(
+                s, col_id, self._get_overlay_for(s), self._get_formulas_for(s),
                 self._alloc_overlay_version, target_idx=target_idx, new_name=new_name,
             )
-            return self._push_snapshot(
-                new_snap, overlay=new_ov, formulas=new_f, recipe_steps=[step]
-            )
+            return self._push_snapshot_locked(ns, overlay=ov, formulas=f, recipe_steps=[step])
+        return self._run_commit(_locked)
 
     # --- Filtering, Multi-Column Sorting, Search/Replace & Stats (Phase 4) ---
 
     @staticmethod
     def validate_regex_pattern(pattern: str, case_sensitive: bool = False) -> str | None:
         return operations.validate_regex_pattern(pattern, case_sensitive=case_sensitive)
-
     @staticmethod
     def get_regex_fallback_warning(pattern: str, case_sensitive: bool = False) -> str | None:
         return operations.get_regex_fallback_warning(pattern, case_sensitive=case_sensitive)
@@ -953,10 +959,12 @@ class CsvEngine:
     def preview_expression(
         self, expr_text: str, mode: eng_types.ExpressionMode,
         source_col_id: str | None = None, sample_rows: int = 20,
+        cancel: eng_types.CancelToken | None = None,
     ) -> list[tuple[Any, Any]]:
         with self._pin_snapshot() as (snap, ov):
             return formulas.preview_expression_op(
-                snap, expr_text, mode, source_col_id, sample_rows, ov, self._temp_store
+                snap, expr_text, mode, source_col_id, sample_rows, ov, self._temp_store,
+                cancel=cancel,
             )
 
     def apply_expression_column(
@@ -1033,11 +1041,9 @@ class CsvEngine:
                 new_snap, source_snapshot=snap, overlay=new_ov,
                 drop_formula_cols=drop_cols, recipe_steps=[step_fn(snap)], cancel=cancel,
             )
-
     def _pin_read(self, fn: Callable[[TableSnapshot, EditOverlay], Any]) -> Any:
         with self._pin_snapshot() as (snap, ov):
             return fn(snap, ov)
-
     def preview_date_conversion(
         self, config: eng_types.DateConversionConfig, max_samples: int = 20,
         *, samples_cache: dict[str, list[Any]] | None = None,
@@ -1045,7 +1051,6 @@ class CsvEngine:
         return self._pin_read(lambda s, ov: dates.preview_date_conversion_from_snapshot(
             s, self._temp_store, ov, config, max_samples, samples_cache=samples_cache
         ))
-
     def convert_date_format(
         self, config: eng_types.DateConversionConfig,
         progress_cb: ProgressCallback | None = None, cancel_token: CancelToken | None = None,
@@ -1057,7 +1062,6 @@ class CsvEngine:
             ), lambda s: _columns.build_date_conversion_recipe_step(s, config),
             config.col_ids if config.in_place else None, cancel_token,
         )
-
     def preview_column_type_conversion(
         self, config: eng_types.ColumnTypeConversionConfig, max_samples: int = 20,
         *, samples_cache: dict[str, list[Any]] | None = None,
@@ -1065,7 +1069,6 @@ class CsvEngine:
         return self._pin_read(lambda s, ov: numbers.preview_column_type_conversion_from_snapshot(
             s, self._temp_store, ov, config, max_samples, samples_cache=samples_cache
         ))
-
     def convert_column_type(
         self, config: eng_types.ColumnTypeConversionConfig,
         progress_cb: ProgressCallback | None = None, cancel_token: CancelToken | None = None,
@@ -1090,7 +1093,6 @@ class CsvEngine:
 
     def get_memory_status(self) -> eng_types.MemoryStatus:
         return self._temp_store.get_memory_status()
-
     def set_memory_mode(
         self, mode: eng_types.MemoryMode, custom_budget_mb: int | None = None
     ) -> eng_types.MemoryStatus:
@@ -1103,11 +1105,12 @@ class CsvEngine:
     ) -> tuple[Any, ...]:
         with self._staging_op(), self._pin_snapshot_with_formulas() as (snap, ov, cur_f):
             res = op_fn(snap, ov, cur_f)
-            return (snap, *empty_tail) if res is None else (
+            if res is None:
+                return (snap, *empty_tail)
+            return (
                 self._commit_with_overlay(
                     res[0], source_snapshot=snap, overlay=res[1], formulas=res[2], cancel=cancel
-                ),
-                *res[3:],
+                ), *res[3:],
             )
 
     def collapse_cells_and_shift_left(
@@ -1118,8 +1121,8 @@ class CsvEngine:
         cancel: CancelToken | None = None, progress: ProgressCallback = noop_progress,
     ) -> tuple[TableSnapshot, int, int]:
         out = self._run_jagged_op(
-            lambda snap, ov, cur_f: jagged_repair.collapse_cells_and_shift_left_op(
-                snap, ov, cur_f, self._temp_store, mode=mode, start_col_idx=start_col_idx,
+            lambda s, ov, cf: jagged_repair.collapse_cells_and_shift_left_op(
+                s, ov, cf, self._temp_store, mode=mode, start_col_idx=start_col_idx,
                 end_col_idx=end_col_idx, target_col_count=target_col_count, scope=scope,
                 row_ranges=row_ranges, joiner=joiner,
                 drop_empty_overhang_cols=drop_empty_overhang_cols, cancel=cancel, progress=progress,
@@ -1130,20 +1133,16 @@ class CsvEngine:
     def preview_merge_next_unfiltered_row(
         self, visual_row: int, col_idx: int
     ) -> jagged_repair.MergeRowPreview:
-        return self._pin_read(
-            lambda s, ov: jagged_repair.inspect_merge_next_unfiltered_row(
-                s, visual_row, col_idx, ov, self._temp_store
-            )
-        )
+        return self._pin_read(lambda s, ov: jagged_repair.inspect_merge_next_unfiltered_row(
+            s, visual_row, col_idx, ov, self._temp_store
+        ))
 
     def merge_next_unfiltered_row(
         self, visual_row: int, col_idx: int, *, allow_overwrite: bool = False,
         cancel: CancelToken | None = None, progress: ProgressCallback = noop_progress,
     ) -> tuple[TableSnapshot, jagged_repair.MergeRowPreview | None]:
-        out = self._run_jagged_op(
-            lambda snap, ov, cur_f: jagged_repair.merge_next_unfiltered_row_op(
-                snap, visual_row, col_idx, ov, cur_f, self._temp_store,
-                allow_overwrite=allow_overwrite, cancel=cancel, progress=progress,
-            ), (None,), cancel,
-        )
+        out = self._run_jagged_op(lambda s, ov, cf: jagged_repair.merge_next_unfiltered_row_op(
+            s, visual_row, col_idx, ov, cf, self._temp_store,
+            allow_overwrite=allow_overwrite, cancel=cancel, progress=progress,
+        ), (None,), cancel)
         return out[0], out[1]

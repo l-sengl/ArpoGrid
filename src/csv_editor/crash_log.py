@@ -11,6 +11,7 @@ import datetime
 import faulthandler
 import os
 import sys
+import threading
 import traceback
 from collections.abc import Callable
 from pathlib import Path
@@ -21,7 +22,9 @@ from csv_editor import __version__
 MAX_CRASH_LOG_BYTES: int = 1_048_576  # 1 MiB per log file
 MAX_CRASH_LOG_BACKUPS: int = 3
 
+_CRASH_LOG_LOCK = threading.RLock()
 _FAULT_LOG_HANDLE: TextIO | None = None
+_FAULT_LOG_PATH: Path | None = None
 
 
 def get_crash_log_path() -> Path:
@@ -71,35 +74,79 @@ def rotate_crash_log(
 ) -> bool:
     """Rotate `path` when its size reaches or exceeds `max_bytes`.
 
+    Temporarily disables and closes `_FAULT_LOG_HANDLE` when rotating the active
+    faulthandler target (preventing Windows `WinError 32` and POSIX writes into
+    the rotated `.1` inode), then re-opens it on the fresh log path.
     Returns True when a rotation was performed, False otherwise. Never raises on I/O errors.
     """
+    global _FAULT_LOG_HANDLE, _FAULT_LOG_PATH
     if max_bytes <= 0:
         return False
+    reopen_fault_handle = False
     try:
-        if not path.is_file():
-            return False
-        if path.stat().st_size < max_bytes:
-            return False
-        if max_backups <= 0:
-            path.unlink(missing_ok=True)
+        with _CRASH_LOG_LOCK:
+            if not path.is_file():
+                return False
+            if path.stat().st_size < max_bytes:
+                return False
+            # Release active faulthandler file handle on the same path before unlinking/replacing
+            if (
+                _FAULT_LOG_HANDLE is not None
+                and not _FAULT_LOG_HANDLE.closed
+                and _FAULT_LOG_PATH is not None
+            ):
+                try:
+                    same_target = _FAULT_LOG_PATH.resolve() == path.resolve()
+                except OSError:
+                    same_target = _FAULT_LOG_PATH == path
+                if same_target:
+                    reopen_fault_handle = True
+                    try:
+                        faulthandler.disable()
+                    except (RuntimeError, ValueError):
+                        pass
+                    try:
+                        _FAULT_LOG_HANDLE.close()
+                    except OSError:
+                        pass
+                    _FAULT_LOG_HANDLE = None
+                    _FAULT_LOG_PATH = None
+
+            if max_backups <= 0:
+                path.unlink(missing_ok=True)
+                return True
+
+            oldest = path.with_name(f"{path.name}.{max_backups}")
+            try:
+                oldest.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+            for idx in range(max_backups - 1, 0, -1):
+                src = path.with_name(f"{path.name}.{idx}")
+                dst = path.with_name(f"{path.name}.{idx + 1}")
+                if src.exists():
+                    os.replace(src, dst)
+
+            os.replace(path, path.with_name(f"{path.name}.1"))
             return True
-
-        oldest = path.with_name(f"{path.name}.{max_backups}")
-        try:
-            oldest.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-        for idx in range(max_backups - 1, 0, -1):
-            src = path.with_name(f"{path.name}.{idx}")
-            dst = path.with_name(f"{path.name}.{idx + 1}")
-            if src.exists():
-                os.replace(src, dst)
-
-        os.replace(path, path.with_name(f"{path.name}.1"))
-        return True
     except OSError:
         return False
+    finally:
+        if reopen_fault_handle:
+            with _CRASH_LOG_LOCK:
+                try:
+                    _FAULT_LOG_HANDLE = _open_private_append(path)
+                    _FAULT_LOG_PATH = path
+                    faulthandler.enable(file=_FAULT_LOG_HANDLE, all_threads=True)
+                except (OSError, RuntimeError, ValueError):
+                    if _FAULT_LOG_HANDLE is not None:
+                        try:
+                            _FAULT_LOG_HANDLE.close()
+                        except OSError:
+                            pass
+                    _FAULT_LOG_HANDLE = None
+                    _FAULT_LOG_PATH = None
 
 
 def write_crash_entry(
@@ -136,19 +183,36 @@ def write_crash_entry(
 
 def enable_fault_handler(log_path: Path | None = None) -> None:
     """Enable Python's `faulthandler` into the crash log without raising on I/O errors."""
-    global _FAULT_LOG_HANDLE
+    global _FAULT_LOG_HANDLE, _FAULT_LOG_PATH
     resolved = log_path if log_path is not None else get_crash_log_path()
-    try:
-        rotate_crash_log(resolved)
-        if _FAULT_LOG_HANDLE is not None and not _FAULT_LOG_HANDLE.closed:
+    with _CRASH_LOG_LOCK:
+        try:
+            rotate_crash_log(resolved)
+            if _FAULT_LOG_HANDLE is not None and not _FAULT_LOG_HANDLE.closed:
+                try:
+                    faulthandler.disable()
+                except (RuntimeError, ValueError):
+                    pass
+                try:
+                    _FAULT_LOG_HANDLE.close()
+                except OSError:
+                    pass
+                _FAULT_LOG_HANDLE = None
+                _FAULT_LOG_PATH = None
+            fh = _open_private_append(resolved)
             try:
-                _FAULT_LOG_HANDLE.close()
-            except OSError:
-                pass
-        _FAULT_LOG_HANDLE = _open_private_append(resolved)
-        faulthandler.enable(file=_FAULT_LOG_HANDLE, all_threads=True)
-    except (OSError, RuntimeError, ValueError):
-        pass
+                faulthandler.enable(file=fh, all_threads=True)
+            except (OSError, RuntimeError, ValueError):
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+                raise
+            _FAULT_LOG_HANDLE = fh
+            _FAULT_LOG_PATH = resolved
+        except (OSError, RuntimeError, ValueError):
+            _FAULT_LOG_HANDLE = None
+            _FAULT_LOG_PATH = None
 
 
 def install_crash_hook(

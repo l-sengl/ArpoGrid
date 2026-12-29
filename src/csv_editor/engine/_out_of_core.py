@@ -32,7 +32,7 @@ from csv_editor.engine._arrow_utils import (
     write_view_row_id_chunks_with_base_idx,
 )
 from csv_editor.engine.dates import build_parse_datetime_expr, detect_date_sort_mode
-from csv_editor.engine.numbers import build_parse_float_expr
+from csv_editor.engine.numbers import build_parse_float_expr, build_parse_int_expr
 from csv_editor.engine.overlay import EditOverlay
 from csv_editor.engine.temp_store import ManagedIpcWriter, TempStore
 from csv_editor.engine.types import (
@@ -242,13 +242,20 @@ class _KeyIpcSpillWriter:
     def write_frame(self, df: pl.DataFrame, cancel: CancelToken | None = None) -> None:
         if df.height == 0:
             return
-        # Check if any column requires widening to String compared to current spill schema
+        # Check if any column requires widening compared to current spill schema.
+        # All-null (`pl.Null`) batches keep the existing target dtype instead of widening to String.
         widened: dict[str, pl.DataType] | None = None
         for col_name, target_dt in self._schema.items():
             if col_name in ("__row_id__", "__base_row_idx__"):
                 continue
             cur_dt = df.schema[col_name]
-            if cur_dt != target_dt and target_dt != pl.String:
+            if cur_dt == pl.Null:
+                continue
+            if target_dt == pl.Null:
+                if widened is None:
+                    widened = dict(self._schema)
+                widened[col_name] = cur_dt
+            elif cur_dt != target_dt and target_dt != pl.String:
                 if widened is None:
                     widened = dict(self._schema)
                 widened[col_name] = pl.String()
@@ -323,7 +330,14 @@ def _build_sort_expressions(
             if col_dtype in (pl.Int64, pl.Float64):
                 sort_exprs.append(pl.col(spec.col_id))
             else:
-                sort_exprs.append(build_parse_float_expr(pl.col(spec.col_id)))
+                sort_exprs.append(
+                    build_parse_float_expr(pl.col(spec.col_id), allow_large_int_as_float=True)
+                )
+                if orig_dtype == pl.Int64:
+                    # Exact Int64 tie-breaker preserves > 2^53 order on widened Int64 columns.
+                    sort_exprs.append(build_parse_int_expr(pl.col(spec.col_id)))
+                    descending_flags.append(spec.descending)
+                    nulls_last_flags.append(spec.nulls_last)
         elif col_dtype == pl.String:
             date_sort_mode = detect_date_sort_mode(date_samples.get(spec.col_id, []))
             if date_sort_mode is not None:
@@ -332,7 +346,7 @@ def _build_sort_expressions(
                 )
             else:
                 sort_exprs.append(
-                    pl.when(pl.col(spec.col_id) == "")
+                    pl.when(pl.col(spec.col_id).str.strip_chars() == "")
                     .then(None)
                     .otherwise(pl.col(spec.col_id))
                 )
@@ -766,10 +780,11 @@ def sort_key_batches_hybrid(
     # State for bounded-RAM TempStore Run-Merge mode
     run_paths: list[Path] = []
     run_pa_schema: pa.Schema | None = None
-    run_key_names: list[str] = [f"__k{i}__" for i in range(len(sorts))]
+    run_key_names: list[str] = []
     run_sort_exprs: list[pl.Expr] = []
     run_desc_flags: list[bool] = []
     run_nl_flags: list[bool] = []
+    unresolved_date_cids: set[str] = set()
     eff_threshold = spill_threshold if spill_threshold > 0 else ECO_RUN_MERGE_TARGET_BYTES
     run_target_bytes = max(1, min(ECO_RUN_MERGE_TARGET_BYTES, eff_threshold))
 
@@ -780,10 +795,60 @@ def sort_key_batches_hybrid(
             return False
         return True
 
+    def _retype_earlier_runs_for_schema(target_schema: pa.Schema) -> None:
+        """Retype earlier all-null runs when a late date sample switches a key column to Int64."""
+        for r_idx, old_rp in enumerate(list(run_paths)):
+            reader = temp_store.open_reader(old_rp)
+            if reader.schema == target_schema:
+                continue
+            new_rp = temp_store.next_path(prefix="sort_run", suffix=".arrow")
+            writer: ManagedIpcWriter | None = None
+            try:
+                writer = temp_store.create_writer(new_rp, target_schema, force_disk=True)
+                for b_idx in range(reader.num_record_batches):
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    rb = reader.get_batch(b_idx)
+                    out_cols: list[pa.Array] = []
+                    for f_idx, target_field in enumerate(target_schema):
+                        src_col = rb.column(f_idx)
+                        if src_col.type == target_field.type:
+                            out_cols.append(src_col)
+                        elif src_col.null_count == len(src_col):
+                            out_cols.append(pa.nulls(len(src_col), type=target_field.type))
+                        else:
+                            out_cols.append(src_col.cast(target_field.type, safe=False))
+                    writer.write_batch(pa.RecordBatch.from_arrays(out_cols, schema=target_schema))
+                writer.close()
+                writer = None
+            except BaseException:
+                if writer is not None:
+                    writer.abort()
+                else:
+                    _safe_remove_temp_file(temp_store, new_rp)
+                raise
+            run_paths[r_idx] = new_rp
+            _safe_remove_temp_file(temp_store, old_rp)
+
+    def _refresh_run_sort_exprs_if_needed() -> None:
+        nonlocal run_sort_exprs, run_desc_flags, run_nl_flags, run_key_names
+        if not unresolved_date_cids:
+            return
+        newly_resolved = [cid for cid in unresolved_date_cids if date_samples.get(cid)]
+        if not newly_resolved:
+            return
+        for cid in newly_resolved:
+            unresolved_date_cids.discard(cid)
+        run_sort_exprs, run_desc_flags, run_nl_flags = _build_sort_expressions(
+            sorts, col_map, unified_schema, date_samples
+        )
+        run_key_names = [f"__k{i}__" for i in range(len(run_sort_exprs))]
+
     def _flush_current_run() -> None:
         nonlocal ram_bytes, run_pa_schema
         if not ram_frames:
             return
+        _refresh_run_sort_exprs_if_needed()
         run_df = _prepare_run_frame(
             ram_frames,
             ram_seq_offsets,
@@ -796,6 +861,10 @@ def sort_key_batches_hybrid(
         ram_frames.clear()
         ram_seq_offsets.clear()
         ram_bytes = 0
+        new_schema = run_df.to_arrow().schema
+        if run_pa_schema is not None and new_schema != run_pa_schema:
+            _retype_earlier_runs_for_schema(new_schema)
+            run_pa_schema = new_schema
         rp, run_pa_schema = _write_sorted_run_to_disk(run_df, temp_store, run_pa_schema)
         del run_df
         pa.default_memory_pool().release_unused()
@@ -818,9 +887,13 @@ def sort_key_batches_hybrid(
                     temp_store.evict_read_cache()
                     if _can_use_run_merge():
                         spill_mode = "run_merge"
+                        unresolved_date_cids.update(
+                            cid for cid in string_sort_col_ids if not date_samples.get(cid)
+                        )
                         run_sort_exprs, run_desc_flags, run_nl_flags = _build_sort_expressions(
                             sorts, col_map, unified_schema, date_samples
                         )
+                        run_key_names = [f"__k{i}__" for i in range(len(run_sort_exprs))]
                         if ram_frames:
                             _flush_current_run()
                         ram_frames.append(key_df)
@@ -939,7 +1012,7 @@ def sort_key_batches_hybrid(
     lf: pl.LazyFrame | None = None
     query: pl.LazyFrame | None = None
     try:
-        with temp_store.pin_paths(keys_path):
+        with temp_store.pin_paths(keys_path), temp_store.polars_ooc_query():
             sort_exprs, desc_flags, nl_flags = _build_sort_expressions(
                 sorts, col_map, final_schema, date_samples
             )
@@ -1494,7 +1567,7 @@ def deduplicate_key_batches_hybrid(
     lf: pl.LazyFrame | None = None
     query: pl.LazyFrame | None = None
     try:
-        with temp_store.pin_paths(keys_path):
+        with temp_store.pin_paths(keys_path), temp_store.polars_ooc_query():
             lf = scan_ipc_no_mmap(keys_path)
             query = lf.unique(
                 subset=list(target_ids),
@@ -1744,7 +1817,7 @@ def filter_unique_key_batches_hybrid(
     dup_lf: pl.LazyFrame | None = None
     join_lf: pl.LazyFrame | None = None
     try:
-        with temp_store.pin_paths(keys_path):
+        with temp_store.pin_paths(keys_path), temp_store.polars_ooc_query():
             dup_lf = (
                 scan_ipc_no_mmap(keys_path)
                 .select("__key__")

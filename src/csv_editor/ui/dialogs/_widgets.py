@@ -7,11 +7,31 @@ eager `combo.view()` instantiation across wide tables (40-200+ columns).
 
 from __future__ import annotations
 
+import codecs
+
 from PySide6.QtCore import QSize
 from PySide6.QtWidgets import QComboBox, QWidget
 
 from csv_editor.engine.types import ConcreteLineTerminator
 from csv_editor.i18n import t
+
+
+def is_valid_text_encoding(encoding: str) -> bool:
+    """Return True iff `encoding` resolves to a valid Python text codec (rejecting hex/base64)."""
+    name = encoding.strip()
+    if not name:
+        return False
+    try:
+        info = codecs.lookup(name)
+    except LookupError:
+        return False
+    if not bool(getattr(info, "_is_text_encoding", True)):
+        return False
+    try:
+        "".encode(name)
+    except (LookupError, TypeError, ValueError):
+        return False
+    return True
 
 EXPORT_ENCODINGS: tuple[str, ...] = (
     "utf-8",
