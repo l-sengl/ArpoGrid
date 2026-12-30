@@ -69,9 +69,11 @@ def test_page_cache_horizontal_projection_and_merge(qtbot, tmp_path: Path) -> No
         requested_col_counts: list[int] = []
         orig_fetch = engine.fetch_page_with_formulas
 
-        def _spy_fetch(start_row: int, count: int, col_ids: list[str] | None = None):
+        def _spy_fetch(
+            start_row: int, count: int, col_ids: list[str] | None = None, **kwargs: object
+        ):
             requested_col_counts.append(len(col_ids) if col_ids is not None else len(snap.columns))
-            return orig_fetch(start_row, count, col_ids=col_ids)
+            return orig_fetch(start_row, count, col_ids=col_ids, **kwargs)
 
         with patch.object(engine, "fetch_page_with_formulas", side_effect=_spy_fetch):
             # Set horizontal viewport window to columns 0..5 with 2 frozen columns

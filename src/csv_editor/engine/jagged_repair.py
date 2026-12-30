@@ -12,6 +12,8 @@ Provides:
 
 from __future__ import annotations
 
+import csv
+import io
 import re
 from collections import deque
 from collections.abc import Iterator, Mapping, Sequence
@@ -79,6 +81,7 @@ from csv_editor.engine.types import (
     CsvImportConfig,
     ImportDiagnostics,
     ProgressCallback,
+    RowMemoryLimitError,
     TableSnapshot,
     noop_progress,
 )
@@ -1942,6 +1945,128 @@ def _stream_solve_rows(
             yield ("unresolved", "too_short_unmatched", line_no, row0, item_short2, 1)
 
 
+_BOUNDED_HEADER_LINE_CAP_CHARS: int = 262_144
+_BOUNDED_HEADER_CELL_CAP_CHARS: int = 4_096
+
+
+def _read_csv_preview_headers_bounded_fallback(
+    import_cfg: CsvImportConfig,
+    *,
+    expected_col_count: int | None = None,
+    cancel: CancelToken | None = None,
+) -> tuple[str, ...]:
+    """Bounded O(1)-RAM header probe (`quote_char=None`) when normal header read overflows."""
+    if cancel is not None:
+        cancel.raise_if_cancelled()
+    file_path = Path(import_cfg.path)
+    norm_enc = import_cfg.encoding.strip().lower().replace("_", "-")
+    strip_bom = norm_enc in {
+        "utf-8",
+        "utf8",
+        "utf-8-sig",
+        "utf8-sig",
+        "utf-16-le",
+        "utf-16-be",
+        "utf-32-le",
+        "utf-32-be",
+    }
+    col_prefix = t("common.column_prefix")
+    line_term = import_cfg.line_terminator
+    target_line_idx = max(0, int(import_cfg.skip_rows))
+
+    with open(file_path, "rb") as raw_fh:
+        text_stream = io.TextIOWrapper(
+            raw_fh,
+            encoding=import_cfg.encoding,
+            errors="replace",
+            newline="",
+        )
+        try:
+            if line_term == "\r":
+                # Read bounded prefix and split on CR
+                buf = ""
+                first_chunk = True
+                lines: list[str] = []
+                while len(lines) <= target_line_idx:
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    chunk = text_stream.read(65_536)
+                    if not chunk:
+                        break
+                    if first_chunk:
+                        first_chunk = False
+                        if strip_bom and chunk.startswith("\ufeff"):
+                            chunk = chunk[1:]
+                    chunk = chunk.replace("\x00", "\ufffd")
+                    buf += chunk
+                    if "\r" in buf:
+                        parts = buf.split("\r")
+                        lines.extend(parts[:-1])
+                        buf = parts[-1]
+                    if len(buf) >= _BOUNDED_HEADER_LINE_CAP_CHARS:
+                        lines.append(buf[:_BOUNDED_HEADER_LINE_CAP_CHARS])
+                        buf = ""
+                        if len(lines) > target_line_idx:
+                            break
+                if buf and len(lines) <= target_line_idx:
+                    lines.append(buf[:_BOUNDED_HEADER_LINE_CAP_CHARS])
+                raw_line = lines[target_line_idx] if target_line_idx < len(lines) else ""
+            else:
+                skipped = 0
+                raw_line = ""
+                first_read = True
+                while True:
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    seg = text_stream.readline(_BOUNDED_HEADER_LINE_CAP_CHARS)
+                    if not seg:
+                        break
+                    if first_read:
+                        first_read = False
+                        if strip_bom and seg.startswith("\ufeff"):
+                            seg = seg[1:]
+                    seg = seg.replace("\x00", "\ufffd")
+                    if skipped < target_line_idx:
+                        # Consume rest of overlong skipped line in bounded chunks
+                        while seg and not seg.endswith(("\n", "\r")):
+                            if cancel is not None:
+                                cancel.raise_if_cancelled()
+                            seg = text_stream.readline(_BOUNDED_HEADER_LINE_CAP_CHARS)
+                        skipped += 1
+                        continue
+                    raw_line = seg.rstrip("\r\n")
+                    break
+        finally:
+            text_stream.close()
+
+    if not raw_line:
+        if expected_col_count is not None and expected_col_count > 0:
+            return tuple(f"{col_prefix}_{i + 1}" for i in range(expected_col_count))
+        return ()
+
+    fields = raw_line.split(import_cfg.delimiter)
+    if import_cfg.has_header:
+        headers = []
+        for i, cell in enumerate(fields):
+            cleaned = cell.strip()
+            if len(cleaned) > _BOUNDED_HEADER_CELL_CAP_CHARS:
+                cleaned = cleaned[:_BOUNDED_HEADER_CELL_CAP_CHARS]
+            headers.append(cleaned if cleaned else f"{col_prefix}_{i + 1}")
+        if expected_col_count is not None and expected_col_count > 0:
+            if len(headers) > expected_col_count:
+                headers = headers[:expected_col_count]
+            while len(headers) < expected_col_count:
+                headers.append(f"{col_prefix}_{len(headers) + 1}")
+        return tuple(headers)
+
+    target_n = (
+        expected_col_count
+        if (expected_col_count is not None and expected_col_count > 0)
+        else len(fields)
+    )
+    return tuple(f"{col_prefix}_{i + 1}" for i in range(target_n))
+
+
 def read_csv_preview_headers(
     import_cfg: CsvImportConfig,
     *,
@@ -1950,11 +2075,18 @@ def read_csv_preview_headers(
 ) -> tuple[str, ...]:
     """Read only `skip_rows` + header/first row (< 1 ms) so the repair dialog opens instantly."""
     probe_cfg = JaggedRepairConfig(expected_col_count=expected_col_count)
-    with open_raw_csv_rows(import_cfg, cancel=cancel, report_progress=False) as reader:
-        headers, _next_line_no, _initial_buf = _read_header_and_initial_rows(
-            reader, import_cfg, probe_cfg
+    try:
+        with open_raw_csv_rows(import_cfg, cancel=cancel, report_progress=False) as reader:
+            headers, _next_line_no, _initial_buf = _read_header_and_initial_rows(
+                reader, import_cfg, probe_cfg
+            )
+        return tuple(headers)
+    except (RowMemoryLimitError, csv.Error):
+        return _read_csv_preview_headers_bounded_fallback(
+            import_cfg,
+            expected_col_count=expected_col_count,
+            cancel=cancel,
         )
-    return tuple(headers)
 
 
 def summarize_clean_sample_columns(

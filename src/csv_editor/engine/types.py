@@ -36,6 +36,12 @@ INSERTED_ROW_BIT: int = 1 << 31
 # High conservative threshold of line breaks in a single CSV cell before flagging a quote anomaly.
 SUSPICIOUS_MULTILINE_NEWLINE_THRESHOLD: int = 100
 
+# Phase 53c (Option A): max string characters returned per cell in viewport display previews.
+DISPLAY_TRUNCATION_CHARS: int = 4_096
+
+# Phase 53c (Option C/E): LibreOffice-aligned character threshold for oversized-cell diagnostics.
+OVERSIZED_CELL_DIAGNOSTIC_CHARS: int = 65_535
+
 ProgressCallback = Callable[[int, str], None]
 LineTerminatorOption = Literal["auto", "\r\n", "\n", "\r"]
 ConcreteLineTerminator = Literal["\r\n", "\n", "\r"]
@@ -114,6 +120,40 @@ class ConcurrentModificationError(RuntimeError):
     """Raised when a background operation attempts to commit on a stale snapshot or document."""
 
 
+class RowMemoryLimitError(MemoryError):
+    """Raised when a single streaming CSV record exceeds the safe dynamic RAM limit."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        accumulated_bytes: int = 0,
+        limit_bytes: int = 0,
+        suspected_unclosed_quote: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.accumulated_bytes = int(accumulated_bytes)
+        self.limit_bytes = int(limit_bytes)
+        self.suspected_unclosed_quote = bool(suspected_unclosed_quote)
+
+
+class InsufficientMemoryError(MemoryError):
+    """Raised by Pre-Flight RAM checks before Sort/Export when peak RAM would risk OOM."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        operation: str = "",
+        estimated_bytes: int = 0,
+        available_bytes: int = 0,
+    ) -> None:
+        super().__init__(message)
+        self.operation = operation
+        self.estimated_bytes = int(estimated_bytes)
+        self.available_bytes = int(available_bytes)
+
+
 @dataclass(slots=True)
 class CancelToken:
     """Thread-safe cooperative cancellation token checked between 65k-row batches."""
@@ -158,6 +198,8 @@ class CsvImportConfig:
     xml_record_path: str | None = None
     xml_include_attributes: bool = True
     xml_strip_namespaces: bool = True
+    # Phase 53c (Option E): opt-in cell truncation limit on import (None = 100% lossless).
+    max_cell_chars: int | None = None
 
 
 @dataclass(slots=True)
@@ -303,6 +345,15 @@ class ImportDiagnostics:
     suspicious_multiline_cell_count: int = 0
     skipped_record_count: int = 0  # Phase 36: unparsable NDJSON lines that were skipped
     formula_error_cell_count: int = 0  # Phase 39: spreadsheet error/missing formula cache cells
+    # Phase 53c (Option C/E): oversized-cell telemetry (> OVERSIZED_CELL_DIAGNOSTIC_CHARS)
+    oversized_cell_count: int = 0
+    max_cell_chars: int = 0
+    max_row_bytes: int = 0
+    truncated_cell_count: int = 0
+
+    @property
+    def has_oversized_cells(self) -> bool:
+        return self.oversized_cell_count > 0
 
     @property
     def jagged_row_count(self) -> int:

@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 
 from csv_editor.engine.csv_engine import CsvEngine
 from csv_editor.engine.types import (
+    DISPLAY_TRUNCATION_CHARS,
     PAGE_SIZE,
     CancelToken,
     OperationCancelledError,
@@ -176,6 +177,7 @@ class PreparedPagePayload:
     page_row_numbers: list[int] | None = None
     col_byte_estimates: dict[str, int] | None = None
     row_numbers_bytes: int | None = None
+    truncated_cells: frozenset[tuple[int, str]] | None = None
 
     def _as_legacy_tuple(self) -> tuple[Any, ...]:
         if self.page_row_numbers is not None:
@@ -242,13 +244,22 @@ class _PageFetchRunnable(QRunnable):
         try:
             start_row = self._page_idx * self._page_size
             col_list = list(self._col_ids) if self._col_ids is not None else None
+            truncated_set: set[tuple[int, str]] = set()
             if self._include_row_numbers:
                 page_data, page_formulas, page_row_numbers = self._engine.fetch_page_bundle(
-                    start_row, self._page_size, col_ids=col_list
+                    start_row,
+                    self._page_size,
+                    col_ids=col_list,
+                    max_display_chars=DISPLAY_TRUNCATION_CHARS,
+                    truncated_out=truncated_set,
                 )
             else:
                 page_data, page_formulas = self._engine.fetch_page_with_formulas(
-                    start_row, self._page_size, col_ids=col_list
+                    start_row,
+                    self._page_size,
+                    col_ids=col_list,
+                    max_display_chars=DISPLAY_TRUNCATION_CHARS,
+                    truncated_out=truncated_set,
                 )
                 page_row_numbers = None
             col_byte_estimates = {
@@ -265,6 +276,7 @@ class _PageFetchRunnable(QRunnable):
                 page_row_numbers=page_row_numbers,
                 col_byte_estimates=col_byte_estimates,
                 row_numbers_bytes=row_numbers_bytes,
+                truncated_cells=frozenset(truncated_set) if truncated_set else None,
             )
         except Exception as exc:  # noqa: BLE001
             self._signals.failed.emit(self._generation, self._page_idx, str(exc))
@@ -274,6 +286,49 @@ class _PageFetchRunnable(QRunnable):
         self._signals.done.emit(
             self._generation, self._page_idx, self._col_ids, self._signals
         )
+
+
+class CellValueFetchSignals(QObject):
+    """Qt signals for asynchronous single-cell full-value fetches (Editor / FormulaBar)."""
+
+    loaded = Signal(int, int, str, object)
+    failed = Signal(int, int, str, str)
+
+
+class CellValueFetchRunnable(QRunnable):
+    """Background runnable that fetches one full, untruncated cell value with CancelToken."""
+
+    def __init__(
+        self,
+        engine: CsvEngine,
+        request_seq: int,
+        visual_row: int,
+        col_id: str,
+        cancel_token: CancelToken,
+        signals: CellValueFetchSignals,
+    ) -> None:
+        super().__init__()
+        self.setAutoDelete(True)
+        self._engine = engine
+        self._request_seq = request_seq
+        self._visual_row = visual_row
+        self._col_id = col_id
+        self._cancel = cancel_token
+        self._signals = signals
+
+    def run(self) -> None:
+        if self._cancel.is_cancelled:
+            return
+        try:
+            val = self._engine.get_cell_value(self._visual_row, self._col_id)
+        except Exception as exc:  # noqa: BLE001
+            if not self._cancel.is_cancelled:
+                self._signals.failed.emit(
+                    self._request_seq, self._visual_row, self._col_id, str(exc)
+                )
+            return
+        if not self._cancel.is_cancelled:
+            self._signals.loaded.emit(self._request_seq, self._visual_row, self._col_id, val)
 
 
 def _merge_col_ids(

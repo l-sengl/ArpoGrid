@@ -837,7 +837,14 @@ def execute_export_csv(
     set_recipe_export_cfg_locked: Callable[[dict[str, Any]], None] | None = None,
 ) -> None:
     """Recalculate stale formulas (if any) and stream CSV export via `exporter`."""
+    from csv_editor.engine import _giant_cell_guards
     from csv_editor.engine import exporter as exporter_mod
+
+    # Phase 53c/53d (Option D): exact Pre-Flight RAM check summing unique IPC files
+    export_paths = [c.ipc_path for c in snapshot.columns if c.ipc_path is not None]
+    if export_paths:
+        total_batch_b = temp_store.sum_max_batch_bytes_for_paths(export_paths)
+        _giant_cell_guards.check_operation_memory_preflight("export", total_batch_b)
 
     with lock:
         stale_state = stale_by_snap.get(id(snapshot))
@@ -971,6 +978,21 @@ def execute_apply_filters_and_sort(
     visible range-aggregate formulas (e.g. `=SUM(A:A)`) are also refreshed against the new
     filtered view.
     """
+    if sorts:
+        from csv_editor.engine import _giant_cell_guards
+
+        col_by_id = {c.col_id: c for c in snap.columns}
+        sort_paths = [
+            col_by_id[sp.col_id].ipc_path
+            for sp in sorts
+            if sp.col_id in col_by_id and col_by_id[sp.col_id].ipc_path is not None
+        ]
+        if sort_paths:
+            total_sort_b = temp_store.sum_max_batch_bytes_for_paths(
+                [p for p in sort_paths if p is not None]
+            )
+            _giant_cell_guards.check_operation_memory_preflight("sort", total_sort_b)
+
     with lock:
         prev_stale = stale_by_snap.get(id(snap))
 
@@ -1078,3 +1100,64 @@ def execute_apply_filters_and_sort(
             if pushed is get_current_snapshot_locked():
                 set_last_recalc_locked((pushed.overlay_version, recalc))
     return pushed
+
+
+def execute_truncate_oversized_cells(
+    *,
+    snap: TableSnapshot,
+    ov: EditOverlay,
+    cur_f: dict[str, dict[int, str]],
+    max_chars: int,
+    temp_store: TempStore,
+    commit_with_overlay: Callable[..., TableSnapshot],
+    cancel: CancelToken | None,
+    progress: eng_types.ProgressCallback,
+) -> tuple[TableSnapshot, int]:
+    """Coordinate out-of-core oversized-cell truncation with formula recalculation."""
+    from csv_editor.engine import _giant_cell_guards
+
+    cleared_cells: dict[str, set[int]] = {}
+    new_snap, new_ov, count = _giant_cell_guards.truncate_snapshot_oversized_cells_op(
+        snap,
+        ov,
+        max_chars,
+        temp_store,
+        cancel=cancel,
+        progress=progress,
+        cleared_formula_cells_out=cleared_cells,
+    )
+    if count == 0:
+        return snap, 0
+
+    next_f = _columns.drop_cleared_formulas(cur_f, cleared_cells)
+    effective_f = next_f if next_f is not None else cur_f
+
+    final_cols = new_snap.columns
+    final_ov = new_ov
+    errs: dict[str, dict[int, str | None]] = {}
+    recalc: _formula_recalc.RecalcResult | None = None
+    if _formula_recalc.has_active_formulas(effective_f):
+        recalc, recalc_cols, recalc_ov = _formula_recalc.recalculate_formulas_op(
+            new_snap,
+            new_ov,
+            effective_f,
+            temp_store,
+            formula_errors_out=errs,
+            cancel=cancel,
+            progress=progress,
+        )
+        if recalc_cols is not None and recalc_ov is not None:
+            final_cols = recalc_cols
+            final_ov = recalc_ov
+
+    committed = commit_with_overlay(
+        new_snap,
+        source_snapshot=snap,
+        columns=final_cols,
+        overlay=final_ov,
+        formulas=effective_f,
+        formula_errors=errs or None,
+        recalc=recalc,
+        cancel=cancel,
+    )
+    return committed, count

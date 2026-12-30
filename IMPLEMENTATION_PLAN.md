@@ -3649,12 +3649,13 @@ Aufgabe – Implementiere Teilpaket 39c (UI-, Clipboard-, OOC- & CI/Packaging-H�
 
 ### Phase 53 (Speicher-Robustheit bei Riesen-Zeilen/-Zellen: Erst messen, dann entscheiden)
 
-> **Status:** `offen` *(Teilpakete: 53a `offen` · 53b `offen – wartet auf Nutzerentscheidung` · 53c `offen – Umfang erst nach 53b festgelegt`)*
+> **Status:** `abgeschlossen` *(Teilpakete: 53a `abgeschlossen` · 53b `abgeschlossen` · 53c `abgeschlossen` · 53d `abgeschlossen`)*
 > **Hintergrund:** Das RAM-Budget (`compute_cache_budget_bytes()`) ist ein **Cache-/Write-Back-Budget des `TempStore`**, keine harte Prozess-RSS-Grenze. Ist ein einzelner 65.536-Zeilen-Batch größer als das Budget, schreibt `ManagedIpcWriter.write_batch()` ihn korrekt per `_switch_to_disk_spill()` auf die Disk, und `get_columns_batch()` cached ihn nicht (`fits_budget`). Der Batch muss aber beim Parsen, Schreiben und Lesen trotzdem **vollständig (teils mehrfach) im RAM** liegen. Die UI reicht die volle Zelle über `PageCache` → `data(DisplayRole)` an Qt durch (nur der Editor ist ab `MAX_EDITOR_TEXT_LENGTH = 2_000_000` geschützt). Das tatsächliche Verhalten (Peak-RSS-Faktor, Fehlerart, UI-Blockade) ist bisher **nicht gemessen**.
 > **Relevante Dateien:**
 > * **53a (Messung):** `tools/generate_torture_csv.py` (Referenz für Generator-Stil), `tools/benchmark_suite.py` (`PeakRssSampler`), `tests/test_memory_and_scale.py` (Referenz für RSS-Messung), `src/csv_editor/engine/temp_store.py` (`compute_cache_budget_bytes` L116–156, `ManagedIpcWriter.write_batch` L559–590, `_try_reserve_writer_bytes` L1260–1278, Block-Cache in `get_columns_batch` L1649–1671), `src/csv_editor/engine/importer.py` (`csv.field_size_limit` L62, `_FAST_IMPORT_FIRST_ROW_MAX_BYTES` L671, `open_raw_csv_rows` / `import_row_iterator_to_ipc` ab L2305), `src/csv_editor/ui/table_model.py` (`data()` ab L1050), `src/csv_editor/ui/table_view.py` (L201–240), `src/csv_editor/ui/_text_safety.py`, `src/csv_editor/ui/workers.py` (Fehlerweitergabe L72, L268).
 > * **53b (Entscheidung):** nur `IMPLEMENTATION_PLAN.md` (Messergebnisse + gewählte Optionen eintragen).
-> * **53c (Umsetzung):** wird nach 53b je gewählter Option festgelegt.
+> * **53c (Umsetzung):** siehe Relevante Dateien unter Aufgabe 3 (`53c`).
+> * **53d (Post-Audit-Bugfixes):** `src/csv_editor/engine/importer.py`, `src/csv_editor/engine/sniffer.py`, `src/csv_editor/engine/_giant_cell_guards.py`, `src/csv_editor/engine/temp_store.py`, `src/csv_editor/engine/_lifecycle.py`, `src/csv_editor/engine/jagged_repair.py`, `src/csv_editor/ui/table_model.py`, `src/csv_editor/ui/table_view.py`, `src/csv_editor/ui/main_window.py`, `src/csv_editor/ui/dialogs/jagged_repair_dialog.py`, `tests/test_phase53c_giant_cell_protection.py`, `tests/test_phase53_giant_row_memory.py`.
 
 * **Aufgaben:**
   1. **53a – Test-Datei-Generator & Charakterisierungs-Messung (keine Produktivcode-Änderung):**
@@ -3676,17 +3677,135 @@ Aufgabe – Implementiere Teilpaket 39c (UI-, Clipboard-, OOC- & CI/Packaging-H�
        * **Option E – Konfigurierbares Zellgrößen-Limit (nur opt-in):** Überlange Zellen beim Import ablehnen oder (mit ausdrücklicher Nutzerbestätigung) kürzen. Bedeutet bewussten Datenverlust und ist daher niemals Default.
        * **Option F – Nur dokumentieren:** Falls 53a zeigt, dass realistische Größen (z. B. bis 100 MB pro Zelle) unkritisch sind: Grenzen in README/Hilfe dokumentieren, den 53a-Test als Regressionstest behalten und keine Codeänderung vornehmen.
      * Gewählte Optionen samt Begründung hier eintragen. Nicht gewählte Optionen als „verworfen“ oder „Backlog“ markieren.
-  3. **53c – Umsetzung der in 53b gewählten Optionen:** Relevante Dateien, Aufgaben, Akzeptanzkriterien und Ziel-Tests werden nach 53b ergänzt. Bis dahin wird **nichts** umgesetzt.
+
+     * **Messergebnisse aus 53a (Windows 11, 16,9 GB RAM, Python 3.11.9, PySide6 6.12.0, `PeakRssSampler` 25 ms):**
+
+       *Engine-Pipeline (Generator, Import, `fetch_page`, Export, Sort) – 64 MiB & 256 MiB Riesenzelle:*
+
+       | Szenario | Profil | Zellgröße | Backend (Gang 1 → effektiv) | Import Peak-RSS (Delta / Faktor) | Import-Zeit | Export Peak-RSS (Delta) | Sort Peak-RSS (Delta) | TempStore-Status | Ergebnis / Fehlertyp |
+       |---|---|---:|---|---|---:|---:|---:|---|---|
+       | Generator (streamend, 1-MiB-Chunks) | — | 64 MiB | — | 142,8 MiB (+2,1 MiB / 0,03×) | 0,21 s | — | — | — | OK (O(1) RAM) |
+       | Batch 0, Gang 1 | `eco` | 64 MiB | `pyarrow` → Fallback Gang 2 (`> 2 MiB block_size`) | 526,5 MiB (+385,7 MiB / 6,03×) | 3,04 s | 488,1 MiB (+275,9 MiB) | 520,6 MiB (+160,7 MiB) | 1 Spilled, `disk_cache` 64 MiB (`<= 128 MiB` Budget) | OK, Export byte-identisch |
+       | Batch 0, Gang 1 | `auto` | 64 MiB | `polars` | 651,4 MiB (+322,6 MiB / 5,04×) | 1,49 s | 722,4 MiB (+162,9 MiB) | 658,3 MiB (+0,0 MiB) | 0 Spilled, 1 In-Memory (`0` Disk-Writes) | OK, Export byte-identisch |
+       | Batch 0, Gang 2 (`encoding="ascii"`) | `eco` | 64 MiB | `None` (`csv.reader`) | 689,5 MiB (+385,2 MiB / 6,02×) | 3,31 s | 504,8 MiB (+134,9 MiB) | 446,8 MiB (+70,3 MiB) | 1 Spilled, `disk_cache` 64 MiB | OK, Export byte-identisch |
+       | Batch 0, Gang 2 (`encoding="ascii"`) | `auto` | 64 MiB | `None` (`csv.reader`) | 374,4 MiB (+119,9 MiB / 1,87×) | 3,49 s | 444,4 MiB (+202,0 MiB) | 444,3 MiB (+64,0 MiB) | 0 Spilled, 1 In-Memory | OK, Export byte-identisch |
+       | Oversized LRU-Bypass (`Budget 32 MiB`) | `eco` | 64 MiB | `None` (`csv.reader`) | — | — | — | — | 1 Spilled, `disk_cache_bytes=0`, `disk_reads=[1, 2, 3]` | OK (kein LRU-Caching) |
+       | Batch 0, Gang 1 | `eco` | 256 MiB | `pyarrow` → Fallback Gang 2 | 918,2 MiB (+777,8 MiB / 3,04×) | 11,42 s | 1 188,6 MiB (+1 044,6 MiB) | 1 342,7 MiB (+667,0 MiB) | 1 Spilled, `disk_cache_bytes=0`, `disk_reads` 1→2→3→4, LZ4 1,06 MiB | OK, Export byte-identisch |
+       | Batch 0, Gang 1 | `auto` | 256 MiB | `polars` | 1 713,9 MiB (+1 139,5 MiB / 4,45×) | 2,84 s | 1 713,9 MiB (+0,0 MiB) | 957,3 MiB (+0,0 MiB) | 0 Spilled, 1 In-Memory | OK, Export byte-identisch |
+       | Batch 0, Gang 2 | `eco` | 256 MiB | `None` (`csv.reader`) | 1 712,4 MiB (+1 021,0 MiB / 3,99×) | 8,04 s | 1 210,8 MiB (+1 034,3 MiB) | 1 456,5 MiB (+758,8 MiB) | 1 Spilled, `disk_cache_bytes=0`, `disk_reads` 1→2→3→4 | OK, Export byte-identisch |
+       | Batch 0, Gang 2 | `auto` | 256 MiB | `None` (`csv.reader`) | 2 222,9 MiB (+1 535,3 MiB / 6,00×) | 10,77 s | 1 213,0 MiB (+266,5 MiB) | 956,9 MiB (+0,0 MiB) | 0 Spilled, 1 In-Memory | OK, Export byte-identisch |
+       | Variante: Header-Zeile | `auto` | 64 MiB | `polars` → Fallback Gang 2 (`> 4 MiB` Header) | 686,7 MiB (+374,1 MiB / 5,85×) | 4,41 s | 750,7 MiB (+384,1 MiB / 6,00×) | — | 0 Spilled, 1 In-Memory | OK, Export byte-identisch |
+       | Variante: Batch 1+ (Zeile `65_540`) | `auto` | 64 MiB | `polars` | 633,1 MiB (+456,0 MiB / 7,13×) | 0,90 s | 697,0 MiB (+0,0 MiB) | — | 0 Spilled, 1 In-Memory | OK, Export byte-identisch |
+       | Variante: Gequotet + `\n` alle 4 KiB | `auto` | 64 MiB | `polars` | 609,6 MiB (+203,1 MiB / 3,17×) | 0,74 s | 673,5 MiB (+0,0 MiB) | — | 0 Spilled, 1 In-Memory | OK, Export byte-identisch |
+       | Variante: Breite Zeile (64 Spalten × 1 MiB) | `auto` | 64 MiB | `polars` | 457,1 MiB (+61,0 MiB / 0,95×) | 1,07 s | 458,2 MiB (+0,0 MiB) | — | 0 Spilled, 5 In-Memory (Spaltengruppen) | OK, Export byte-identisch |
+
+       *Extremfall `> 2^31` Bytes (`2_147_484_672` B = 2 048 MiB, isolierter Subprozess):*
+
+       | Szenario | Profil | Zellgröße | Subprozess Peak-RSS (Faktor) | Laufzeit | Exit-Code | Ergebnis / Fehlertyp |
+       |---|---|---:|---:|---:|---:|---|
+       | Extremfall Gang 2 (`csv.reader`) | `eco` | 2 048 MiB | **8 128,1 MiB (3,97×)** | 72,6 s | `0` | `csv.Error: field larger than field limit (2147483647)` → `TaskWorker.signals.failed` (Fehlerdialog, kein Absturz); Python `_csv` allokiert jedoch bis zu 4 B/Zeichen (`Py_UCS4`, ~8 GiB) vor Abbruch! |
+       | Extremfall Gang 1 (`auto`) | `auto` | 2 048 MiB | **8 073,8 MiB (3,94×)** | 57,8 s | `0` | Datei `> avail * 0.45` → `pyarrow` → Fallback Gang 2 → `csv.Error` (kein Rust-Abort auf 16-GB-Maschine; bei viel freiem RAM `avail >= ~4,6 GB` würde Polars gewählt) |
+
+       *UI-Main-Thread-Blockade (pytest-qt, `QT_QPA_PLATFORM=offscreen`):*
+
+       | Zellgröße | `data(DisplayRole)` | `show` / initialer Paint | `viewport().repaint()` | Formelleiste + `setCurrentIndex` | `Ctrl+C` (synchron, 1 Zelle) | Beobachtung |
+       |---:|---:|---:|---:|---:|---:|---|
+       | **0,1 MiB** | 0,02 ms | 174 ms | 135 ms | 205 ms | 5,8 ms | Schon 100 KiB drücken Repaint unter 8 FPS |
+       | **0,5 MiB** | 0,02 ms | 744 ms | 843 ms | 1 040 ms | 25,6 ms | > 1 s Freeze pro Klick |
+       | **1,0 MiB** | 0,02–0,04 ms | 1 370 ms | 1 131–1 525 ms | 2 401–2 428 ms | 46–65 ms | Deutlicher UI-Freeze (~1,5 s pro Repaint) |
+       | **2,0 MiB** | 0,02 ms | 2 521 ms | 2 322 ms | 3 115 ms | 84,7 ms | ~2,3–3,1 s Freeze pro Interaktion |
+       | **4,0 MiB** | 0,03 ms | 6 342 ms | 6 337 ms | 7 722 ms | 171,6 ms | ~6–8 s Freeze pro Repaint/Klick (`QLineEdit` auf `MAX_EDITOR_TEXT_LENGTH = 2_000_000` gekappt) |
+       | **64,0 MiB** | ~0,03 ms | **> 186 000 ms (Freeze)** | *(~1,5 s/MiB ≈ ~100 s/Frame)* | *(+ 2M-Cap + Table-Repaint)* | *(synchron ~2,7 s)* | **Unbenutzbarer UI-Totalfreeze (> 3 min)**, weil `QStyledItemDelegate` den vollen String im Main-Thread per HarfBuzz/QTextLayout shapt & elidiert! |
+
+     * **Ergänzende 53b-Messungen (Polars-OOM-Verhalten & PyArrow vs. Polars Durchsatz, Windows 11, 15,7 GiB RAM, isolierte Kindprozesse):**
+
+       *Polars vs. PyArrow bei nicht geschlossenem `"` ab Zeile 100 000 & hartem Windows-Job-Object-RAM-Limit:*
+
+       | Testfall | Datei / Szenario | OS-RAM-Cap | Exit-Code | Peak-RSS (Faktor) | Dauer | Ergebnis |
+       |---|---|---:|---|---:|---:|---|
+       | Raw `pl.scan_csv` | `256 MiB`, offenes `"` ab Z. 100k | kein Cap | `0` | **3 305 MiB (12,9×)** | 2,56 s | `ComputeError` nach 3,3-GiB-Spike |
+       | `_try_polars_fast_import` (`polars`) | `256 MiB`, offenes `"` ab Z. 100k | kein Cap | `0` | **3 313 MiB (12,9×)** | 2,06 s | Fallback `None` → Gang 2 nach 3,3-GiB-Spike |
+       | `_try_polars_fast_import` (`pyarrow`) | `256 MiB`, offenes `"` ab Z. 100k | kein Cap | `0` | **179 MiB (0,7×)** | 0,75 s | Sauberer Fallback `None` → Gang 2 (18,5× weniger RAM) |
+       | Raw `pl.scan_csv` (`POLARS_OOC_MEMORY_BUDGET_MB=64`) | `512 MiB`, offenes `"` ab Z. 100k | kein Cap | `0` | **5 601 MiB (10,9×)** | 19,43 s | `ComputeError` (OOC-Budget beim CSV-Quote-Parsen ignoriert) |
+       | `_try_polars_fast_import` (`polars`) | `512 MiB`, offenes `"` ab Z. 100k | kein Cap | `0` | **5 418 MiB (10,6×)** | 16,86 s | Fallback `None` → Gang 2 nach 5,4-GiB-Spike |
+       | Raw `pl.scan_csv` | `512 MiB`, offenes `"` ab Z. 100k | **384 MiB** | **`0xC0000409`** | **434 MiB** | 13,10 s | **Harter, nicht abfangbarer Rust-Abort** (`memory allocation of 33554432 bytes failed`) |
+
+       *Saubere Groß-CSVs – Polars Multi-Core vs. PyArrow C++ Streaming (8 Spalten, aufgewärmter OS-Cache):*
+
+       | Datei (Zeilen) | Modus | `all_as_text` | Polars Zeit (MiB/s) | PyArrow Zeit (MiB/s) | Faktor | Polars Peak-RSS | PyArrow Peak-RSS |
+       |---|---|---|---:|---:|---:|---:|---:|
+       | `182 MiB` (3M) | `auto` | `False` | **4,87 s** (37,4) | 13,14 s (13,8) | **2,70×** | 680 MiB | 530 MiB |
+       | `182 MiB` (3M) | `auto` | `True` | **7,41 s** (24,5) | 9,58 s (19,0) | **1,29×** | 711 MiB | 469 MiB |
+       | `426 MiB` (7M) | `auto` | `False` | **10,45 s** (40,8) | 33,49 s (12,7) | **3,20×** | 1 297 MiB | 1 009 MiB |
+       | `426 MiB` (7M) | `auto` | `True` | **13,97 s** (30,5) | 21,78 s (19,5) | **1,56×** | 1 417 MiB | 966 MiB |
+       | `426 MiB` (7M) | `eco` | `False` | 9,51 s (44,8) | 24,96 s (17,1) | 2,62× | 1 002 MiB | **411 MiB** |
+       | `918 MiB` (15M) | `auto` | `False` | **5,91 s** (155,4) | 45,42 s (20,2) | **7,68×** | 2 369 MiB | 1 976 MiB |
+       | `918 MiB` (15M) | `auto` | `True` | **32,42 s** (28,3) | 48,04 s (19,1) | **1,48×** | 2 793 MiB | 1 903 MiB |
+       | `918 MiB` (15M) | `eco` | `False` | 17,84 s (51,5) | 58,42 s (15,7) | 3,27× | 1 670 MiB | **401 MiB** |
+
+     * **Entscheidung des Nutzers (53b – abgeschlossen):**
+       * **Option A (`gewählt`):** Tabellen-Vorschau an der Engine/UI-Grenze auf `DISPLAY_TRUNCATION_CHARS = 4_096` Zeichen + `…` (ohne extra Async-Hinweis in der UI, wie LibreOffice Calc). Inline-Editor & Formelleiste bis `MAX_EDITOR_TEXT_LENGTH = 65_536` Zeichen (Vollwert asynchron nachladen; darüber Read-Only-Vorschau). `Ctrl+C` bei überlangen Zellen asynchron im Hintergrund mit verlustfreiem Vollwert.
+       * **Option B (`verworfen`):** Kollidiert mit festen `65_536`-Zeilen-Blöcken, höchstes Risiko/Aufwand, löst Einzelzellen `> Budget` nicht.
+       * **Option C (`gewählt`):** Diagnose-Schwelle **`OVERSIZED_CELL_DIAGNOSTIC_CHARS = 65_535` Zeichen** (LibreOffice-Calc-Grenze, deckt sich mit dem 64-KiB-Editor-Limit) + `oversized_cell_count`, `max_cell_chars`, `max_row_bytes`, `truncated_cell_count` in `ImportDiagnostics`.
+       * **Option D (`gewählt`):** Profil-bewusster Schutz ohne Polars-Geschwindigkeitsverlust:
+         1. **`eco`:** bleibt auf PyArrow (`block_size = 2 MiB`) + Gang-2-Streaming-Byte-Wächter; Datei bleibt immer öffenbar (ggf. mit Reparatur / Abschneiden).
+         2. **`auto`/`turbo`:** behält vollen Polars-Turbo (`avail * 0.45`); nur für große Dateien (`total_bytes > headroom / 12`) läuft vor Polars ein schneller 4-MiB-C-Byte-Paritäts-Vorabcheck (`bytes.count(quote_byte)` mit `< 4 MiB` RAM, 0 % Fehlalarme gegen Polars RFC-4180), der bei `odd_quote_count` oder `> 4 MiB` offenem Quote/Zeilenumbruch-freiem Block sofort auf Gang 2 umschaltet (verhindert den 10–13× Polars-Spike & `0xC0000409` Rust-Abort).
+         3. **Gang-2-Streaming-Byte-Wächter:** stoppt überlange Einzeldatensätze (`pending_record_chars > headroom / 6,5`, gedeckelt `< 1,5 GiB`) per `RowMemoryLimitError` *vor* dem 8-GiB-`Py_UCS4`-Spike.
+         4. **Sort & Export Pre-Flight (0 ms):** prüft `max_batch_bytes` aus `TempStore` gegen `headroom` (`3,5×` Sort / `4,5×` Export) und meldet sauber `InsufficientMemoryError`.
+       * **Option E (`gewählt`):** Standard-Import bleibt 100 % verlustfrei (`CsvImportConfig.max_cell_chars = None`). Bei Zellen `> 65_535` Zeichen (oder Abbruch durch `RowMemoryLimitError` / `csv.Error`) zeigt die UI eine lokalisierte Warnung mit Wahl: **Unverändert behalten** / **Reparatur öffnen** / **Auf Limit abschneiden** (`CsvEngine.truncate_oversized_cells()` mit Undo bzw. Re-Import mit `max_cell_chars`).
+       * **Option F (`verworfen`):** Nutzer wünscht aktive technische Schutzmaßnahmen.
+  3. **53c – Umsetzung der gewählten Optionen A, C, D, E:**
+     * **Relevante Dateien (53c):** `src/csv_editor/engine/types.py`, `src/csv_editor/engine/_giant_cell_guards.py` *(neu)*, `src/csv_editor/engine/temp_store.py`, `src/csv_editor/engine/importer.py`, `src/csv_editor/engine/_arrow_utils.py`, `src/csv_editor/engine/_lifecycle.py`, `src/csv_editor/engine/csv_engine.py`, `src/csv_editor/ui/_text_safety.py`, `src/csv_editor/ui/workers.py`, `src/csv_editor/ui/table_model.py`, `src/csv_editor/ui/table_view.py`, `src/csv_editor/ui/formula_bar.py`, `src/csv_editor/ui/main_window.py`, `src/csv_editor/locales/de.json`, `src/csv_editor/locales/en.json`, `tests/test_phase53_giant_row_memory.py`, `tests/test_phase53c_giant_cell_protection.py` *(neu)*.
+     * **Aufgaben (53c):**
+       1. *Engine-Verträge & Guard-Modul:* Konstanten `DISPLAY_TRUNCATION_CHARS = 4_096`, `OVERSIZED_CELL_DIAGNOSTIC_CHARS = 65_535`, Fehlerklassen `RowMemoryLimitError` & `InsufficientMemoryError`, neue optionale Felder in `CsvImportConfig` (`max_cell_chars: int | None = None`) und `ImportDiagnostics` (`oversized_cell_count`, `max_cell_chars`, `max_row_bytes`, `truncated_cell_count`) sowie fokussiertes Modul `src/csv_editor/engine/_giant_cell_guards.py` (C-Byte-Paritäts-Vorabcheck, Gang-2-Limit, Sort/Export-Pre-Flight, SIMD-Batch-Statistik & vektorisierte Bulk-Kürzung).
+       2. *`TempStore` + `importer.py` + `_lifecycle.py` + `csv_engine.py`:* `max_batch_bytes`-Tracking in `TempStore`, C-Byte-Paritäts-Vorabcheck vor Polars (`total_bytes > headroom / 12`), Gang-2-Streaming-Byte-Wächter, `ImportDiagnostics`-Erfassung & `max_cell_chars`-Opt-in in Gang 1 + Gang 2, Sort/Export-Pre-Flight, `CsvEngine.get_cell_value()`, `CsvEngine.truncate_oversized_cells()` (mit Undo) sowie optionaler Parameter `max_display_chars` + `truncated_out` in `fetch_page*`.
+       3. *UI (Option A + E) & i18n:* `MAX_EDITOR_TEXT_LENGTH = 65_536`, gekürzte `4_096`-Zeichen-Anzeige + `…` im `PageCache`/`_PageFetchRunnable` (ohne Extra-Async-Hinweis), asynchrones Vollwert-Nachladen für Formelleiste, Inline-Editor und `Ctrl+C`, Warndialog nach Import bei `oversized_cell_count > 0` bzw. Fehler-Recovery bei `RowMemoryLimitError` / `csv.Error` (*Unverändert behalten* / *Reparatur öffnen* / *Auf Limit abschneiden*), 1:1 synchronisierte Keys in `de.json` und `en.json`.
+  4. **53d – Post-Diff-Audit-Bugfix-Paket (`Status: abgeschlossen`):**
+     * **Relevante Dateien (53d):** `src/csv_editor/engine/importer.py`, `src/csv_editor/engine/sniffer.py`, `src/csv_editor/engine/_giant_cell_guards.py`, `src/csv_editor/engine/temp_store.py`, `src/csv_editor/engine/_lifecycle.py`, `src/csv_editor/engine/jagged_repair.py`, `src/csv_editor/ui/table_model.py`, `src/csv_editor/ui/table_view.py`, `src/csv_editor/ui/main_window.py`, `src/csv_editor/ui/dialogs/jagged_repair_dialog.py`, `tests/test_phase53c_giant_cell_protection.py`, `tests/test_phase53_giant_row_memory.py`.
+     * **Aufgaben (53d):**
+       1. *Critical – Stiller Datenverlust bei `"="`-Textzellen `> 4.096` Zeichen:* In `VirtualCsvTableModel` eine explizite `has_formula_at(row, col)`-Prüfung (gegen `_known_formulas` / `_page_formulas`) ergänzen und in `MainWindow._on_current_cell_changed` sowie `_SpreadsheetItemDelegate.setEditorData` statt `not text.startswith("=")` verwenden, damit normale lange Textzellen mit führendem `"="` (z. B. `"==== BEGIN ..."`) stets asynchron vollständig geladen werden statt editierbar auf der `4.096`-Zeichen-`…`-Vorschau zu öffnen.
+       2. *High – Recovery-Pfad „Mit Abschneiden neu importieren…“ wirksam machen:* Bei gesetztem `CsvImportConfig.max_cell_chars` bereits im Gang-2-Streaming-Reader (auf Stream-/Feld-Ebene vor `csv.reader`/Puffer-Überlauf) jedes Feld nach `max_cell_chars` Zeichen verwerfen/abschneiden, damit Re-Import nach `RowMemoryLimitError` oder `csv.Error: field larger than field limit` nicht erneut an derselben Stelle abbricht.
+       3. *High – Crash-Schutz bei Recovery → „Reparatur öffnen…“:* In `jagged_repair.read_csv_preview_headers()` (bzw. beim Öffnen von `JaggedRepairDialog`) `RowMemoryLimitError` und `csv.Error` abfangen und per bounded Fallback (z. B. `quote_char=None` + Zeilenlängen-Cap) öffnen, statt auf dem Main-Thread abzustürzen, wenn der Fehler in der Header-Zeile oder Zeile 1 liegt.
+       4. *High – Gang-2-Streaming-Byte-Wächter vervollständigen:*
+          * In `_iter_sanitized_lines()` `text_stream.readline(remaining + 1)` statt unbegrenztem `for line in text_stream:` verwenden, damit eine einzelne `\n`-freie Riesen-Zeile **vor** voller RAM-Allokation abgebrochen wird.
+          * Im `if _gang2_needs_explicit_eol(...)`-Zweig von `open_raw_csv_rows()` das `record_char_limit` analog durchsetzen (für `\r`-CSVs und strikte `\n`/`\r\n`-Dateien).
+       5. *High – UI-Race-Conditions & Shutdown beim asynchronen `CellValueFetchRunnable`:*
+          * In `MainWindow._on_formula_bar_full_value_loaded` den invertierten Guard `if cur.isValid() and ...` zu `if not cur.isValid() or ...` korrigieren und zusätzlich `self._table_view.is_header_focused()` abweisen.
+          * In `_on_header_cell_changed()` und im `else`-Zweig von `_sync_formula_bar_from_current_cell()` `self._cancel_formula_bar_fetch()` aufrufen.
+          * Snapshot-/Generation-Prüfung (`snapshot` / `overlay_version` / `_ui_doc_generation`) in `_on_formula_bar_full_value_loaded` und `_on_editor_full_value_loaded` (plus Read-Only-Prüfung im Delegate) ergänzen.
+          * In `MainWindow._shutdown_background_work()` sowohl `self._cancel_formula_bar_fetch()` als auch `self._table_view._delegate._cancel_editor_fetch()` aufrufen.
+       6. *Medium – Export-/Multi-Sort-Pre-Flight & Recalc-Cache-Kürzung:*
+          * In `TempStore` eine Summen-Abfrage (`sum_max_batch_bytes_for_paths`) über eindeutige IPC-Dateien ergänzen und im Export- sowie Multi-Column-Sort-Pre-Flight statt `max()` nutzen, damit breite Tabellen mit vielen Spaltengruppen/Overhangs nicht unterschätzt werden.
+          * In `VirtualCsvTableModel._apply_recalc_updates_to_cache()` dieselbe `DISPLAY_TRUNCATION_CHARS`-Kürzung + `_page_truncated`-Pflege anwenden (gemeinsamer Helper mit `setData()` / `_commit_phantom_edit()`).
+       7. *Medium – UTF-8-Zeichenstatistik, `truncate_oversized_cells()` & Dialog-Kaskade:*
+          * Duplizierte Statistik-/Truncation-Blöcke in `importer.py` über `_giant_cell_guards` konsolidieren; `max_cell_chars` sauber in Unicode-Zeichen (nicht Bytes) und ohne Multibyte-Unterschätzung bestimmen; Overhang-Spalten bei `max_row_bytes` mit der Basiszeile zusammenführen.
+          * In `truncate_oversized_cells()` abhängige Zellformeln invalidieren/recalculieren, gelöschte physische Zeilen (`base_row_ids_path`) nicht in `total_truncated` mitzählen und Spalten nicht unnötig neu schreiben, wenn alle übergroßen Base-Zellen bereits im Overlay durch kurze Werte überschrieben sind.
+          * `_show_oversized_cells_warning()` zurückgeben lassen, ob eine Folgeaktion (*Reparatur* / *Abschneiden*) gestartet wurde, und `_show_jagged_rows_warning()` in diesem Fall überspringen.
+       8. *Low – UX, Fehler-Feedback & Test-Härtung:*
+          * Async-`Ctrl+C`-Auslöser in `table_view.py` nicht dauerhaft an `last_import_diagnostics.max_cell_chars` binden (veraltet nach `truncate_oversized_cells()` und löst unnötig Progress-Dialog bei 1-Zellen-Kopie aus).
+          * `CellValueFetchSignals.failed` in `MainWindow` und `_SpreadsheetItemDelegate` loggen/melden; Direkt-Tippen (`AnyKeyPressed`) auf gekürzten Zellen bis `MAX_EDITOR_TEXT_LENGTH` sauber behandeln.
+          * `test_giant_cell_pipeline_matrix` in `tests/test_phase53_giant_row_memory.py` an die dynamische `prescan_utf8_quote_safety`-Schwelle anpassen, damit der Test bei `GIANT_CELL_MB >= 256` bzw. knappem freiem RAM nicht fälschlich fehlschlägt.
 
 * **Akzeptanzkriterien:**
   1. **53a:** Der Generator erzeugt Riesenzellen streamend, ohne selbst RAM in Zellgröße zu belegen. `tests/test_phase53_giant_row_memory.py` läuft mit Default-Größe grün in der normalen Suite (Charakterisierung: kein Crash, Export byte-identisch, Riesen-Block nicht im LRU-Cache). Opt-in-Läufe liefern eine vollständige Messergebnis-Tabelle inklusive Fehlertypen und UI-Blockadezeiten. Keine Änderung an Produktivcode unter `src/`.
   2. **53b:** Messergebnisse und Nutzerentscheidung sind in diesem Plan dokumentiert, jede Option A–F hat den Status „gewählt“, „verworfen“ oder „Backlog“.
-  3. **53c:** gemäß den nach 53b ergänzten Kriterien. Zusätzlich gilt: `engine/` bleibt `PySide6`-frei, `ui/` bleibt `pyarrow`-frei, `de.json`/`en.json` bleiben 1:1 synchron, `ruff`, `mypy` und die volle `pytest`-Suite laufen grün.
+  3. **53c:**
+     * *Option A:* UI-Repaint auf einer 64-MiB-Riesenzelle blockiert den Main-Thread `< 100 ms` (statt `> 186 s` Freeze); `PageCache` hält nur das `4_096`-Zeichen-Präfix + `…` (ohne Extra-Async-Hinweis); Formelleiste & Inline-Editor laden Vollwerte bis `65_536` Zeichen asynchron nach (darüber Read-Only-Vorschau ohne Datenverlust); `Ctrl+C` kopiert den vollen, ungekürzten Wert asynchron.
+     * *Option C:* `ImportDiagnostics` liefert `oversized_cell_count` (`> 65_535` Zeichen), `max_cell_chars`, `max_row_bytes` und `truncated_cell_count` konsistent in Gang 1 und Gang 2.
+     * *Option D:* Der C-Byte-Paritäts-Vorabcheck fängt große defekte UTF-8-Dateien (`total_bytes > headroom / 12`) mit ungeraden Quotes / > 4 MiB offenem Quote vor Polars ab (`< 4 MiB` RAM, 0 % Fehlalarme bei gültigen RFC-4180-CSVs); der Gang-2-Streaming-Byte-Wächter bricht vor dem 8-GiB-`Py_UCS4`-Spike mit `RowMemoryLimitError` ab; Sort & Export führen den exakten `max_batch_bytes`-Pre-Flight-Check durch.
+     * *Option E:* Standard-Import ist unverändert verlustfrei (`max_cell_chars=None`); `CsvImportConfig(max_cell_chars=...)` und `CsvEngine.truncate_oversized_cells(...)` (mit Undo) kürzen zuverlässig; der GUI-Dialog bietet *Unverändert behalten*, *Reparatur öffnen* und *Auf Limit abschneiden*.
+     * *Architektur & Hygiene:* `engine/` bleibt `PySide6`-frei, `ui/` bleibt `pyarrow`-frei, `de.json`/`en.json` bleiben 1:1 synchron, `ruff`, `mypy` und die volle `pytest`-Suite laufen grün.
+  4. **53d:**
+     * *Datenintegrität:* Eine Textzelle `> 4.096` Zeichen beginnend mit `"="` (ohne aktive Formel) lädt im Inline-Editor und in der Formelleiste asynchron den Vollwert nach und wird niemals auf `4.096` Zeichen + `…` abgeschnitten.
+     * *Recovery & Guards:* *„Mit Abschneiden neu importieren…“* importiert eine Datei nach `RowMemoryLimitError` / `csv.Error` erfolgreich mit gekürzten Zellen; *„Reparatur öffnen…“* stürzt auch bei Header-/Zeile-1-Quote-Fehlern nicht ab; Gang-2-Wächter greift vor Voll-Allokation bei `\n`-freien Riesen-Zeilen und im `explicit_eol`-Pfad; Export-/Multi-Sort-Pre-Flight summiert eindeutige IPC-Dateien.
+     * *UI-Stabilität & Formeln:* Kein Überschreiben von Header-Fokus, leerer Selektion oder neuem Dokument durch späte `CellValueFetchRunnable`-Callbacks; `_shutdown_background_work()` bricht laufende Cell-Fetches ab; `_apply_recalc_updates_to_cache()` kürzt riesige Formel-Ergebnisse im `PageCache`; `truncate_oversized_cells()` aktualisiert abhängige Formeln und zählt keine gelöschten Zeilen mit; keine doppelte Warning-Kaskade nach Repair/Truncate.
+     * *Diagnostik & Tests:* `max_cell_chars` misst exakt Unicode-Zeichen auch bei gemischtem UTF-8/Emoji; neue Regressionstests für alle Critical-/High-/Medium-Findings sind grün; `ruff`, `mypy` und die volle `pytest`-Suite laufen grün.
 
 * **Ziel-Tests (während Entwicklung):**
-  * **53a:** `tests/test_phase53_giant_row_memory.py` *(neu anlegen: Gang 1/Gang 2 × `"eco"`/`"auto"`, Riesenzelle im Header / Batch 0 / Batch 1+, gequotet mit Zeilenumbrüchen, breite Zeile mit vielen mittelgroßen Zellen, `fetch_page`-Wiederholung ohne LRU-Caching, Sort + atomarer Export byte-identisch, UI-Blockadezeit `data()`/Repaint/Formelleiste/`Ctrl+C`, opt-in Extremfall `> 2^31` Zeichen inklusive Subprozess-Exit-Code)*, `tests/test_memory_and_scale.py`, `tests/test_phase32_ooc_and_performance.py`, `tests/test_phase40a_storage_and_io.py`
-  * **53c:** nach 53b festzulegen (bei Locale-Änderungen zusätzlich `tests/test_i18n.py`).
-* **Abschluss-Check (am Ende von Phase 53):** `uv run --extra dev ruff check .`, `uv run --extra dev mypy`, volle Suite `uv run --extra dev pytest`, danach Status von Phase 53 (und Teilpaketen 53a–53c) auf `abgeschlossen` setzen.
+  * **53a:** `tests/test_phase53_giant_row_memory.py`, `tests/test_memory_and_scale.py`, `tests/test_phase32_ooc_and_performance.py`, `tests/test_phase40a_storage_and_io.py`
+  * **53c:** `tests/test_phase53c_giant_cell_protection.py` *(neu)*, `tests/test_phase53_giant_row_memory.py`, `tests/test_i18n.py`, `tests/test_memory_and_scale.py`, `tests/test_phase32_ooc_and_performance.py`, `tests/test_phase40a_storage_and_io.py` (und am Ende der Gesamtphase volle Suite `pytest`).
+  * **53d:** `tests/test_phase53c_giant_cell_protection.py` *(um Regressionstests für alle 53d-Punkte erweitern)*, `tests/test_phase53_giant_row_memory.py`, `tests/test_jagged_repair.py`, `tests/test_phase50d_ui_and_header_safety.py`, `tests/test_phase52f_ui_and_dialogs.py`, `tests/test_i18n.py` (und am Ende der Gesamtphase volle Suite `pytest`, da Querschnitts-Kernmodule betroffen sind).
+* **Abschluss-Check (am Ende von Phase 53):** `uv run --extra dev ruff check .`, `uv run --extra dev mypy`, volle Suite `uv run --extra dev pytest`, danach Status von Phase 53 (und Teilpaketen 53a–53d) auf `abgeschlossen` setzen.
 
 ---
 
@@ -3818,3 +3937,32 @@ Aufgabe – Implementiere Teilpaket 39c (UI-, Clipboard-, OOC- & CI/Packaging-H�
   * **55d:** `tests/test_phase52d_formulas_and_expressions.py`, `tests/test_formulas_and_python.py`, `tests/test_phase34e_calc_functions.py`
   * **55e:** `tests/test_phase52f_ui_and_dialogs.py`, `tests/test_jagged_repair.py`, `tests/test_phase40e_ui_and_responsiveness.py`, `tests/test_i18n.py`
 * **Abschluss-Check (am Ende von Phase 55):** `uv run --extra dev ruff check .`, `uv run --extra dev mypy`, volle Suite `uv run --extra dev pytest`, danach Status von Phase 55 (und Teilpaketen 55a–55e) auf `abgeschlossen` setzen.
+
+---
+
+### Phase 56 (XLSX-/Spreadsheet-Import Review & Überarbeitung)
+
+> **Status:** `offen` *(Wunsch-/Bug-Analyse durch Nutzer noch ausstehend)*
+> **Hintergrund:** Der aktuelle XLSX-Import wirkt laut Nutzerrückmeldung sehr fehleranfällig und entspricht noch nicht dem gewünschten Verhalten. Vor der Umsetzung sollen konkrete Probleme, Beispiel-Workbooks und das gewünschte Zielverhalten gemeinsam geklärt und priorisiert werden.
+> **Relevante Dateien:**
+> * `src/csv_editor/engine/importers/spreadsheet.py`
+> * `src/csv_editor/engine/importers/__init__.py`
+> * `src/csv_editor/ui/dialogs/import_wizard.py` *(Spreadsheet-Vorschau / Sheet-Auswahl / Optionen)*
+> * `src/csv_editor/locales/de.json`, `src/csv_editor/locales/en.json`
+
+* **Aufgaben:**
+  1. **Ist-Analyse & Problem-Sammlung:** Konkrete XLSX-Bugs und unerwünschtes Verhalten anhand realer Beispieldateien festhalten (u. a. Datums-/Zahlenformate, führende Nullen, Typinferenz, Header-Zeilen, leere Zeilen/Spalten, verbundene Zellen, Formeln vs. gecachte Werte, Sheet-Auswahl, Performance/Speicher, Sicherheits-Limits aus `spreadsheet.py`).
+  2. **Soll-Konzept abstimmen:** Mit dem Nutzer festlegen, wie sich der XLSX-Import künftig verhalten soll (Defaults, Optionen im Import-Dialog, Fehlerbehandlung, Parität zum CSV-Import).
+  3. **Umsetzung & Verifikation:** Vereinbarte Fixes/Verbesserungen umsetzen und durch gezielte Regressionstests absichern (inkl. Abgleich mit den offenen `spreadsheet.py`-Befunden aus **Phase 55c**).
+
+* **Akzeptanzkriterien:**
+  1. Konkrete XLSX-Probleme und das gewünschte Verhalten sind dokumentiert und vom Nutzer bestätigt.
+  2. Vereinbarte Fixes/Anpassungen sind umgesetzt, ohne bestehende Sicherheits-Limits (`<!ENTITY>`/ZIP-Bomben) zu schwächen.
+  3. `engine/` bleibt `PySide6`-frei, `ui/` bleibt `pyarrow`-frei, `de.json`/`en.json` bleiben 1:1 synchron; `uv run --extra dev ruff check .`, `uv run --extra dev mypy` und volle `pytest`-Suite laufen grün.
+
+* **Ziel-Tests (während Entwicklung):**
+  * `tests/test_phase35_spreadsheet_import.py`
+  * `tests/test_phase52a_importer_security.py`
+  * `tests/test_import_wizard_column_dropdowns.py`
+  * `tests/test_i18n.py`
+* **Abschluss-Check (am Ende von Phase 56):** `uv run --extra dev ruff check .`, `uv run --extra dev mypy`, volle Suite `uv run --extra dev pytest`, danach Status von Phase 56 auf `abgeschlossen` setzen.

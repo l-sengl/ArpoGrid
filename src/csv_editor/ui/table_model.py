@@ -29,6 +29,7 @@ from PySide6.QtGui import QBrush, QColor, QFont, QGuiApplication, QPalette
 
 from csv_editor.engine.csv_engine import CsvEngine
 from csv_editor.engine.types import (
+    DISPLAY_TRUNCATION_CHARS,
     PAGE_SIZE,
     CancelToken,
     NumberDisplayFormat,
@@ -233,6 +234,7 @@ class VirtualCsvTableModel(QAbstractTableModel):
         self._page_row_num_bytes: dict[int, int] = {}
         self._cached_bytes: int = 0
         self._page_formulas: dict[int, dict[tuple[int, str], str]] = {}
+        self._page_truncated: dict[int, set[tuple[int, str]]] = {}
         self._known_formulas: dict[tuple[int, str], str] = {}
         self._formulas_by_snapshot_key: OrderedDict[
             tuple[int, object, object], dict[tuple[int, str], str]
@@ -508,9 +510,74 @@ class VirtualCsvTableModel(QAbstractTableModel):
             frozen_cols=frozen_cols,
         )
 
+    def is_cell_truncated(self, row: int, col: int) -> bool:
+        """O(1) Main-Thread check whether cached display cell ``(row, col)`` was truncated."""
+        if not (0 <= row < self._row_count and 0 <= col < self._col_count):
+            return False
+        page_idx = row // self._page_size
+        trunc = self._page_truncated.get(page_idx)
+        if not trunc:
+            return False
+        return (row, self._col_ids[col]) in trunc
+
+    def has_formula_at(self, row: int, col: int) -> bool:
+        """O(1) Main-Thread check whether ``(row, col)`` holds an active cell formula."""
+        if not (0 <= row < self._row_count and 0 <= col < self._col_count):
+            return False
+        col_id = self._col_ids[col]
+        if (row, col_id) in self._known_formulas:
+            return True
+        page_idx = row // self._page_size
+        pf = self._page_formulas.get(page_idx)
+        return bool(pf is not None and (row, col_id) in pf)
+
+    def has_truncated_in_ranges(
+        self, ranges: Sequence[tuple[int, int, int, int]]
+    ) -> bool:
+        """O(1)-to-small-k check whether any cached truncated cell intersects ``ranges``."""
+        if not self._page_truncated or not ranges:
+            return False
+        for trunc in self._page_truncated.values():
+            for r, cid in trunc:
+                c = self._col_id_to_idx.get(cid)
+                if c is None:
+                    continue
+                for rt, rb, rl, rr in ranges:
+                    if rt <= r <= rb and rl <= c <= rr:
+                        return True
+        return False
+
+    def is_range_fully_cached(
+        self, ranges: Sequence[tuple[int, int, int, int]]
+    ) -> bool:
+        """O(pages*cols) check whether every cell in ``ranges`` is loaded in `_page_cache`."""
+        if not ranges:
+            return True
+        checked_pages: dict[int, set[str]] = {}
+        for rt, rb, rl, rr in ranges:
+            p_start = max(0, rt) // self._page_size
+            p_end = max(0, rb) // self._page_size
+            if p_end - p_start > 16:
+                return False
+            c_lo = max(0, rl)
+            c_hi = min(self._col_count - 1, rr)
+            for p_idx in range(p_start, p_end + 1):
+                page = self._page_cache.get(p_idx)
+                if page is None:
+                    return False
+                seen_cols = checked_pages.setdefault(p_idx, set())
+                for c in range(c_lo, c_hi + 1):
+                    cid = self._col_ids[c]
+                    if cid not in seen_cols:
+                        if cid not in page:
+                            return False
+                        seen_cols.add(cid)
+        return True
+
     def _evict_page(self, page_idx: int) -> None:
         self._page_cache.pop(page_idx, None)
         self._page_formulas.pop(page_idx, None)
+        self._page_truncated.pop(page_idx, None)
         self._page_row_numbers.pop(page_idx, None)
         col_bytes = self._page_col_bytes.pop(page_idx, None)
         row_num_bytes = self._page_row_num_bytes.pop(page_idx, 0)
@@ -714,6 +781,7 @@ class VirtualCsvTableModel(QAbstractTableModel):
         self._page_row_num_bytes.clear()
         self._cached_bytes = 0
         self._page_formulas.clear()
+        self._page_truncated.clear()
         if snapshot is None or snapshot.overlay_version == 0:
             self._formulas_by_snapshot_key.clear()
             self._known_formulas.clear()
@@ -934,6 +1002,7 @@ class VirtualCsvTableModel(QAbstractTableModel):
         self._page_row_num_bytes.clear()
         self._cached_bytes = 0
         self._page_formulas.clear()
+        self._page_truncated.clear()
         self._known_formulas.clear()
         if self._row_count > 0 and self._col_count > 0:
             self.dataChanged.emit(
@@ -1394,14 +1463,7 @@ class VirtualCsvTableModel(QAbstractTableModel):
                 self._page_formulas[edit_page_idx].pop((edit_row, target_col_id), None)
         self._remember_known_formulas(new_snap)
 
-        edit_page = self._page_cache.get(edit_page_idx)
-        if edit_page is not None:
-            col_vals = edit_page.get(target_col_id)
-            local_row = edit_row - edit_page_idx * self._page_size
-            if col_vals is not None and 0 <= local_row < len(col_vals):
-                old_val = col_vals[local_row]
-                col_vals[local_row] = display_val
-                self._update_cached_cell_bytes(edit_page_idx, target_col_id, old_val, display_val)
+        self._patch_cached_cell(edit_page_idx, edit_row, target_col_id, display_val)
 
         dep_bounds = self._apply_recalc_updates_to_cache(
             new_snap, skip_coord=(edit_row, edit_col)
@@ -1446,6 +1508,33 @@ class VirtualCsvTableModel(QAbstractTableModel):
         if isinstance(raw_value, str) and raw_value.startswith("="):
             self.formula_cell_entered.emit(edit_row, edit_col, raw_value)
 
+    def _patch_cached_cell(
+        self,
+        page_idx: int,
+        row: int,
+        col_id: str,
+        display_val: Any,
+    ) -> None:
+        """Patch one cached cell in `_page_cache` with `DISPLAY_TRUNCATION_CHARS` enforcement."""
+        page = self._page_cache.get(page_idx)
+        if page is None:
+            return
+        col_vals = page.get(col_id)
+        local_row = row - page_idx * self._page_size
+        if col_vals is None or not (0 <= local_row < len(col_vals)):
+            return
+        old_val = col_vals[local_row]
+        if isinstance(display_val, str) and len(display_val) > DISPLAY_TRUNCATION_CHARS:
+            cached_disp: Any = f"{display_val[:DISPLAY_TRUNCATION_CHARS]}…"
+            self._page_truncated.setdefault(page_idx, set()).add((row, col_id))
+        else:
+            cached_disp = display_val
+            pt = self._page_truncated.get(page_idx)
+            if pt is not None:
+                pt.discard((row, col_id))
+        col_vals[local_row] = cached_disp
+        self._update_cached_cell_bytes(page_idx, col_id, old_val, cached_disp)
+
     def _apply_recalc_updates_to_cache(
         self,
         snapshot: TableSnapshot,
@@ -1462,14 +1551,7 @@ class VirtualCsvTableModel(QAbstractTableModel):
             if u_col is None or u_row < 0 or u_row >= self._row_count:
                 continue
             p_idx = u_row // self._page_size
-            u_page = self._page_cache.get(p_idx)
-            if u_page is not None:
-                u_col_vals = u_page.get(u_col_id)
-                u_local = u_row - p_idx * self._page_size
-                if u_col_vals is not None and 0 <= u_local < len(u_col_vals):
-                    old_u = u_col_vals[u_local]
-                    u_col_vals[u_local] = u_val
-                    self._update_cached_cell_bytes(p_idx, u_col_id, old_u, u_val)
+            self._patch_cached_cell(p_idx, u_row, u_col_id, u_val)
             if skip_coord is not None and (u_row, u_col) == skip_coord:
                 continue
             if r_min < 0:
@@ -1564,14 +1646,7 @@ class VirtualCsvTableModel(QAbstractTableModel):
                 self._page_formulas[page_idx].pop((row, col_id), None)
         self._remember_known_formulas(new_snap)
 
-        page = self._page_cache.get(page_idx)
-        if page is not None:
-            col_vals = page.get(col_id)
-            local_row = row - page_idx * self._page_size
-            if col_vals is not None and 0 <= local_row < len(col_vals):
-                old_val = col_vals[local_row]
-                col_vals[local_row] = display_val
-                self._update_cached_cell_bytes(page_idx, col_id, old_val, display_val)
+        self._patch_cached_cell(page_idx, row, col_id, display_val)
 
         dep_bounds = self._apply_recalc_updates_to_cache(
             new_snap, skip_coord=(row, col)
@@ -1611,6 +1686,7 @@ class VirtualCsvTableModel(QAbstractTableModel):
         *,
         col_byte_estimates: Mapping[str, int] | None = None,
         row_numbers_bytes: int | None = None,
+        truncated_cells: frozenset[tuple[int, str]] | None = None,
     ) -> None:
         existing = self._page_cache.get(page_idx)
         col_bytes = self._page_col_bytes.setdefault(page_idx, {})
@@ -1664,6 +1740,21 @@ class VirtualCsvTableModel(QAbstractTableModel):
         elif existing is None:
             self._page_formulas.pop(page_idx, None)
 
+        fetched_cols = set(page_data.keys())
+        existing_trunc = self._page_truncated.get(page_idx)
+        if existing_trunc is not None:
+            existing_trunc = {item for item in existing_trunc if item[1] not in fetched_cols}
+        if truncated_cells:
+            if existing_trunc is None:
+                self._page_truncated[page_idx] = set(truncated_cells)
+            else:
+                existing_trunc.update(truncated_cells)
+                self._page_truncated[page_idx] = existing_trunc
+        elif existing_trunc:
+            self._page_truncated[page_idx] = existing_trunc
+        else:
+            self._page_truncated.pop(page_idx, None)
+
         self._evict_if_needed(keep_page=page_idx)
 
     def _on_page_failed(self, generation: int, page_idx: int, error: str) -> None:
@@ -1679,12 +1770,14 @@ class VirtualCsvTableModel(QAbstractTableModel):
         page_row_numbers: list[int] | None = None
         col_byte_estimates: Mapping[str, int] | None = None
         row_numbers_bytes: int | None = None
+        truncated_cells: frozenset[tuple[int, str]] | None = None
         if isinstance(payload, PreparedPagePayload):
             page_data = payload.page_data
             page_formulas = payload.page_formulas
             page_row_numbers = payload.page_row_numbers
             col_byte_estimates = payload.col_byte_estimates
             row_numbers_bytes = payload.row_numbers_bytes
+            truncated_cells = payload.truncated_cells
         elif isinstance(payload, tuple) and len(payload) == 3 and isinstance(payload[0], dict):
             page_data = payload[0]
             if isinstance(payload[1], dict):
@@ -1706,6 +1799,7 @@ class VirtualCsvTableModel(QAbstractTableModel):
             page_row_numbers,
             col_byte_estimates=col_byte_estimates,
             row_numbers_bytes=row_numbers_bytes,
+            truncated_cells=truncated_cells,
         )
 
         top_row = page_idx * self._page_size

@@ -23,7 +23,7 @@ import time
 import uuid
 import weakref
 from collections import OrderedDict
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -508,6 +508,7 @@ class ManagedIpcWriter:
         self._ram_batches: list[pa.RecordBatch] = []
         self._reserved_bytes: int = 0
         self._first_batch_rows: int | None = None
+        self._max_batch_bytes: int = 0
         self._out_file: pa.OSFile | None = None
         self._ipc_writer: pa_ipc.RecordBatchFileWriter | None = None
         self._closed = False
@@ -563,6 +564,9 @@ class ManagedIpcWriter:
 
         if self._first_batch_rows is None:
             self._first_batch_rows = int(batch.num_rows)
+        b_bytes = int(batch.nbytes)
+        if b_bytes > self._max_batch_bytes:
+            self._max_batch_bytes = b_bytes
 
         if self._ipc_writer is not None:
             self._ipc_writer.write_batch(batch)
@@ -576,7 +580,6 @@ class ManagedIpcWriter:
             self._store._record_disk_write()  # noqa: SLF001
             return
 
-        b_bytes = int(batch.nbytes)
         if self._store._try_reserve_writer_bytes(b_bytes, active_path=self._path):  # noqa: SLF001
             self._ram_batches.append(batch)
             self._reserved_bytes += b_bytes
@@ -609,6 +612,7 @@ class ManagedIpcWriter:
                         self._out_file.close()
                     self._ipc_writer = None
                     self._out_file = None
+                self._store._record_file_max_batch_bytes(self._path, self._max_batch_bytes)  # noqa: SLF001
                 self._store._register_spilled_file(  # noqa: SLF001
                     self._path,
                     batch0_rows=self._first_batch_rows,
@@ -622,6 +626,7 @@ class ManagedIpcWriter:
             total_bytes = self._reserved_bytes
             self._ram_batches.clear()
             self._reserved_bytes = 0
+            self._store._record_file_max_batch_bytes(self._path, self._max_batch_bytes)  # noqa: SLF001
             self._store._commit_in_memory_file(  # noqa: SLF001
                 self._path,
                 self._schema,
@@ -718,6 +723,7 @@ class TempStore:
         self._resolved_cache: dict[Path, Path] = {}
         self._resolved_aliases: dict[Path, list[Path]] = {}
         self._file_batch0_rows: dict[Path, int] = {}
+        self._file_max_batch_bytes: dict[Path, int] = {}
         self._open_readers: OrderedDict[Path, _DiskReaderEntry] = OrderedDict()
         self._closed = False
         self._store_id = id(self)
@@ -815,6 +821,7 @@ class TempStore:
     def _evict_resolved_cache_locked(self, resolved: Path) -> None:
         self._resolved_cache.pop(resolved, None)
         self._file_batch0_rows.pop(resolved, None)
+        self._file_max_batch_bytes.pop(resolved, None)
         aliases = self._resolved_aliases.pop(resolved, None)
         if aliases:
             for alias in aliases:
@@ -992,6 +999,31 @@ class TempStore:
     # ------------------------------------------------------------------
     # Internal Spill-to-Disk & Budget Accounting Helpers
     # ------------------------------------------------------------------
+
+    def _record_file_max_batch_bytes(self, resolved: Path, max_bytes: int) -> None:
+        with self._lock:
+            if not self._closed:
+                self._file_max_batch_bytes[resolved] = max(0, int(max_bytes))
+
+    def max_batch_bytes_for_paths(self, paths: Iterable[Path]) -> int:
+        """Return the largest single RecordBatch byte size across unique IPC ``paths``."""
+        unique_resolved: set[Path] = set()
+        for p in paths:
+            unique_resolved.add(self._resolve_path(p))
+        if not unique_resolved:
+            return 0
+        with self._lock:
+            return max((self._file_max_batch_bytes.get(p, 0) for p in unique_resolved), default=0)
+
+    def sum_max_batch_bytes_for_paths(self, paths: Iterable[Path]) -> int:
+        """Return the sum of largest single RecordBatch byte sizes across unique IPC ``paths``."""
+        unique_resolved: set[Path] = set()
+        for p in paths:
+            unique_resolved.add(self._resolve_path(p))
+        if not unique_resolved:
+            return 0
+        with self._lock:
+            return sum(self._file_max_batch_bytes.get(p, 0) for p in unique_resolved)
 
     def _record_disk_write(self) -> None:
         with self._lock:

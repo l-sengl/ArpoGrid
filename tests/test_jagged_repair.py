@@ -222,12 +222,14 @@ def test_batch1_plus_overlong_rows_zero_data_loss(
             assert oh_col.ipc_path != base_ipc
 
         diag = engine.last_import_diagnostics
-        assert diag == ImportDiagnostics(
-            header_col_count=4,
-            max_col_count=7,
-            too_long_row_count=2,
-            too_short_row_count=1,
-        )
+        assert (
+            diag.header_col_count,
+            diag.max_col_count,
+            diag.too_long_row_count,
+            diag.too_short_row_count,
+        ) == (4, 7, 2, 1)
+        assert diag.has_integrity_warnings is False
+        assert diag.has_oversized_cells is False
         assert diag.has_jagged_rows
         assert diag.jagged_row_count == 3
 
@@ -283,9 +285,13 @@ def test_multibatch_overhang_growth_widening_and_cancel_cleanup(tmp_path: Path) 
         assert snap.total_rows == 400
         assert len(snap.columns) == 4
         assert snap.columns[2].dtype == pl.String()
-        assert diags[0] == ImportDiagnostics(
-            header_col_count=2, max_col_count=4, too_long_row_count=2, too_short_row_count=0
-        )
+        assert (
+            diags[0].header_col_count,
+            diags[0].max_col_count,
+            diags[0].too_long_row_count,
+            diags[0].too_short_row_count,
+        ) == (2, 4, 2, 0)
+        assert diags[0].has_integrity_warnings is False
 
         # Verify cancellation cleans up every created overhang file
         tok = CancelToken()
@@ -313,9 +319,14 @@ def test_weg1a_collapse_selection_and_trim_to_header_width_with_undo(tmp_path: P
     with CsvEngine(temp_root=tmp_path / "temp", memory_mode="eco") as engine:
         snap0 = engine.load_csv(cfg)
         assert len(snap0.columns) == 9
-        assert engine.last_import_diagnostics == ImportDiagnostics(
-            header_col_count=6, max_col_count=9, too_long_row_count=5, too_short_row_count=0
-        )
+        diag0 = engine.last_import_diagnostics
+        assert (
+            diag0.header_col_count,
+            diag0.max_col_count,
+            diag0.too_long_row_count,
+            diag0.too_short_row_count,
+        ) == (6, 9, 5, 0)
+        assert diag0.has_integrity_warnings is False
 
         # Mode 1: Collapse selected cells C..D on row 1 (ID=1002: Monitor; 27 Zoll)
         snap1, mod1, dropped1 = engine.collapse_cells_and_shift_left(
@@ -429,9 +440,14 @@ def test_weg1b_merge_next_unfiltered_row_while_filtered_and_overwrite_guard(
     with CsvEngine(temp_root=tmp_path / "temp", memory_mode="eco") as engine:
         snap0 = engine.load_csv(cfg)
         assert snap0.total_rows == 11
-        assert engine.last_import_diagnostics == ImportDiagnostics(
-            header_col_count=6, max_col_count=6, too_long_row_count=0, too_short_row_count=7
-        )
+        diag0 = engine.last_import_diagnostics
+        assert (
+            diag0.header_col_count,
+            diag0.max_col_count,
+            diag0.too_long_row_count,
+            diag0.too_short_row_count,
+        ) == (6, 6, 0, 7)
+        assert diag0.has_integrity_warnings is False
         c_id = snap0.columns[0].col_id
 
         # Filter to rows whose ID starts with "200" -> hides all continuation rows!

@@ -5,8 +5,9 @@ from __future__ import annotations
 import html
 from typing import Any
 
-# Safe upper limit for single-line Qt editors (Qt's default QLineEdit maxLength is only 32,767).
-MAX_EDITOR_TEXT_LENGTH: int = 2_000_000
+# Safe upper limit for single-line Qt editors (Phase 53c: 64 KiB, aligned with LibreOffice
+# Calc's classic 65,535-char cell threshold while avoiding multi-second QLineEdit freezes).
+MAX_EDITOR_TEXT_LENGTH: int = 65_536
 
 
 def escape_html(value: Any) -> str:

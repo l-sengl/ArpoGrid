@@ -106,6 +106,7 @@ class FormulaBar(QWidget):
         display_row_1based: int | None = None,
         address_text: str | None = None,
         address_tooltip: str = "",
+        force_readonly: bool = False,
     ) -> None:
         """Update the cell address badge and input field when the active cell changes."""
         if row < 0 or col < 0:
@@ -125,10 +126,16 @@ class FormulaBar(QWidget):
         self.address_label.setToolTip(safe_tooltip(address_tooltip) if address_tooltip else "")
         if len(display_or_formula) > MAX_EDITOR_TEXT_LENGTH:
             self._is_oversized = True
-            preview = display_or_formula[:MAX_EDITOR_TEXT_LENGTH]
+            cap = max(0, MAX_EDITOR_TEXT_LENGTH - 1)
+            preview = f"{display_or_formula[:cap]}…" if cap > 0 else "…"
             self._original_text = preview
             self.input_edit.setReadOnly(True)
             self.input_edit.setText(preview)
+        elif force_readonly:
+            self._is_oversized = True
+            self._original_text = display_or_formula
+            self.input_edit.setReadOnly(True)
+            self.input_edit.setText(display_or_formula)
         else:
             self._is_oversized = False
             self._original_text = display_or_formula

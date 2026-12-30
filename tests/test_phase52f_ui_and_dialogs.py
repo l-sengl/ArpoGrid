@@ -133,10 +133,10 @@ def test_52f_page_cache_bytes_stay_accurate_across_edits(tmp_path: Path) -> None
         model._store_page(0, engine.fetch_page(0, 2))  # noqa: SLF001
         before = model.cached_bytes
 
-        big_text = "A" * 10_000
+        big_text = "A" * 3_500
         assert model.setData(model.index(0, 0), big_text, Qt.ItemDataRole.EditRole)
         after_grow = model.cached_bytes
-        assert after_grow >= before + 9_900
+        assert after_grow >= before + 3_400
 
         assert model.setData(model.index(0, 0), "hi", Qt.ItemDataRole.EditRole)
         after_shrink = model.cached_bytes

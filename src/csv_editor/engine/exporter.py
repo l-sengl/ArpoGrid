@@ -840,6 +840,47 @@ def read_columns_as_polars_frame(
     return pl.DataFrame(out_series)
 
 
+def _arrow_array_to_pylist_bounded(
+    arr: pa.Array,
+    max_str_chars: int | None,
+) -> tuple[list[Any], list[int]]:
+    """Convert Arrow array to a Python list, slicing giant strings in C++ before materialization.
+
+    Returns ``(values, truncated_local_indices)``. On normal columns where the maximum byte
+    length in the slice is ``<= max_str_chars``, takes the zero-overhead C++ ``to_pylist()`` path.
+    """
+    if (
+        max_str_chars is None
+        or max_str_chars <= 0
+        or len(arr) == 0
+        or not (pa.types.is_string(arr.type) or pa.types.is_large_string(arr.type))
+    ):
+        return arr.to_pylist(), []
+
+    max_b = pc.max(pc.binary_length(arr)).as_py()
+    if not isinstance(max_b, int) or max_b <= max_str_chars:
+        return arr.to_pylist(), []
+
+    char_lens = pc.utf8_length(arr)
+    over_mask = pc.greater(char_lens, max_str_chars)
+    mask_list = over_mask.to_pylist()
+    over_indices = [i for i, flag in enumerate(mask_list) if flag is True]
+    if not over_indices:
+        return arr.to_pylist(), []
+
+    sliced = pc.if_else(
+        over_mask,
+        pc.utf8_slice_codeunits(arr, 0, max_str_chars),
+        arr,
+    )
+    vals = sliced.to_pylist()
+    for i in over_indices:
+        v = vals[i]
+        if isinstance(v, str):
+            vals[i] = f"{v}…"
+    return vals, over_indices
+
+
 def read_columns_for_physical_ids(
     columns: Sequence[ColumnRef],
     physical_row_ids: Sequence[int],
@@ -847,6 +888,9 @@ def read_columns_for_physical_ids(
     overlay: OverlayMapping | None = None,
     *,
     use_cache: bool = True,
+    max_str_chars: int | None = None,
+    truncated_out: set[tuple[int, str]] | None = None,
+    visual_row_offset: int = 0,
 ) -> dict[str, list[Any]]:
     """Read pure Python lists for `columns` at the given `physical_row_ids`.
 
@@ -927,10 +971,16 @@ def read_columns_for_physical_ids(
                 take = min(remaining, avail)
                 for local_i in missing_indices:
                     col_lists[local_i].extend([None] * take)
-                for (local_i, _col), col_arr in zip(valid_pairs, batch_arrays, strict=True):
-                    col_lists[local_i].extend(
-                        col_arr.slice(cur_offset, take).to_pylist()
+                base_pos = n_rows - remaining
+                for (local_i, col_ref), col_arr in zip(valid_pairs, batch_arrays, strict=True):
+                    vals, trunc_idx = _arrow_array_to_pylist_bounded(
+                        col_arr.slice(cur_offset, take), max_str_chars
                     )
+                    col_lists[local_i].extend(vals)
+                    if truncated_out is not None and trunc_idx:
+                        cid = col_ref.col_id
+                        for ti in trunc_idx:
+                            truncated_out.add((visual_row_offset + base_pos + ti, cid))
                 remaining -= take
                 cur_batch_idx += 1
                 cur_offset = 0
@@ -990,10 +1040,16 @@ def read_columns_for_physical_ids(
                 if all(0 <= off < batch_len for off in local_offsets):
                     idx_arr = pa.array(local_offsets, type=pa.int32())
                     for local_i, col_arr in cached_arrays:
-                        vals = pc.take(col_arr, idx_arr).to_pylist()
+                        vals, trunc_idx = _arrow_array_to_pylist_bounded(
+                            pc.take(col_arr, idx_arr), max_str_chars
+                        )
                         buf = col_buffers[local_i]
                         for pos, val in zip(out_positions, vals, strict=True):
                             buf[pos] = val
+                        if truncated_out is not None and trunc_idx:
+                            cid = file_cols[local_i].col_id
+                            for ti in trunc_idx:
+                                truncated_out.add((visual_row_offset + out_positions[ti], cid))
                 else:
                     valid_pos: list[int] = []
                     valid_off: list[int] = []
@@ -1004,10 +1060,16 @@ def read_columns_for_physical_ids(
                     if valid_off:
                         idx_arr = pa.array(valid_off, type=pa.int32())
                         for local_i, col_arr in cached_arrays:
-                            vals = pc.take(col_arr, idx_arr).to_pylist()
+                            vals, trunc_idx = _arrow_array_to_pylist_bounded(
+                                pc.take(col_arr, idx_arr), max_str_chars
+                            )
                             buf = col_buffers[local_i]
                             for pos, val in zip(valid_pos, vals, strict=True):
                                 buf[pos] = val
+                            if truncated_out is not None and trunc_idx:
+                                cid = file_cols[local_i].col_id
+                                for ti in trunc_idx:
+                                    truncated_out.add((visual_row_offset + valid_pos[ti], cid))
 
             for col, values in zip(file_cols, col_buffers, strict=True):
                 result[col.col_id] = values
@@ -1019,9 +1081,23 @@ def read_columns_for_physical_ids(
             if not col_edits:
                 continue
             buf = result[col.col_id]
+            cid = col.col_id
             for out_pos, pid in enumerate(physical_row_ids):
                 if pid in col_edits:
-                    buf[out_pos] = col_edits[pid]
+                    ov_val = col_edits[pid]
+                    if (
+                        max_str_chars is not None
+                        and max_str_chars > 0
+                        and isinstance(ov_val, str)
+                        and len(ov_val) > max_str_chars
+                    ):
+                        buf[out_pos] = f"{ov_val[:max_str_chars]}…"
+                        if truncated_out is not None:
+                            truncated_out.add((visual_row_offset + out_pos, cid))
+                    else:
+                        buf[out_pos] = ov_val
+                        if truncated_out is not None:
+                            truncated_out.discard((visual_row_offset + out_pos, cid))
 
     return result
 

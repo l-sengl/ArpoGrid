@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
 import time
@@ -66,6 +67,7 @@ from csv_editor.engine.importers import (
 from csv_editor.engine.jagged_repair import JaggedRepairConfig, JaggedRepairSummary
 from csv_editor.engine.recipe import Recipe, RecipeRunner
 from csv_editor.engine.types import (
+    OVERSIZED_CELL_DIAGNOSTIC_CHARS,
     SUSPICIOUS_MULTILINE_NEWLINE_THRESHOLD,
     CancelToken,
     ConcreteLineTerminator,
@@ -149,7 +151,13 @@ from csv_editor.ui.table_model import (
 )
 from csv_editor.ui.table_view import ROW_HEIGHT_PX as ROW_HEIGHT_PX
 from csv_editor.ui.table_view import SpreadsheetTableView
-from csv_editor.ui.workers import ProgressDialog, TaskCallable, TaskWorker
+from csv_editor.ui.workers import (
+    CellValueFetchRunnable,
+    CellValueFetchSignals,
+    ProgressDialog,
+    TaskCallable,
+    TaskWorker,
+)
 
 _PSUTIL_PROC: Any | None = None
 _DIRTY_SENTINEL: object = object()
@@ -251,6 +259,9 @@ def _detect_concrete_eol(
         except OSError:
             pass
     return "\r\n" if os.name == "nt" else "\n"
+
+
+_logger = logging.getLogger(__name__)
 
 
 class MainWindow(QMainWindow):
@@ -402,6 +413,14 @@ class MainWindow(QMainWindow):
             )
 
         self._formula_bar = FormulaBar(self)
+        self._formula_bar_fetch_seq: int = 0
+        self._formula_bar_fetch_cancel: CancelToken | None = None
+        self._formula_bar_fetch_signals = CellValueFetchSignals(self)
+        self._formula_bar_fetch_signals.loaded.connect(self._on_formula_bar_full_value_loaded)
+        self._formula_bar_fetch_signals.failed.connect(self._on_formula_bar_full_value_failed)
+        self._formula_bar_fetch_target: (
+            tuple[int, int, str, int | None, str | None, str, TableSnapshot, int, int] | None
+        ) = None
         self._formula_bar.commit_requested.connect(self._on_formula_bar_commit)
         self._formula_bar.commit_and_advance_requested.connect(
             self._on_formula_bar_commit_and_advance
@@ -640,6 +659,8 @@ class MainWindow(QMainWindow):
         self._stats_timer.stop()
         if self._stats_cancel is not None:
             self._stats_cancel.cancel()
+        self._cancel_formula_bar_fetch()
+        self._table_view._delegate._cancel_editor_fetch()  # noqa: SLF001
         if self._find_dialog is not None:
             self._find_dialog.close()
         for worker, _dialog in list(self._active_tasks):
@@ -1110,6 +1131,7 @@ class MainWindow(QMainWindow):
         *,
         replaces_document: bool = False,
         on_stale: Callable[[], None] | None = None,
+        show_error_dialog: bool = True,
     ) -> None:
         if replaces_document:
             self._ui_doc_generation += 1
@@ -1172,11 +1194,12 @@ class MainWindow(QMainWindow):
                 return
             if on_failed is not None:
                 on_failed(error_msg)
-            QMessageBox.critical(
-                self,
-                t("common.error"),
-                safe_plain_dialog_text(t("status.operation_failed", error=error_msg)),
-            )
+            if show_error_dialog:
+                QMessageBox.critical(
+                    self,
+                    t("common.error"),
+                    safe_plain_dialog_text(t("status.operation_failed", error=error_msg)),
+                )
 
         worker.signals.progress.connect(
             dialog.update_progress, Qt.ConnectionType.QueuedConnection
@@ -1603,8 +1626,37 @@ class MainWindow(QMainWindow):
                 )
             if diag.has_integrity_warnings:
                 self._show_import_integrity_warning(cfg, diag)
-            if diag.has_jagged_rows and self._user_config.warn_jagged_rows_on_import:
+            oversized_action_started = False
+            if diag.has_oversized_cells and not non_csv_source:
+                oversized_action_started = self._show_oversized_cells_warning(
+                    cfg, diag, open_mode=resolved_mode
+                )
+            if (
+                not oversized_action_started
+                and diag.has_jagged_rows
+                and self._user_config.warn_jagged_rows_on_import
+            ):
                 self._show_jagged_rows_warning(cfg, diag, open_mode=resolved_mode)
+
+        def _on_import_failed(error_msg: str) -> None:
+            self._restore_previous_lock_state(*prev_lock, staged_lock=staged_lock)
+            low_err = error_msg.lower()
+            is_giant_row_err = (
+                not non_csv_source
+                and (
+                    "field larger than field limit" in low_err
+                    or "ram-limit" in low_err
+                    or "ram limit" in low_err
+                )
+            )
+            if is_giant_row_err:
+                self._show_giant_row_import_recovery(cfg, error_msg, open_mode=resolved_mode)
+            else:
+                QMessageBox.critical(
+                    self,
+                    t("common.error"),
+                    safe_plain_dialog_text(t("status.operation_failed", error=error_msg)),
+                )
 
         self._run_background_task(
             title=t("tasks.import_title"),
@@ -1616,11 +1668,10 @@ class MainWindow(QMainWindow):
             on_cancelled=lambda: self._restore_previous_lock_state(
                 *prev_lock, staged_lock=staged_lock
             ),
-            on_failed=lambda _err: self._restore_previous_lock_state(
-                *prev_lock, staged_lock=staged_lock
-            ),
+            on_failed=_on_import_failed,
             on_stale=lambda: self._release_staged_lock(staged_lock),
             replaces_document=True,
+            show_error_dialog=False,
         )
         return True
 
@@ -1714,6 +1765,122 @@ class MainWindow(QMainWindow):
 
         if box.clickedButton() is btn_repair:
             self.open_jagged_repair_dialog(cfg, open_mode=open_mode)
+
+    def _prompt_truncation_limit(self) -> int | None:
+        limit, ok = QInputDialog.getInt(
+            self,
+            t("dialogs.oversized_cells_warning.limit_title"),
+            t("dialogs.oversized_cells_warning.limit_label"),
+            OVERSIZED_CELL_DIAGNOSTIC_CHARS,
+            16,
+            10_000_000,
+            1000,
+        )
+        return int(limit) if ok else None
+
+    def _truncate_oversized_cells_async(self, max_chars: int) -> None:
+        def _on_done(result: tuple[TableSnapshot, int]) -> None:
+            new_snap, count = result
+            if count > 0:
+                self._model.set_snapshot(new_snap)
+                self._update_ui_state()
+                self._sync_formula_bar_from_current_cell()
+            self.statusBar().showMessage(
+                t("status.truncated_cells", count=count, limit=max_chars), 6000
+            )
+
+        self._run_background_task(
+            title=t("tasks.truncate_title"),
+            initial_message=t("tasks.truncate_init", limit=max_chars),
+            fn=lambda cancel, progress: self._engine.truncate_oversized_cells(
+                max_chars, cancel=cancel, progress=progress
+            ),
+            on_finished=_on_done,
+        )
+
+    def _show_oversized_cells_warning(
+        self,
+        cfg: CsvImportConfig,
+        diag: ImportDiagnostics,
+        *,
+        open_mode: Literal["normal", "read_only", "working_copy"] = "normal",
+    ) -> bool:
+        """Warn when cells exceed 65,535 chars; return True if a follow-up action started."""
+        box = QMessageBox(self)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(t("dialogs.oversized_cells_warning.title"))
+        box.setText(
+            t(
+                "dialogs.oversized_cells_warning.message",
+                count=diag.oversized_cell_count,
+                threshold=OVERSIZED_CELL_DIAGNOSTIC_CHARS,
+                max_chars=diag.max_cell_chars,
+            )
+        )
+        btn_keep = box.addButton(
+            t("dialogs.oversized_cells_warning.keep_btn"), QMessageBox.ButtonRole.AcceptRole
+        )
+        btn_repair = box.addButton(
+            t("dialogs.oversized_cells_warning.repair_btn"), QMessageBox.ButtonRole.ActionRole
+        )
+        btn_truncate = None
+        if open_mode != "read_only":
+            btn_truncate = box.addButton(
+                t("dialogs.oversized_cells_warning.truncate_btn"),
+                QMessageBox.ButtonRole.DestructiveRole,
+            )
+        box.setDefaultButton(btn_keep)
+        box.exec()
+
+        clicked = box.clickedButton()
+        if clicked is btn_repair:
+            self.open_jagged_repair_dialog(cfg, open_mode=open_mode)
+            return True
+        if btn_truncate is not None and clicked is btn_truncate:
+            limit = self._prompt_truncation_limit()
+            if limit is not None:
+                self._truncate_oversized_cells_async(limit)
+                return True
+        return False
+
+    def _show_giant_row_import_recovery(
+        self,
+        cfg: CsvImportConfig,
+        error_msg: str,
+        *,
+        open_mode: Literal["normal", "read_only", "working_copy"] = "normal",
+    ) -> None:
+        """Offer structure repair or truncated re-import when a giant row aborts import."""
+        box = QMessageBox(self)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(t("dialogs.oversized_cells_warning.recovery_title"))
+        box.setText(
+            t("dialogs.oversized_cells_warning.recovery_message", error=error_msg)
+        )
+        btn_repair = box.addButton(
+            t("dialogs.oversized_cells_warning.repair_btn"), QMessageBox.ButtonRole.ActionRole
+        )
+        btn_reimport = box.addButton(
+            t("dialogs.oversized_cells_warning.reimport_truncate_btn"),
+            QMessageBox.ButtonRole.DestructiveRole,
+        )
+        btn_cancel = box.addButton(
+            t("dialogs.oversized_cells_warning.cancel_btn"), QMessageBox.ButtonRole.RejectRole
+        )
+        box.setDefaultButton(btn_repair)
+        box.exec()
+
+        clicked = box.clickedButton()
+        if clicked is btn_repair:
+            self.open_jagged_repair_dialog(cfg, open_mode=open_mode)
+        elif clicked is btn_reimport:
+            limit = self._prompt_truncation_limit()
+            if limit is not None:
+                self.load_csv_config(replace(cfg, max_cell_chars=limit), open_mode=open_mode)
+        elif clicked is btn_cancel:
+            return
 
     def open_jagged_repair_dialog(
         self,
@@ -3373,9 +3540,11 @@ class MainWindow(QMainWindow):
         if cur.isValid():
             self._on_current_cell_changed(cur.row(), cur.column(), report_error=report_error)
         else:
+            self._cancel_formula_bar_fetch()
             self._formula_bar.set_cell_context(-1, -1, "")
 
     def _on_header_cell_changed(self, col_idx: int) -> None:
+        self._cancel_formula_bar_fetch()
         snap = self._model.snapshot
         if snap is None or col_idx < 0 or col_idx >= len(snap.columns):
             if col_idx < 0:
@@ -3422,9 +3591,71 @@ class MainWindow(QMainWindow):
         if show_status:
             self.statusBar().showMessage(msg, 8000)
 
+    def _cancel_formula_bar_fetch(self) -> None:
+        if self._formula_bar_fetch_cancel is not None:
+            self._formula_bar_fetch_cancel.cancel()
+            self._formula_bar_fetch_cancel = None
+        self._formula_bar_fetch_target = None
+
+    def _on_formula_bar_full_value_failed(
+        self, seq: int, row: int, col_id: str, error: str
+    ) -> None:
+        if seq != self._formula_bar_fetch_seq or self._formula_bar_fetch_target is None:
+            return
+        t_row, _t_col, t_cid, *_rest = self._formula_bar_fetch_target
+        if t_row != row or t_cid != col_id:
+            return
+        self._formula_bar_fetch_target = None
+        _logger.warning(
+            "FormulaBar async cell fetch failed at row=%d col_id=%s: %s",
+            row,
+            col_id,
+            error,
+        )
+        self.statusBar().showMessage(t("status.operation_failed", error=error), 6000)
+
+    def _on_formula_bar_full_value_loaded(
+        self, seq: int, row: int, col_id: str, value: object
+    ) -> None:
+        if seq != self._formula_bar_fetch_seq or self._formula_bar_fetch_target is None:
+            return
+        (
+            t_row,
+            t_col,
+            t_cid,
+            disp_row,
+            addr_text,
+            addr_tip,
+            t_snap,
+            t_ver,
+            t_doc_gen,
+        ) = self._formula_bar_fetch_target
+        if t_row != row or t_cid != col_id:
+            return
+        self._formula_bar_fetch_target = None
+        if self._ui_doc_generation != t_doc_gen:
+            return
+        snap = self._model.snapshot
+        if snap is None or snap is not t_snap or snap.overlay_version != t_ver:
+            return
+        if self._table_view.is_header_focused():
+            return
+        cur = self._table_view.currentIndex()
+        if not cur.isValid() or cur.row() != t_row or cur.column() != t_col:
+            return
+        self._formula_bar.set_cell_context(
+            t_row,
+            t_col,
+            "" if value is None else str(value),
+            display_row_1based=disp_row,
+            address_text=addr_text,
+            address_tooltip=addr_tip,
+        )
+
     def _on_current_cell_changed(
         self, row: int, col: int, report_error: bool = False
     ) -> None:
+        self._cancel_formula_bar_fetch()
         snap = self._model.snapshot
         if (
             snap is None
@@ -3459,14 +3690,55 @@ class MainWindow(QMainWindow):
             return
         idx = self._model.index(row, col)
         val = self._model.data(idx, Qt.ItemDataRole.EditRole)
-        self._formula_bar.set_cell_context(
-            row,
-            col,
-            "" if val is None else str(val),
-            display_row_1based=disp_row,
-            address_text=addr_text,
-            address_tooltip=addr_tip,
-        )
+        val_str = "" if val is None else str(val)
+        if (
+            0 <= col < len(snap.columns)
+            and self._model.is_cell_truncated(row, col)
+            and not self._model.has_formula_at(row, col)
+        ):
+            col_id = snap.columns[col].col_id
+            self._formula_bar.set_cell_context(
+                row,
+                col,
+                val_str,
+                display_row_1based=disp_row,
+                address_text=addr_text,
+                address_tooltip=addr_tip,
+                force_readonly=True,
+            )
+            self._formula_bar_fetch_seq += 1
+            tok = CancelToken()
+            self._formula_bar_fetch_cancel = tok
+            self._formula_bar_fetch_target = (
+                row,
+                col,
+                col_id,
+                disp_row,
+                addr_text,
+                addr_tip,
+                snap,
+                snap.overlay_version,
+                self._ui_doc_generation,
+            )
+            QThreadPool.globalInstance().start(
+                CellValueFetchRunnable(
+                    engine=self._engine,
+                    request_seq=self._formula_bar_fetch_seq,
+                    visual_row=row,
+                    col_id=col_id,
+                    cancel_token=tok,
+                    signals=self._formula_bar_fetch_signals,
+                )
+            )
+        else:
+            self._formula_bar.set_cell_context(
+                row,
+                col,
+                val_str,
+                display_row_1based=disp_row,
+                address_text=addr_text,
+                address_tooltip=addr_tip,
+            )
         self._report_formula_error_for_cell(row, col, show_status=report_error)
 
     def _on_formula_bar_cancel(self) -> None:

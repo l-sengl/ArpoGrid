@@ -299,19 +299,22 @@ def test_long_cells_over_32kb_not_truncated_in_editors_or_formula_bar(
         view.setCurrentIndex(idx00)
         win._on_current_cell_changed(0, 0)
 
-        # FormulaBar preserves full 50,005 chars (> Qt's 32,767 default limit)
-        assert len(win.formula_bar.input_edit.text()) == len(long_val)
+        # FormulaBar preserves full 50,005 chars (> Qt's 32,767 default limit; loaded async via 53c)
+        qtbot.waitUntil(
+            lambda: len(win.formula_bar.input_edit.text()) == len(long_val),
+            timeout=5000,
+        )
         assert win.formula_bar.input_edit.text().endswith("_TAIL")
         win.formula_bar.input_edit.setText(long_val + "!")
         win.formula_bar.commit_requested.emit("fx", win.formula_bar.input_edit.text())
         page = engine.fetch_page(0, 1)
         assert page[snap.columns[0].col_id][0] == long_val + "!"
 
-        # Inline cell editor preserves full > 50,000 chars
+        # Inline cell editor preserves full > 50,000 chars (loaded async via 53c)
         view.edit(idx00)
         cell_ed = view._delegate.active_editor
         assert isinstance(cell_ed, QLineEdit)
-        assert len(cell_ed.text()) == len(long_val) + 1
+        qtbot.waitUntil(lambda: len(cell_ed.text()) == len(long_val) + 1, timeout=5000)
         assert cell_ed.text().endswith("_TAIL!")
         cell_ed.setText(long_val + "!!")
         view.commit_active_editor()

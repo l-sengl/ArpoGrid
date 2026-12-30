@@ -190,6 +190,7 @@
   },
   "status": {
     "no_file": "Keine Datei geladen",
+    "truncated_cells": "{count:,} überlange Zelle(n) auf maximal {limit:,} Zeichen gekürzt.",
     "ram_initial": "RAM: -- MB",
     "ram_telemetry": "RAM: {rss:,.0f} MB | Cache: {used:,.0f} / {budget:,.0f} MB [{mode}]",
     "rows_cols": "Zeilen: {total:,} | Spalten: {cols}",
@@ -237,6 +238,8 @@
     "stats_max": "Max: {val}"
   },
   "tasks": {
+    "truncate_title": "Überlange Zellen kürzen",
+    "truncate_init": "Kürze überlange Zellen auf {limit:,} Zeichen...",
     "recalc_formulas_title": "Formeln neu berechnen",
     "recalc_formulas_init": "Berechne Zellformeln neu...",
     "import_title": "CSV importieren",
@@ -860,6 +863,19 @@
       "suspicious_multiline": "• Verdächtig große mehrzeilige Zelle(n): {count:,} Zelle(n) enthalten mehr als {threshold:,} Zeilenumbrüche — dies kann auf ein fehlendes oder nicht maskiertes Anführungszeichen in der Quelldatei hinweisen.",
       "ok_btn": "OK"
     },
+    "oversized_cells_warning": {
+      "title": "Überlange Zellen erkannt",
+      "message": "Achtung: {count:,} Zelle(n) überschreiten eine Länge von {threshold:,} Zeichen (längste Zelle: {max_chars:,} Zeichen).\n\nHäufige Ursache ist ein nicht geschlossenes Anführungszeichen oder ein großer eingebetteter Datenblock. Die Tabelle zeigt überlange Zellen gekürzt mit „…“ flüssig an; beim Kopieren (Strg+C) und Speichern bleibt der volle Inhalt erhalten.",
+      "keep_btn": "Unverändert behalten",
+      "repair_btn": "Reparatur öffnen...",
+      "truncate_btn": "Auf Limit abschneiden...",
+      "limit_title": "Zelllänge begrenzen",
+      "limit_label": "Maximale Zeichenanzahl pro Zelle (Achtung: längere Inhalte werden abgeschnitten):",
+      "recovery_title": "Import wegen überlanger Zeile/Zelle abgebrochen",
+      "recovery_message": "{error}\n\nSie können die Datei über die Struktur-Reparatur (z. B. Quote-Reparatur / Anführungszeichen ignorieren) bereinigen oder mit einem Zeichenlimit pro Zelle neu importieren.",
+      "reimport_truncate_btn": "Mit Abschneiden neu importieren...",
+      "cancel_btn": "Abbrechen"
+    },
     "collapse_overlong": {
       "title": "Zellen / Überlange Zeilen einkürzen",
       "mode_group": "Modus",
@@ -971,6 +987,16 @@
     "common": {
       "cancelled": "Operation wurde abgebrochen.",
       "done": "Fertig."
+    },
+    "memory": {
+      "op_sort": "Sortierung",
+      "op_export": "CSV-Export",
+      "row_limit_unclosed_quote": "Ein einzelner CSV-Datensatz überschreitet das sichere RAM-Limit ({size_mb:,} MiB > {limit_mb:,} MiB) — vermutlich ein nicht geschlossenes Anführungszeichen. Öffnen Sie die Struktur-Reparatur oder importieren Sie mit Zeichenlimit.",
+      "row_limit_exceeded": "Eine einzelne CSV-Zeile überschreitet das sichere RAM-Limit ({size_mb:,} MiB > {limit_mb:,} MiB). Öffnen Sie die Struktur-Reparatur oder importieren Sie mit Zeichenlimit.",
+      "preflight_exceeded": "{operation} abgebrochen: Der geschätzte Spitzen-RAM-Bedarf (~{estimated_mb:,} MiB) überschreitet den sicher verfügbaren Arbeitsspeicher ({available_mb:,} MiB). Kürzen Sie überlange Zellen oder schließen Sie andere Anwendungen.",
+      "truncating_cells": "Kürze überlange Zellen in Spalte '{col}'...",
+      "truncating_done": "{count:,} überlange Zelle(n) gekürzt.",
+      "truncate_undo_desc": "Überlange Zellen auf {limit:,} Zeichen kürzen"
     },
     "sniffer": {
       "eol_mixed": "Gemischt"

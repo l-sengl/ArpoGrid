@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import csv
 import io
+import logging
 import re
 import sys
 from collections.abc import Callable, Sequence
@@ -27,6 +28,7 @@ from PySide6.QtCore import (
     QRect,
     QSize,
     Qt,
+    QThreadPool,
     Signal,
 )
 from PySide6.QtGui import (
@@ -78,6 +80,7 @@ from csv_editor.ui._header_row_bar import (
 )
 from csv_editor.ui._text_safety import MAX_EDITOR_TEXT_LENGTH
 from csv_editor.ui.table_model import VirtualCsvTableModel
+from csv_editor.ui.workers import CellValueFetchRunnable, CellValueFetchSignals
 
 # Windows-safe CSV field size limit (C long is 32-bit on 64-bit Windows).
 csv.field_size_limit(min(sys.maxsize, 2_147_483_647))
@@ -183,6 +186,9 @@ def _is_column_select_space_modifier(
     return False
 
 
+_logger = logging.getLogger(__name__)
+
+
 class _SpreadsheetItemDelegate(QStyledItemDelegate):
     """Delegate that intercepts Ctrl+Enter inside the cell editor to fill all selected cells."""
 
@@ -190,6 +196,14 @@ class _SpreadsheetItemDelegate(QStyledItemDelegate):
         super().__init__(table_view)
         self._table_view = table_view
         self._active_editor: QWidget | None = None
+        self._editor_fetch_seq: int = 0
+        self._editor_fetch_cancel: CancelToken | None = None
+        self._editor_fetch_signals = CellValueFetchSignals(self)
+        self._editor_fetch_signals.loaded.connect(self._on_editor_full_value_loaded)
+        self._editor_fetch_signals.failed.connect(self._on_editor_full_value_failed)
+        self._editor_fetch_target: tuple[int, int, str, TableSnapshot, int] | None = None
+        self._pending_typed_text: str | None = None
+        self._initial_trigger_event: QEvent | None = None
 
     @property
     def active_editor(self) -> QWidget | None:
@@ -197,6 +211,16 @@ class _SpreadsheetItemDelegate(QStyledItemDelegate):
             return self._active_editor
         self._active_editor = None
         return None
+
+    def set_pending_initial_typed_text(
+        self, text: str | None, trigger_event: QEvent | None = None
+    ) -> None:
+        """Record initial printable character from `AnyKeyPressed` while async fetch runs."""
+        self._pending_typed_text = text
+        self._initial_trigger_event = trigger_event
+
+    def is_editor_fetch_pending(self) -> bool:
+        return self._editor_fetch_target is not None
 
     def createEditor(
         self,
@@ -211,20 +235,139 @@ class _SpreadsheetItemDelegate(QStyledItemDelegate):
         self._active_editor = editor
         return editor
 
+    def _cancel_editor_fetch(self) -> None:
+        if self._editor_fetch_cancel is not None:
+            self._editor_fetch_cancel.cancel()
+            self._editor_fetch_cancel = None
+        self._editor_fetch_target = None
+        self._pending_typed_text = None
+        self._initial_trigger_event = None
+
+    def _on_editor_full_value_failed(
+        self, seq: int, row: int, col_id: str, error: str
+    ) -> None:
+        if seq != self._editor_fetch_seq or self._editor_fetch_target is None:
+            return
+        t_row, _t_col, t_cid, _t_snap, _t_ver = self._editor_fetch_target
+        if t_row != row or t_cid != col_id:
+            return
+        self._editor_fetch_target = None
+        self._pending_typed_text = None
+        self._initial_trigger_event = None
+        _logger.warning(
+            "Inline editor async cell fetch failed at row=%d col_id=%s: %s",
+            row,
+            col_id,
+            error,
+        )
+        editor = self.active_editor
+        if isinstance(editor, QLineEdit):
+            editor.setProperty("_oversized_fetching", False)
+            editor.setProperty("_oversized_readonly", True)
+            editor.setReadOnly(True)
+            editor.setToolTip(t("status.operation_failed", error=error))
+
+    def _on_editor_full_value_loaded(
+        self, seq: int, row: int, col_id: str, value: object
+    ) -> None:
+        if seq != self._editor_fetch_seq:
+            return
+        editor = self.active_editor
+        if not isinstance(editor, QLineEdit) or self._editor_fetch_target is None:
+            return
+        t_row, _t_col, t_cid, t_snap, t_ver = self._editor_fetch_target
+        if t_row != row or t_cid != col_id:
+            return
+        self._editor_fetch_target = None
+        pending_typed = self._pending_typed_text
+        self._pending_typed_text = None
+        self._initial_trigger_event = None
+        editor.setProperty("_oversized_fetching", False)
+
+        vmodel = self._table_view._get_virtual_model()
+        if (
+            self._table_view._is_read_only()
+            or vmodel is None
+            or vmodel.snapshot is not t_snap
+            or vmodel.snapshot.overlay_version != t_ver
+        ):
+            editor.setReadOnly(True)
+            editor.setProperty("_oversized_readonly", True)
+            return
+
+        text = "" if value is None else str(value)
+        if len(text) > MAX_EDITOR_TEXT_LENGTH:
+            cap = max(0, MAX_EDITOR_TEXT_LENGTH - 1)
+            preview = f"{text[:cap]}…" if cap > 0 else "…"
+            editor.setReadOnly(True)
+            editor.setProperty("_oversized_readonly", True)
+            editor.setText(preview)
+            return
+        editor.setReadOnly(False)
+        editor.setProperty("_oversized_readonly", False)
+        if pending_typed is not None:
+            editor.setText(pending_typed)
+            editor.setCursorPosition(len(pending_typed))
+        else:
+            editor.setText(text)
+            editor.selectAll()
+
     def setEditorData(
         self, editor: QWidget, index: QModelIndex | QPersistentModelIndex
     ) -> None:
         if isinstance(editor, QLineEdit):
+            pending_typed = self._pending_typed_text
+            initial_ev = self._initial_trigger_event
+            self._cancel_editor_fetch()
             raw_val = index.data(Qt.ItemDataRole.EditRole)
             text = "" if raw_val is None else str(raw_val)
-            if len(text) > MAX_EDITOR_TEXT_LENGTH:
-                # Guard against silent truncation on extreme >2M-char cells
+            vmodel = self._table_view._get_virtual_model()
+            engine = self._table_view._get_engine()
+            row = index.row()
+            col = index.column()
+            if (
+                vmodel is not None
+                and engine is not None
+                and vmodel.snapshot is not None
+                and 0 <= col < len(vmodel.snapshot.columns)
+                and vmodel.is_cell_truncated(row, col)
+                and not vmodel.has_formula_at(row, col)
+            ):
+                snap = vmodel.snapshot
+                col_id = snap.columns[col].col_id
                 editor.setReadOnly(True)
                 editor.setProperty("_oversized_readonly", True)
-                editor.setText(text[:MAX_EDITOR_TEXT_LENGTH])
+                editor.setProperty("_oversized_fetching", True)
+                editor.setText(text)
+                self._pending_typed_text = pending_typed
+                self._initial_trigger_event = initial_ev
+                self._editor_fetch_seq += 1
+                tok = CancelToken()
+                self._editor_fetch_cancel = tok
+                self._editor_fetch_target = (row, col, col_id, snap, snap.overlay_version)
+                QThreadPool.globalInstance().start(
+                    CellValueFetchRunnable(
+                        engine=engine,
+                        request_seq=self._editor_fetch_seq,
+                        visual_row=row,
+                        col_id=col_id,
+                        cancel_token=tok,
+                        signals=self._editor_fetch_signals,
+                    )
+                )
+                return
+            if len(text) > MAX_EDITOR_TEXT_LENGTH:
+                # Guard against silent truncation on extreme oversized cells
+                cap = max(0, MAX_EDITOR_TEXT_LENGTH - 1)
+                preview = f"{text[:cap]}…" if cap > 0 else "…"
+                editor.setReadOnly(True)
+                editor.setProperty("_oversized_readonly", True)
+                editor.setProperty("_oversized_fetching", False)
+                editor.setText(preview)
                 return
             editor.setReadOnly(False)
             editor.setProperty("_oversized_readonly", False)
+            editor.setProperty("_oversized_fetching", False)
             editor.setText(text)
             return
         super().setEditorData(editor, index)
@@ -243,6 +386,7 @@ class _SpreadsheetItemDelegate(QStyledItemDelegate):
         self, editor: QWidget, index: QModelIndex | QPersistentModelIndex
     ) -> None:
         if self._active_editor is editor:
+            self._cancel_editor_fetch()
             self._active_editor = None
         super().destroyEditor(editor, index)
 
@@ -250,6 +394,25 @@ class _SpreadsheetItemDelegate(QStyledItemDelegate):
         if event.type() == QEvent.Type.KeyPress and isinstance(event, QKeyEvent):
             key = event.key()
             mods = event.modifiers()
+            if isinstance(obj, QLineEdit) and bool(obj.property("_oversized_fetching")):
+                if event is self._initial_trigger_event:
+                    self._initial_trigger_event = None
+                    return True
+                if key == Qt.Key.Key_Backspace and self._pending_typed_text is not None:
+                    self._pending_typed_text = self._pending_typed_text[:-1]
+                    return True
+                txt = event.text()
+                if (
+                    txt
+                    and txt.isprintable()
+                    and not (
+                        mods
+                        & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)
+                    )
+                    and self._pending_typed_text is not None
+                ):
+                    self._pending_typed_text += txt
+                    return True
             if key == Qt.Key.Key_Tab:
                 if isinstance(obj, QWidget):
                     self.commitData.emit(obj)
@@ -270,6 +433,8 @@ class _SpreadsheetItemDelegate(QStyledItemDelegate):
                         obj.insert("\n")
                     return True
                 if _is_fill_selection_enter_modifier(mods):
+                    if isinstance(obj, QLineEdit) and bool(obj.property("_oversized_readonly")):
+                        return True
                     if isinstance(obj, QLineEdit):
                         text = obj.text()
                     else:
@@ -2594,6 +2759,35 @@ class SpreadsheetTableView(QTableView):
                 return True
         return super().event(event)
 
+    def edit(  # type: ignore[override]
+        self,
+        index: QModelIndex | QPersistentModelIndex,
+        trigger: QAbstractItemView.EditTrigger | None = None,
+        event: QEvent | None = None,
+    ) -> bool:
+        typed: str | None = None
+        trig_ev: QEvent | None = None
+        if (
+            trigger == QAbstractItemView.EditTrigger.AnyKeyPressed
+            and isinstance(event, QKeyEvent)
+        ):
+            txt = event.text()
+            if txt and txt.isprintable():
+                typed = txt
+                trig_ev = event
+        self._delegate.set_pending_initial_typed_text(typed, trig_ev)
+        try:
+            if trigger is None:
+                return bool(
+                    super().edit(
+                        index, QAbstractItemView.EditTrigger.AllEditTriggers, None
+                    )
+                )
+            return bool(super().edit(index, trigger, event))
+        finally:
+            if not self._delegate.is_editor_fetch_pending():
+                self._delegate.set_pending_initial_typed_text(None)
+
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
         if self.is_header_focused():
             if self._handle_header_key_press(event):
@@ -3328,7 +3522,10 @@ class SpreadsheetTableView(QTableView):
             if on_copied is not None:
                 on_copied(snap)
 
-        if est_cells > 50_000 and self._task_runner is not None:
+        has_oversized = model.has_truncated_in_ranges(norm_ranges) or (
+            not model.is_range_fully_cached(norm_ranges) and est_cells > 1_000
+        )
+        if (est_cells > 50_000 or has_oversized) and self._task_runner is not None:
             self._task_runner(
                 t("table.copy_async_title"),
                 t("table.copy_async_msg", count=row_count),

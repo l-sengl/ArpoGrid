@@ -428,12 +428,17 @@ class CsvEngine:
             return self._current_snapshot
 
     def fetch_page(
-        self, start_visual_row: int, count: int, col_ids: list[str] | None = None
+        self, start_visual_row: int, count: int, col_ids: list[str] | None = None, *,
+        max_display_chars: int | None = None, truncated_out: set[tuple[int, str]] | None = None,
     ) -> dict[str, list[Any]]:
         return self._pin_read(lambda s, ov: _arrow_utils.fetch_page_from_snapshot(
-            s, ov, self._temp_store, start_visual_row, count, col_ids
+            s, ov, self._temp_store, start_visual_row, count, col_ids,
+            max_display_chars=max_display_chars, truncated_out=truncated_out,
         ))
-
+    def get_cell_value(self, visual_row: int, col_id: str) -> Any:
+        return self._pin_read(lambda s, ov: _arrow_utils.get_cell_value_from_snapshot(
+            s, ov, self._temp_store, visual_row, col_id
+        ))
     def fetch_page_formulas(
         self, start_visual_row: int, count: int, col_ids: list[str] | None = None
     ) -> dict[tuple[int, str], str]:
@@ -441,38 +446,45 @@ class CsvEngine:
             return {} if p is None else _arrow_utils.fetch_page_formulas_from_snapshot(
                 p[0], p[2], self._temp_store, start_visual_row, count, col_ids
             )
-
     def fetch_page_with_formulas(
-        self, start_visual_row: int, count: int, col_ids: list[str] | None = None
+        self, start_visual_row: int, count: int, col_ids: list[str] | None = None, *,
+        max_display_chars: int | None = None, truncated_out: set[tuple[int, str]] | None = None,
     ) -> tuple[dict[str, list[Any]], dict[tuple[int, str], str]]:
         with self._pin_snapshot_with_formulas() as (s, ov, f):
             return _arrow_utils.fetch_page_with_formulas_from_snapshot(
-                s, ov, f, self._temp_store, start_visual_row, count, col_ids
+                s, ov, f, self._temp_store, start_visual_row, count, col_ids,
+                max_display_chars=max_display_chars, truncated_out=truncated_out,
             )
-
     def fetch_page_bundle(
-        self, start_visual_row: int, count: int, col_ids: list[str] | None = None
+        self, start_visual_row: int, count: int, col_ids: list[str] | None = None, *,
+        max_display_chars: int | None = None, truncated_out: set[tuple[int, str]] | None = None,
     ) -> tuple[dict[str, list[Any]], dict[tuple[int, str], str], list[int] | None]:
         with self._pin_snapshot_with_formulas() as (s, ov, f):
             return _arrow_utils.fetch_page_bundle_from_snapshot(
-                s, ov, f, self._temp_store, start_visual_row, count, col_ids
+                s, ov, f, self._temp_store, start_visual_row, count, col_ids,
+                max_display_chars=max_display_chars, truncated_out=truncated_out,
             )
-
+    def truncate_oversized_cells(
+        self, max_chars: int, cancel: CancelToken | None = None,
+        progress: ProgressCallback = noop_progress,
+    ) -> tuple[TableSnapshot, int]:
+        with self._staging_op(), self._pin_snapshot_with_formulas() as (snap, ov, cur_f):
+            return _lifecycle.execute_truncate_oversized_cells(
+                snap=snap, ov=ov, cur_f=cur_f, max_chars=max_chars, temp_store=self._temp_store,
+                commit_with_overlay=self._commit_with_overlay, cancel=cancel, progress=progress,
+            )
     def find_visual_row_for_unfiltered_row(
         self, unfiltered_row_1based: int
     ) -> tuple[int, bool, int]:
         fn = _arrow_utils.find_visual_row_for_unfiltered_row_from_snapshot
         return self._pin_read(lambda s, _: fn(s, self._temp_store, unfiltered_row_1based))
-
     def has_cell_formulas(self) -> bool: return self.active_formula_count() > 0
-
     def active_formula_count(self) -> int:
         with self._lock:
             s = self._current_snapshot
             return 0 if s is None else _formula_recalc.count_active_formulas(
                 self._formulas.get(s.overlay_version)
             )
-
     def get_last_recalc_summary(self) -> tuple[int, int, int, bool]:
         with self._lock:
             return _formula_recalc.recalc_summary_tuple(self._last_recalc_info)
@@ -792,7 +804,6 @@ class CsvEngine:
     @staticmethod
     def get_regex_fallback_warning(pattern: str, case_sensitive: bool = False) -> str | None:
         return operations.get_regex_fallback_warning(pattern, case_sensitive=case_sensitive)
-
     def apply_filters_and_sort(
         self, filters: list[eng_types.FilterCondition], sorts: list[eng_types.SortSpec],
         cancel: CancelToken | None = None, progress: ProgressCallback = noop_progress,
@@ -807,7 +818,6 @@ class CsvEngine:
                 commit_with_overlay=self._commit_with_overlay, push_snapshot=self._push_snapshot,
                 cancel=cancel, progress=progress,
             )
-
     def distinct_column_sample(
         self, col_id: str, limit: int = 1_000, cancel: CancelToken | None = None,
         progress: ProgressCallback = noop_progress, cascade: bool = True,
@@ -817,7 +827,6 @@ class CsvEngine:
                 snap, col_id, limit, ov, self._temp_store,
                 cancel=cancel, progress=progress, cascade=cascade,
             )
-
     def find_next(
         self, query: str, start_row: int, start_col: int,
         col_ids: list[str] | None = None, regex: bool = False, case_sensitive: bool = False,
@@ -829,7 +838,6 @@ class CsvEngine:
                 snap, query, start_row, start_col, col_ids, regex, case_sensitive,
                 ov, self._temp_store, cancel=cancel, selection_blocks=selection_blocks,
             )
-
     def replace_all(
         self, query: str, replacement: str, col_ids: list[str] | None = None,
         regex: bool = False, case_sensitive: bool = False,
@@ -845,7 +853,6 @@ class CsvEngine:
                 case_sensitive=case_sensitive, cancel=cancel, progress=progress,
                 selection_blocks=selection_blocks,
             )
-
     def compute_selection_stats(
         self, row_ranges: list[slice], col_ids: list[str],
         cancel: CancelToken | None = None, progress: ProgressCallback = noop_progress,
@@ -1090,16 +1097,12 @@ class CsvEngine:
                 import_config=dict(self._recipe_import_config),
                 steps=steps, export_config=dict(self._recipe_export_config),
             )
-
     def get_memory_status(self) -> eng_types.MemoryStatus:
         return self._temp_store.get_memory_status()
     def set_memory_mode(
         self, mode: eng_types.MemoryMode, custom_budget_mb: int | None = None
     ) -> eng_types.MemoryStatus:
         return self._temp_store.set_memory_mode(mode, custom_budget_mb=custom_budget_mb)
-
-    # --- Jagged-Row Grid Repair (Weg 1A & Weg 1B, Phase 34) ---
-
     def _run_jagged_op(
         self, op_fn: Callable[..., Any], empty_tail: tuple[Any, ...], cancel: CancelToken | None,
     ) -> tuple[Any, ...]:
@@ -1112,7 +1115,6 @@ class CsvEngine:
                     res[0], source_snapshot=snap, overlay=res[1], formulas=res[2], cancel=cancel
                 ), *res[3:],
             )
-
     def collapse_cells_and_shift_left(
         self, *, mode: jagged_repair.CollapseMode, start_col_idx: int,
         end_col_idx: int | None = None, target_col_count: int | None = None,
@@ -1129,14 +1131,12 @@ class CsvEngine:
             ), (0, 0), cancel,
         )
         return out[0], out[1], out[2]
-
     def preview_merge_next_unfiltered_row(
         self, visual_row: int, col_idx: int
     ) -> jagged_repair.MergeRowPreview:
         return self._pin_read(lambda s, ov: jagged_repair.inspect_merge_next_unfiltered_row(
             s, visual_row, col_idx, ov, self._temp_store
         ))
-
     def merge_next_unfiltered_row(
         self, visual_row: int, col_idx: int, *, allow_overwrite: bool = False,
         cancel: CancelToken | None = None, progress: ProgressCallback = noop_progress,

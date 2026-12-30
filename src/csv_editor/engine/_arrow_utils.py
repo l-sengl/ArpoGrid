@@ -853,6 +853,9 @@ def fetch_page_from_snapshot(
     start_visual_row: int,
     count: int,
     col_ids: list[str] | None = None,
+    *,
+    max_display_chars: int | None = None,
+    truncated_out: set[tuple[int, str]] | None = None,
 ) -> dict[str, list[Any]]:
     """Fetch a visual-row slice as plain Python lists without exposing live Arrow buffers."""
     if col_ids is None:
@@ -872,7 +875,41 @@ def fetch_page_from_snapshot(
         if row_ids_path is not None
         else range(start, start + actual_count)
     )
-    return read_columns_for_physical_ids(target_cols, phys_ids, temp_store, overlay=overlay)
+    return read_columns_for_physical_ids(
+        target_cols,
+        phys_ids,
+        temp_store,
+        overlay=overlay,
+        max_str_chars=max_display_chars,
+        truncated_out=truncated_out,
+        visual_row_offset=start,
+    )
+
+
+def get_cell_value_from_snapshot(
+    snapshot: TableSnapshot,
+    overlay: Mapping[str, Mapping[int, Any]],
+    temp_store: TempStore,
+    visual_row: int,
+    col_id: str,
+) -> Any:
+    """Fetch the full, untruncated value of a single cell at ``(visual_row, col_id)``."""
+    if visual_row < 0 or visual_row >= snapshot.visible_rows:
+        return None
+    col_ref = next((c for c in snapshot.columns if c.col_id == col_id), None)
+    if col_ref is None:
+        return None
+    row_ids_path = active_row_ids_path(snapshot)
+    phys_ids: Sequence[int] = (
+        read_row_ids_slice(row_ids_path, visual_row, 1, temp_store)
+        if row_ids_path is not None
+        else range(visual_row, visual_row + 1)
+    )
+    if not phys_ids:
+        return None
+    data = read_columns_for_physical_ids((col_ref,), phys_ids, temp_store, overlay=overlay)
+    vals = data.get(col_id)
+    return vals[0] if vals else None
 
 
 def fetch_page_formulas_from_snapshot(
@@ -920,6 +957,9 @@ def fetch_page_bundle_from_snapshot(
     start_visual_row: int,
     count: int,
     col_ids: list[str] | None = None,
+    *,
+    max_display_chars: int | None = None,
+    truncated_out: set[tuple[int, str]] | None = None,
 ) -> tuple[dict[str, list[Any]], dict[tuple[int, str], str], list[int] | None]:
     """Fetch `(data, formulas, unfiltered_row_numbers_1based_or_None)` with a single row-ID read."""
     if col_ids is None:
@@ -955,7 +995,15 @@ def fetch_page_bundle_from_snapshot(
         if filtered_only:
             row_numbers = list(range(start + 1, start + actual_count + 1))
 
-    data = read_columns_for_physical_ids(target_cols, phys_ids, temp_store, overlay=overlay)
+    data = read_columns_for_physical_ids(
+        target_cols,
+        phys_ids,
+        temp_store,
+        overlay=overlay,
+        max_str_chars=max_display_chars,
+        truncated_out=truncated_out,
+        visual_row_offset=start,
+    )
     out_formulas: dict[tuple[int, str], str] = {}
     if formulas:
         allowed_cols = (
@@ -1067,6 +1115,9 @@ def fetch_page_with_formulas_from_snapshot(
     start_visual_row: int,
     count: int,
     col_ids: list[str] | None = None,
+    *,
+    max_display_chars: int | None = None,
+    truncated_out: set[tuple[int, str]] | None = None,
 ) -> tuple[dict[str, list[Any]], dict[tuple[int, str], str]]:
     """Fetch visual-row values and session-cached Calc formulas with a single row-ID lookup."""
     if col_ids is None:
@@ -1086,7 +1137,15 @@ def fetch_page_with_formulas_from_snapshot(
         if row_ids_path is not None
         else range(start, start + actual_count)
     )
-    data = read_columns_for_physical_ids(target_cols, phys_ids, temp_store, overlay=overlay)
+    data = read_columns_for_physical_ids(
+        target_cols,
+        phys_ids,
+        temp_store,
+        overlay=overlay,
+        max_str_chars=max_display_chars,
+        truncated_out=truncated_out,
+        visual_row_offset=start,
+    )
     out_formulas: dict[tuple[int, str], str] = {}
     if formulas:
         allowed_cols = (

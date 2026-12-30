@@ -190,6 +190,7 @@
   },
   "status": {
     "no_file": "No file loaded",
+    "truncated_cells": "Truncated {count:,} oversized cell(s) to at most {limit:,} characters.",
     "ram_initial": "RAM: -- MB",
     "ram_telemetry": "RAM: {rss:,.0f} MB | Cache: {used:,.0f} / {budget:,.0f} MB [{mode}]",
     "rows_cols": "Rows: {total:,} | Columns: {cols}",
@@ -237,6 +238,8 @@
     "stats_max": "Max: {val}"
   },
   "tasks": {
+    "truncate_title": "Truncate Oversized Cells",
+    "truncate_init": "Truncating oversized cells to {limit:,} characters...",
     "recalc_formulas_title": "Recalculate Formulas",
     "recalc_formulas_init": "Recalculating cell formulas...",
     "import_title": "Import CSV",
@@ -860,6 +863,19 @@
       "suspicious_multiline": "• Suspiciously large multiline cell(s): {count:,} cell(s) contain more than {threshold:,} line breaks — this may indicate a missing or unescaped quote in the source file.",
       "ok_btn": "OK"
     },
+    "oversized_cells_warning": {
+      "title": "Oversized Cells Detected",
+      "message": "Warning: {count:,} cell(s) exceed {threshold:,} characters in length (longest cell: {max_chars:,} characters).\n\nThis is often caused by an unclosed quote or a large embedded data block. The grid displays oversized cells smoothly truncated with \"…\"; copying (Ctrl+C) and saving preserve the full content.",
+      "keep_btn": "Keep Unchanged",
+      "repair_btn": "Open Repair...",
+      "truncate_btn": "Truncate to Limit...",
+      "limit_title": "Limit Cell Length",
+      "limit_label": "Maximum characters per cell (Warning: longer values will be truncated):",
+      "recovery_title": "Import Aborted Due to Oversized Row/Cell",
+      "recovery_message": "{error}\n\nYou can clean the file with Structure Repair (e.g. quote repair / ignore quotes) or re-import with a per-cell character limit.",
+      "reimport_truncate_btn": "Re-import with Truncation...",
+      "cancel_btn": "Cancel"
+    },
     "collapse_overlong": {
       "title": "Collapse Cells / Overlong Rows",
       "mode_group": "Mode",
@@ -971,6 +987,16 @@
     "common": {
       "cancelled": "Operation was cancelled.",
       "done": "Done."
+    },
+    "memory": {
+      "op_sort": "Sorting",
+      "op_export": "CSV Export",
+      "row_limit_unclosed_quote": "A single CSV record exceeds the safe RAM limit ({size_mb:,} MiB > {limit_mb:,} MiB) — likely an unclosed quotation mark. Open Structure Repair or re-import with a character limit.",
+      "row_limit_exceeded": "A single CSV row exceeds the safe RAM limit ({size_mb:,} MiB > {limit_mb:,} MiB). Open Structure Repair or re-import with a character limit.",
+      "preflight_exceeded": "{operation} aborted: estimated peak RAM (~{estimated_mb:,} MiB) exceeds safely available memory ({available_mb:,} MiB). Truncate oversized cells or close other applications.",
+      "truncating_cells": "Truncating oversized cells in column '{col}'...",
+      "truncating_done": "Truncated {count:,} oversized cell(s).",
+      "truncate_undo_desc": "Truncate oversized cells to {limit:,} chars"
     },
     "sniffer": {
       "eol_mixed": "Mixed"
