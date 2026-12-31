@@ -901,7 +901,6 @@ class CsvEngine:
                 s, n, offset, on_visible_only, self._temp_store, cancel=cancel, progress=progress
             ), lambda: _columns.build_delete_nth_recipe_step(n, offset, on_visible_only), cancel
         )
-
     def deduplicate(
         self, subset_col_ids: list[str], keep: Literal["first", "last"] = "first",
         cancel: CancelToken | None = None, progress: ProgressCallback = noop_progress,
@@ -916,7 +915,6 @@ class CsvEngine:
             return self._push_snapshot(
                 new_snap, recipe_steps=[step], expected_snapshot=snap, cancel=cancel
             ), removed
-
     def _run_col_transform(
         self, op_fn: Callable[[TableSnapshot, EditOverlay], tuple[Any, EditOverlay]],
         desc: str, step_fn: Callable[[TableSnapshot], RecipeStep],
@@ -931,7 +929,6 @@ class CsvEngine:
                 snap, source_snapshot=snap, description=desc, columns=new_cols, overlay=new_ov,
                 drop_formula_cols=drop_cols, recipe_steps=[step_fn(snap)], cancel=cancel,
             )
-
     def transform_text(
         self, col_ids: list[str], mode: eng_types.TextTransformMode,
         cancel: CancelToken | None = None, progress: ProgressCallback = noop_progress,
@@ -939,12 +936,10 @@ class CsvEngine:
         return self._run_col_transform(
             lambda s, ov: operations.transform_text_op(
                 s, col_ids, mode, ov, self._temp_store, cancel=cancel, progress=progress
-            ),
-            t("engine.csv_engine.text_transform_desc", mode=mode),
+            ), t("engine.csv_engine.text_transform_desc", mode=mode),
             lambda s: _columns.build_transform_text_recipe_step(s, col_ids, mode),
             col_ids, cancel, skip_unchanged=True,
         )
-
     def split_text_to_columns(
         self, col_id: str, delimiter: str, max_splits: int = 0,
         cancel: CancelToken | None = None, progress: ProgressCallback = noop_progress,
@@ -952,15 +947,12 @@ class CsvEngine:
     ) -> TableSnapshot:
         return self._run_col_transform(
             lambda s, ov: operations.split_text_to_columns_op(
-                s, col_id, delimiter, max_splits, ov, self._temp_store,
-                cancel=cancel, progress=progress, trim_whitespace=trim_whitespace,
-                quote_char=quote_char,
-            ),
-            t("engine.csv_engine.split_desc"),
+                s, col_id, delimiter, max_splits, ov, self._temp_store, cancel=cancel,
+                progress=progress, trim_whitespace=trim_whitespace, quote_char=quote_char,
+            ), t("engine.csv_engine.split_desc"),
             lambda s: _columns.build_split_text_recipe_step(
                 s, col_id, delimiter, max_splits, trim_whitespace, quote_char
-            ),
-            cancel=cancel,
+            ), cancel=cancel,
         )
 
     def preview_expression(
@@ -968,12 +960,9 @@ class CsvEngine:
         source_col_id: str | None = None, sample_rows: int = 20,
         cancel: eng_types.CancelToken | None = None,
     ) -> list[tuple[Any, Any]]:
-        with self._pin_snapshot() as (snap, ov):
-            return formulas.preview_expression_op(
-                snap, expr_text, mode, source_col_id, sample_rows, ov, self._temp_store,
-                cancel=cancel,
-            )
-
+        return self._pin_read(lambda s, ov: formulas.preview_expression_op(
+            s, expr_text, mode, source_col_id, sample_rows, ov, self._temp_store, cancel=cancel,
+        ))
     def apply_expression_column(
         self, target_col_name: str, overwrite_col_id: str | None, expr_text: str,
         mode: eng_types.ExpressionMode, only_visible: bool = False,
@@ -983,45 +972,55 @@ class CsvEngine:
             lambda s, ov: formulas.apply_expression_column_op(
                 s, target_col_name, overwrite_col_id, expr_text, mode, only_visible,
                 ov, self._temp_store, cancel=cancel, progress=progress,
-            ),
-            t("engine.csv_engine.calc_col_desc", name=target_col_name),
+            ), t("engine.csv_engine.calc_col_desc", name=target_col_name),
             lambda s: _columns.build_expression_column_recipe_step(
                 s, target_col_name, overwrite_col_id, expr_text, mode, only_visible
-            ),
-            [overwrite_col_id] if overwrite_col_id is not None else None, cancel,
+            ), [overwrite_col_id] if overwrite_col_id is not None else None, cancel,
         )
-
+    def sample_non_ascii_scan(
+        self, col_id: str, max_samples: int = 200, max_scan_batches: int = 20,
+        cancel_token: CancelToken | None = None, *, deep_scan: bool = False,
+        progress_cb: ProgressCallback | None = None,
+    ) -> mojibake.NonAsciiSampleResult:
+        return self._pin_read(lambda s, ov: _lifecycle.sample_non_ascii_scan_single_col(
+            s, col_id, ov, self._temp_store, max_samples, max_scan_batches,
+            cancel_token, deep_scan=deep_scan, progress=progress_cb or noop_progress,
+        ))
     def sample_non_ascii_values(
         self, col_id: str, max_samples: int = 200, max_scan_batches: int = 20,
-        cancel_token: CancelToken | None = None,
+        cancel_token: CancelToken | None = None, *, deep_scan: bool = False,
+        progress_cb: ProgressCallback | None = None,
     ) -> list[str]:
-        with self._pin_snapshot() as (snap, ov):
-            return _lifecycle.sample_non_ascii_single_col(
-                snap, col_id, ov, self._temp_store, max_samples, max_scan_batches, cancel_token
-            )
-
+        return self.sample_non_ascii_scan(
+            col_id, max_samples, max_scan_batches, cancel_token,
+            deep_scan=deep_scan, progress_cb=progress_cb).samples
+    def sample_non_ascii_scan_multi(
+        self, col_ids: list[str], max_samples: int = 200, max_scan_batches: int = 20,
+        cancel_token: CancelToken | None = None, *, deep_scan: bool = False,
+        progress_cb: ProgressCallback | None = None,
+    ) -> mojibake.NonAsciiSampleResult:
+        if not col_ids:
+            return mojibake.NonAsciiSampleResult([], [])
+        return self._pin_read(lambda s, ov: _columns.sample_non_ascii_scan_multi_op(
+            s, col_ids, ov, self._temp_store, max_samples=max_samples,
+            max_scan_batches=max_scan_batches, cancel_token=cancel_token,
+            deep_scan=deep_scan, progress=progress_cb or noop_progress))
     def sample_non_ascii_values_multi(
         self, col_ids: list[str], max_samples: int = 200, max_scan_batches: int = 20,
-        cancel_token: CancelToken | None = None,
+        cancel_token: CancelToken | None = None, *, deep_scan: bool = False,
+        progress_cb: ProgressCallback | None = None,
     ) -> list[str]:
-        if not col_ids:
-            return []
-        with self._pin_snapshot() as (snap, ov):
-            return _columns.sample_non_ascii_values_multi_op(
-                snap, col_ids, ov, self._temp_store, max_samples=max_samples,
-                max_scan_batches=max_scan_batches, cancel_token=cancel_token,
-            )
-
+        return self.sample_non_ascii_scan_multi(
+            col_ids, max_samples, max_scan_batches, cancel_token,
+            deep_scan=deep_scan, progress_cb=progress_cb).samples
     def analyze_mojibake(
         self, col_id: str, expected_chars: str = CHARSET_PRESETS["de"],
         max_samples: int = 200, max_scan_batches: int = 20,
         cancel_token: CancelToken | None = None,
     ) -> list[MojibakeCandidate]:
-        samples = self.sample_non_ascii_values(
-            col_id, max_samples, max_scan_batches, cancel_token=cancel_token
-        )
-        return mojibake.detect_mojibake_candidates(samples, expected_chars=expected_chars)
-
+        return mojibake.detect_mojibake_candidates(self.sample_non_ascii_values(
+            col_id, max_samples, max_scan_batches, cancel_token=cancel_token,
+        ), expected_chars=expected_chars)
     def apply_mojibake_repair(
         self, config: MojibakeRepairConfig,
         progress_cb: ProgressCallback | None = None, cancel_token: CancelToken | None = None,
@@ -1033,7 +1032,7 @@ class CsvEngine:
             )
             return snap if res is None else self._commit_with_overlay(
                 snap, source_snapshot=snap, description=res[2], columns=res[0], overlay=res[1],
-                drop_formula_cols=config.col_ids if config.in_place else None,
+                drop_formula_cols=(res[4] if (config.in_place and res[4]) else None),
                 recipe_steps=[res[3]], cancel=cancel_token,
             )
 

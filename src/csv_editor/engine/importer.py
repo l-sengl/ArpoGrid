@@ -1860,7 +1860,9 @@ def _try_polars_fast_import(
             hdr_row_bytes += len(headers[h_i].encode("utf-8"))
         if hdr_row_bytes > max_row_bytes:
             max_row_bytes = hdr_row_bytes
-    est_rows = max(batch_size, total_bytes // 48)
+    est_processed_bytes = 0
+    last_reported_pct = 2
+    total_bytes_safe = max(total_bytes, 1)
     can_have_multiline = cfg.quote_char is not None
     direct_pa_text = (
         pa_reader is not None
@@ -1870,7 +1872,7 @@ def _try_polars_fast_import(
     )
 
     def _write_df_chunk(chunk_df: pl.DataFrame) -> None:
-        nonlocal total_rows, suspicious_multiline_count, nul_byte_count
+        nonlocal total_rows, suspicious_multiline_count, nul_byte_count, est_processed_bytes
         nonlocal oversized_cell_count, max_cell_chars, max_row_bytes, truncated_cell_count
         chunk_start = total_rows
         widen_needed = False
@@ -2119,11 +2121,12 @@ def _try_polars_fast_import(
             arrays.append(arr)
         if batch_row_bytes_upper > max_row_bytes:
             max_row_bytes = batch_row_bytes_upper
+        est_processed_bytes += sum(int(a.nbytes) for a in arrays)
         group_writers.write_batch(arrays)
         total_rows += chunk_df.height
 
     def _write_pa_text_chunk(raw_arrays: list[pa.Array], n_rows: int) -> None:
-        nonlocal total_rows, suspicious_multiline_count, nul_byte_count
+        nonlocal total_rows, suspicious_multiline_count, nul_byte_count, est_processed_bytes
         nonlocal oversized_cell_count, max_cell_chars, max_row_bytes, truncated_cell_count
         out_arrays: list[pa.Array] = []
         batch_row_bytes_upper = 0
@@ -2159,6 +2162,7 @@ def _try_polars_fast_import(
             out_arrays.append(arr)
         if batch_row_bytes_upper > max_row_bytes:
             max_row_bytes = batch_row_bytes_upper
+        est_processed_bytes += sum(int(a.nbytes) for a in out_arrays)
         group_writers.write_batch(out_arrays)
         total_rows += n_rows
 
@@ -2233,7 +2237,14 @@ def _try_polars_fast_import(
                             )
                             pending_pa_rows = rem
 
-                pct = min(99, max(5, int((total_rows * 95) // max(est_rows, total_rows, 1))))
+                pct = min(
+                    99,
+                    max(
+                        last_reported_pct,
+                        int((est_processed_bytes * 95) // total_bytes_safe),
+                    ),
+                )
+                last_reported_pct = pct
                 progress(pct, t("engine.importer.turbo_progress", rows=total_rows))
                 if cancel is not None:
                     cancel.raise_if_cancelled()
@@ -2284,7 +2295,14 @@ def _try_polars_fast_import(
                             pending_dfs.append(combined.slice(offset, rem))
                             pending_rows = rem
 
-                pct = min(99, max(5, int((total_rows * 95) // max(est_rows, total_rows, 1))))
+                pct = min(
+                    99,
+                    max(
+                        last_reported_pct,
+                        int((est_processed_bytes * 95) // total_bytes_safe),
+                    ),
+                )
+                last_reported_pct = pct
                 progress(pct, t("engine.importer.turbo_progress", rows=total_rows))
                 if cancel is not None:
                     cancel.raise_if_cancelled()

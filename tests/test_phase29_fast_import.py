@@ -343,3 +343,51 @@ def test_eco_fast_import_1m_rows_stays_under_750mb_rss(
         assert first_page[snap.columns[1].col_id] == ["00000000", "00000001"]
         last_page = eng.fetch_page(rows - 1, 1, [c.col_id for c in snap.columns])
         assert last_page[snap.columns[0].col_id] == [str(rows - 1)]
+
+
+@pytest.mark.parametrize("all_as_text", [True, False])
+def test_fast_import_wide_rows_progress_reflects_bytes(
+    tmp_path: Path,
+    all_as_text: bool,
+) -> None:
+    from csv_editor.engine.importer import import_csv_to_ipc
+    from csv_editor.engine.temp_store import TempStore
+
+    csv_path = tmp_path / f"wide_{all_as_text}.csv"
+    payload = "x" * 500
+    rows = 10_000
+    with csv_path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write("id,text\n")
+        for i in range(rows):
+            fh.write(f"{i},{payload}\n")
+
+    cfg = CsvImportConfig(
+        path=csv_path,
+        encoding="utf-8",
+        delimiter=",",
+        quote_char='"',
+        line_terminator="\n",
+        has_header=True,
+        all_as_text=all_as_text,
+    )
+    reported: list[int] = []
+
+    def _on_progress(pct: int, _msg: str) -> None:
+        reported.append(pct)
+
+    with TempStore(temp_root=tmp_path / "temp", memory_mode="turbo") as store:
+        snap = import_csv_to_ipc(
+            cfg,
+            temp_store=store,
+            progress=_on_progress,
+            batch_size=4_096,
+            memory_mode="turbo",
+        )
+
+    assert snap.total_rows == rows
+    assert reported[-1] == 100
+    # Must be monotonically non-decreasing
+    assert reported == sorted(reported)
+    # With ~500-byte rows, intermediate progress before 100% must climb far beyond ~9%
+    intermediate = [p for p in reported if p < 100]
+    assert intermediate and max(intermediate) >= 60, f"Unexpected progress curve: {reported}"

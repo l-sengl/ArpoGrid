@@ -440,6 +440,34 @@ def should_gc_after_push_locked(
     )
 
 
+def sample_non_ascii_scan_single_col(
+    snap: TableSnapshot,
+    col_id: str,
+    ov: EditOverlay,
+    temp_store: TempStore,
+    max_samples: int,
+    max_scan_batches: int,
+    cancel_token: CancelToken | None,
+    *,
+    deep_scan: bool = False,
+    progress: eng_types.ProgressCallback = eng_types.noop_progress,
+) -> mojibake.NonAsciiSampleResult:
+    col_ref = next((c for c in snap.columns if c.col_id == col_id), None)
+    if col_ref is None:
+        raise KeyError(f"Unknown column id: {col_id!r}")
+    return mojibake.collect_non_ascii_scan_from_snapshot(
+        snapshot=snap,
+        col_ref=col_ref,
+        overlay=ov,
+        temp_store=temp_store,
+        max_samples=max_samples,
+        max_scan_batches=max_scan_batches,
+        cancel=cancel_token,
+        deep_scan=deep_scan,
+        progress=progress,
+    )
+
+
 def sample_non_ascii_single_col(
     snap: TableSnapshot,
     col_id: str,
@@ -448,19 +476,21 @@ def sample_non_ascii_single_col(
     max_samples: int,
     max_scan_batches: int,
     cancel_token: CancelToken | None,
+    *,
+    deep_scan: bool = False,
+    progress: eng_types.ProgressCallback = eng_types.noop_progress,
 ) -> list[str]:
-    col_ref = next((c for c in snap.columns if c.col_id == col_id), None)
-    if col_ref is None:
-        raise KeyError(f"Unknown column id: {col_id!r}")
-    return mojibake.collect_non_ascii_sample_from_snapshot(
-        snapshot=snap,
-        col_ref=col_ref,
-        overlay=ov,
-        temp_store=temp_store,
-        max_samples=max_samples,
-        max_scan_batches=max_scan_batches,
-        cancel=cancel_token,
-    )
+    return sample_non_ascii_scan_single_col(
+        snap,
+        col_id,
+        ov,
+        temp_store,
+        max_samples,
+        max_scan_batches,
+        cancel_token,
+        deep_scan=deep_scan,
+        progress=progress,
+    ).samples
 
 
 def import_csv_payload(
@@ -672,20 +702,23 @@ def mojibake_repair_payload(
     config: MojibakeRepairConfig,
     cancel: CancelToken | None,
     progress: eng_types.ProgressCallback,
-) -> tuple[tuple[eng_types.ColumnRef, ...], EditOverlay, str, RecipeStep] | None:
-    """Run mojibake repair and return commit metadata, or None when unchanged."""
+) -> tuple[tuple[eng_types.ColumnRef, ...], EditOverlay, str, RecipeStep, list[str]] | None:
+    """Run mojibake repair and return commit metadata + changed col_ids, or None on no-op."""
+    changed_cell_cids: set[str] = set()
     new_cols, new_ov, changed = mojibake.repair_column_mojibake_op(
         snapshot=snap, config=config, overlay=ov, temp_store=temp_store,
         cancel=cancel, progress=progress,
+        changed_cell_col_ids_out=changed_cell_cids,
     )
     if new_cols == snap.columns and new_ov is ov:
         return None
+    changed_cols_ordered = [c.col_id for c in snap.columns if c.col_id in changed_cell_cids]
     step = _columns.build_mojibake_repair_recipe_step(snap, config)
     desc = t(
         "engine.csv_engine.mojibake_desc",
         enc=config.encode_as, dec=config.decode_as, changed=changed,
     )
-    return new_cols, new_ov, desc, step
+    return new_cols, new_ov, desc, step, changed_cols_ordered
 
 
 def execute_commit_with_overlay(

@@ -16,7 +16,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, get_args
 
-from csv_editor.engine.mojibake import CHARSET_PRESETS, MojibakeRepairConfig
+from csv_editor.engine._codecs import canonical_codec_name, is_valid_text_codec
+from csv_editor.engine.mojibake import (
+    CHARSET_PRESETS,
+    MAX_MOJIBAKE_PASSES,
+    MojibakeRepairConfig,
+)
 from csv_editor.engine.types import (
     CancelToken,
     ColumnTargetType,
@@ -925,18 +930,48 @@ def _validate_recipe_step(step: RecipeStep, idx: int) -> None:
     elif kind == "mojibake_repair":
         if "cols" in p and p["cols"] is not None:
             _strict_str_list(p["cols"], f"{prefix}.params.cols")
+        eff_encode_as = "cp1252"
         if "encode_as" in p:
-            _strict_str(p["encode_as"], f"{prefix}.params.encode_as", allow_empty=False)
+            eff_encode_as = _strict_str(
+                p["encode_as"], f"{prefix}.params.encode_as", allow_empty=False
+            )
+            if not is_valid_text_codec(eff_encode_as):
+                raise ValueError(
+                    t(
+                        "engine.recipe.err_invalid_field",
+                        field=f"{prefix}.params.encode_as",
+                        reason=f"unsupported text codec {eff_encode_as!r}",
+                    )
+                )
+        eff_decode_as = "utf-8"
         if "decode_as" in p:
-            _strict_str(p["decode_as"], f"{prefix}.params.decode_as", allow_empty=False)
+            eff_decode_as = _strict_str(
+                p["decode_as"], f"{prefix}.params.decode_as", allow_empty=False
+            )
+            if not is_valid_text_codec(eff_decode_as):
+                raise ValueError(
+                    t(
+                        "engine.recipe.err_invalid_field",
+                        field=f"{prefix}.params.decode_as",
+                        reason=f"unsupported text codec {eff_decode_as!r}",
+                    )
+                )
+        if canonical_codec_name(eff_encode_as) == canonical_codec_name(eff_decode_as):
+            raise ValueError(
+                t(
+                    "engine.recipe.err_invalid_field",
+                    field=f"{prefix}.params.decode_as",
+                    reason="encode_as and decode_as must be different encodings",
+                )
+            )
         if "passes" in p:
             passes = _strict_int(p["passes"], f"{prefix}.params.passes")
-            if passes < 1:
+            if passes < 1 or passes > MAX_MOJIBAKE_PASSES:
                 raise ValueError(
                     t(
                         "engine.recipe.err_invalid_field",
                         field=f"{prefix}.params.passes",
-                        reason="must be >= 1",
+                        reason=f"must be between 1 and {MAX_MOJIBAKE_PASSES}",
                     )
                 )
         if "only_suspicious" in p:
@@ -945,6 +980,18 @@ def _validate_recipe_step(step: RecipeStep, idx: int) -> None:
             _strict_str(p["target_chars"], f"{prefix}.params.target_chars")
         if "in_place" in p:
             _strict_bool(p["in_place"], f"{prefix}.params.in_place")
+        if "new_col_suffix" in p:
+            suffix_val = _strict_opt_str(
+                p["new_col_suffix"], f"{prefix}.params.new_col_suffix", allow_empty=False
+            )
+            if suffix_val is not None and not suffix_val.strip():
+                raise ValueError(
+                    t(
+                        "engine.recipe.err_invalid_field",
+                        field=f"{prefix}.params.new_col_suffix",
+                        reason="must not be blank",
+                    )
+                )
 
     elif kind == "convert_date_format":
         if "cols" in p and p["cols"] is not None:
@@ -1475,6 +1522,9 @@ class RecipeRunner:
                 if raw_cols is not None
                 else [c.col_id for c in cols]
             )
+            raw_suffix = _strict_opt_str(
+                p.get("new_col_suffix"), "params.new_col_suffix", allow_empty=False
+            )
             cfg = MojibakeRepairConfig(
                 col_ids=col_ids,
                 encode_as=str(p.get("encode_as", "cp1252")),
@@ -1485,6 +1535,7 @@ class RecipeRunner:
                 ),
                 target_chars=str(p.get("target_chars", CHARSET_PRESETS["de"])),
                 in_place=_strict_bool(p.get("in_place", True), "params.in_place"),
+                new_col_suffix=raw_suffix,
             )
             engine.apply_mojibake_repair(cfg, progress_cb=progress, cancel_token=cancel)
 

@@ -613,6 +613,7 @@ def test_mojibake_extended_european_presets_and_dialog_dropdown(
         "pt",
         "it",
         "nl",
+        "ru",
     ]
     assert list(CHARSET_PRESETS.keys()) == expected_keys
     assert set(CHARSET_PRESET_LABELS.keys()) == set(expected_keys)
@@ -635,6 +636,7 @@ def test_mojibake_extended_european_presets_and_dialog_dropdown(
         "pt": ["São Paulo", "Coração", "Ação"],
         "it": ["Perché", "Città", "Così"],
         "nl": ["België", "Coördinatie", "Café"],
+        "ru": ["Москва", "Центр", "день", "Привет"],
     }
     for key, clean_words in preset_samples.items():
         for word in clean_words:

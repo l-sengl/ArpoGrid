@@ -394,7 +394,7 @@ def test_mainwindow_and_dialogs_render_in_english(qtbot, tmp_path: Path) -> None
 
         moji_dlg = MojibakeRepairDialog(engine, snap.columns, initial_samples=[])
         qtbot.addWidget(moji_dlg)
-        assert moji_dlg.windowTitle() == "Repair Encoding / Mojibake (Anti-Mojibaker)"
+        assert moji_dlg.windowTitle() == "Repair Character Errors"
 
         ct_dlg = ColumnTypeDialog(engine, snap.columns)
         qtbot.addWidget(ct_dlg)

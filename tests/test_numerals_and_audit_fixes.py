@@ -538,7 +538,6 @@ def test_insert_column_recipe_mojibake_passes_and_iso_tz_dates(qtbot, tmp_path: 
         qtbot.addWidget(mdlg)
         assert mdlg.selected_col_ids() == [snap.columns[1].col_id]
         mdlg._set_all_columns(False)  # noqa: SLF001
-        mdlg.preview_col_combo.setCurrentIndex(0)  # "__all__"
         assert mdlg.selected_col_ids() == []
         assert mdlg._ok_btn is not None and not mdlg._ok_btn.isEnabled()  # noqa: SLF001
         mdlg.close()

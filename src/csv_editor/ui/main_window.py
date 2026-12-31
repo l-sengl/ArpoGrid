@@ -3308,7 +3308,7 @@ class MainWindow(QMainWindow):
         )
 
     def open_mojibake_dialog(self, col_idx: int | None = None) -> None:
-        """Analyze non-ASCII sample asynchronously and open the Anti-Mojibaker repair dialog."""
+        """Open the character-error repair dialog immediately; sampling runs asynchronously."""
         snap = self._model.snapshot
         if snap is None or not snap.columns or self.is_read_only:
             return
@@ -3319,58 +3319,42 @@ class MainWindow(QMainWindow):
         if not (0 <= col_idx < len(snap.columns)):
             col_idx = 0
 
-        def _on_samples_ready(samples: list[str]) -> None:
-            cur_snap = self._model.snapshot
-            if cur_snap is None or not cur_snap.columns:
-                return
-            dlg = MojibakeRepairDialog(
-                engine=self._engine,
-                columns=cur_snap.columns,
-                initial_col_idx=col_idx,
-                initial_samples=samples,
-                parent=self,
-                preselect_only_initial=explicit_col,
-            )
-            try:
-                if dlg.exec() != MojibakeRepairDialog.DialogCode.Accepted:
-                    return
-                cfg = dlg.get_config()
-            finally:
-                dlg.deleteLater()
-            if not cfg.col_ids:
-                return
-
-            def _on_repaired(new_snap: TableSnapshot) -> None:
-                self._model.apply_snapshot(new_snap)
-                self._update_ui_state()
-                self.statusBar().showMessage(new_snap.description, 5000)
-
-            self._run_background_task(
-                title=t("tasks.mojibake_title"),
-                initial_message=t("tasks.mojibake_init", count=len(cfg.col_ids)),
-                fn=lambda cancel, progress: self._engine.apply_mojibake_repair(
-                    cfg,
-                    progress_cb=progress,
-                    cancel_token=cancel,
-                ),
-                on_finished=_on_repaired,
-            )
-
-        sample_col_ids = (
-            [snap.columns[col_idx].col_id]
-            if explicit_col
-            else [c.col_id for c in snap.columns]
+        dlg = MojibakeRepairDialog(
+            engine=self._engine,
+            columns=snap.columns,
+            initial_col_idx=col_idx,
+            initial_samples=None,
+            parent=self,
+            preselect_only_initial=explicit_col,
         )
+        try:
+            if dlg.exec() != MojibakeRepairDialog.DialogCode.Accepted:
+                return
+            cfg = dlg.get_config()
+        finally:
+            dlg.deleteLater()
+        if not cfg.col_ids:
+            return
+
+        base_snap = self._model.snapshot
+
+        def _on_repaired(new_snap: TableSnapshot) -> None:
+            if new_snap is base_snap:
+                self.statusBar().showMessage(t("status.mojibake_noop"), 5000)
+                return
+            self._model.apply_snapshot(new_snap)
+            self._update_ui_state()
+            self.statusBar().showMessage(new_snap.description, 5000)
+
         self._run_background_task(
-            title=t("tasks.mojibake_analyze_title"),
-            initial_message=t("tasks.mojibake_analyze_init"),
-            fn=lambda cancel, _progress: self._engine.sample_non_ascii_values_multi(
-                sample_col_ids,
-                max_samples=200,
-                max_scan_batches=20,
+            title=t("tasks.mojibake_title"),
+            initial_message=t("tasks.mojibake_init", count=len(cfg.col_ids)),
+            fn=lambda cancel, progress: self._engine.apply_mojibake_repair(
+                cfg,
+                progress_cb=progress,
                 cancel_token=cancel,
             ),
-            on_finished=_on_samples_ready,
+            on_finished=_on_repaired,
         )
 
     # ------------------------------------------------------------------

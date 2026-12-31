@@ -298,7 +298,10 @@ def test_main_window_shows_integrity_warning_on_decoding_errors(qtbot, tmp_path:
             qtbot.waitUntil(lambda: len(shown_texts) == 1, timeout=5000)
 
         assert "Dekodierfehler" in shown_texts[0]
-        assert "Anti-Mojibaker" in shown_texts[0]
+        assert "Import-Assistent" in shown_texts[0]
+        assert "Daten → Zeichenfehler reparieren" in shown_texts[0]
+        assert "Anti-Mojibaker" not in shown_texts[0]
+        assert "Werkzeuge" not in shown_texts[0]
 
         # Clean CSV must NOT show an integrity warning
         shown_texts.clear()

@@ -182,6 +182,48 @@ def test_dark_and_light_theme_contrast_and_laptop_fit(
         QThreadPool.globalInstance().waitForDone(2000)
 
 
+def test_phase57d_mojibake_dialog_expanded_banners_contrast_and_fit(
+    qtbot, tmp_csv_dir: Path, tmp_path: Path
+) -> None:
+    """Expanded MojibakeRepairDialog with U+FFFD & same-encoding banners fits 1280x720 & WCAG."""
+    app = QApplication.instance()
+    assert isinstance(app, QApplication)
+    orig_palette = app.palette()
+
+    csv_path = tmp_csv_dir / "moji_banners.csv"
+    csv_path.write_text("ï»¿id;name\n1;MÃ¼ller\n2;bad_\ufffd_char\n", encoding="utf-8")
+
+    try:
+        for theme_name in ("light", "dark"):
+            app.setPalette(
+                _build_dark_palette() if theme_name == "dark" else app.style().standardPalette()
+            )
+            with CsvEngine(temp_root=tmp_path / f"temp_57d_{theme_name}") as eng:
+                snap = eng.load_csv(
+                    CsvImportConfig(path=csv_path, delimiter=";", all_as_text=True)
+                )
+                scan = eng.sample_non_ascii_scan_multi([c.col_id for c in snap.columns])
+                dlg = MojibakeRepairDialog(eng, snap.columns, 1, initial_scan_result=scan)
+                qtbot.addWidget(dlg)
+                dlg.advanced_toggle_btn.setChecked(True)
+                dlg.scope_selected_radio.setChecked(True)
+                utf8_idx = dlg.encode_as_combo.findData("utf-8")
+                dlg.encode_as_combo.setCurrentIndex(utf8_idx)
+                dlg.decode_as_combo.setCurrentIndex(utf8_idx)
+                dlg.show()
+                QApplication.processEvents()
+                assert not dlg.fffd_banner.isHidden()
+                assert not dlg.same_encoding_warning.isHidden()
+                assert dlg.width() <= 1280
+                assert dlg.height() <= 720
+                issues = _audit_widget_contrast(dlg, theme_name)
+                assert not issues, f"Contrast issues in expanded MojibakeRepairDialog: {issues}"
+                dlg.close()
+    finally:
+        app.setPalette(orig_palette)
+        QThreadPool.globalInstance().waitForDone(2000)
+
+
 def test_main_thread_stays_responsive_during_async_ops(
     qtbot, monkeypatch, tmp_csv_dir: Path, tmp_path: Path
 ) -> None:

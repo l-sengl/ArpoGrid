@@ -9,7 +9,6 @@ IMPORTANT:
 
 from __future__ import annotations
 
-import codecs
 import json
 import os
 import sys
@@ -20,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from csv_editor.engine._codecs import is_valid_text_codec
 from csv_editor.engine.types import (
     ConcreteLineTerminator,
     CsvExportConfig,
@@ -56,23 +56,7 @@ FORBIDDEN_IMPORT_DIALECT_KEYS: frozenset[str] = frozenset(
 )
 
 
-def _is_text_encoding(name: str) -> bool:
-    """Return True only for text codecs (rejecting binary codecs like hex/base64/zlib/rot_13)."""
-    try:
-        info = codecs.lookup(name)
-    except LookupError:
-        return False
-    if not getattr(info, "_is_text_encoding", True):
-        return False
-    # Double-check actual str -> bytes -> str round-trip (catches rot_13 which returns str)
-    try:
-        encoded = info.encode("a")[0]
-        if not isinstance(encoded, (bytes, bytearray)):
-            return False
-        decoded = info.decode(encoded)[0]
-        return isinstance(decoded, str)
-    except (TypeError, ValueError, UnicodeError):
-        return False
+_is_text_encoding = is_valid_text_codec
 
 
 def _read_bool(data: Mapping[str, Any], key: str, default: bool) -> bool:
