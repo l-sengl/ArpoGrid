@@ -1048,3 +1048,193 @@ def test_53d_copy_selection_no_stale_diagnostics_async(qtbot: Any, tmp_path: Pat
 
         win.close()
         QThreadPool.globalInstance().waitForDone(5000)
+
+
+# ---------------------------------------------------------------------------
+# Phase 53 Post-Push Audit Fixes: Low-RAM Limit, UTF-8 Byte Guard, 63 MiB Pre-Flight
+# ---------------------------------------------------------------------------
+
+
+def test_53_low_ram_gang2_record_limit_never_overshoots_ram() -> None:
+    """Audit #1: `compute_gang2_record_byte_limit` scales down at 128/256/512/768 MiB RAM."""
+    mib = 1024 * 1024
+    factor = _giant_cell_guards.GANG2_IMPORT_COPY_FACTOR
+
+    limits: list[int] = []
+    for avail_mib in (128, 256, 512, 600, 768, 1024, 4096):
+        avail_b = avail_mib * mib
+        lim = _giant_cell_guards.compute_gang2_record_byte_limit(available_bytes=avail_b)
+        assert lim == _giant_cell_guards.compute_gang2_record_char_limit(available_bytes=avail_b)
+        limits.append(lim)
+
+        est_peak = lim * factor
+        headroom = _giant_cell_guards.available_ram_headroom_bytes(avail_b)
+        if avail_mib >= 768:
+            # At 768 MiB (256 MiB headroom): ~39.4 MiB limit -> peak <= 256 MiB headroom
+            assert est_peak <= headroom + factor
+        else:
+            # Under severe RAM pressure (128..512 MiB): peak stays <= 15% of available RAM
+            assert lim < 64 * mib
+            assert est_peak <= avail_b * 0.15 + factor
+
+    # Strictly monotonically non-decreasing across increasing available RAM
+    assert limits == sorted(limits)
+    assert limits[4] < 40 * mib  # 768 MiB -> ~39.4 MiB (never forced up to 64 MiB!)
+
+
+@pytest.mark.parametrize(
+    ("label", "unit_char", "over_count", "ok_count"),
+    [
+        ("emoji_4b", "😀", 600, 400),  # 600 chars = 2,400 B (> 2,048); 400 chars = 1,600 B
+        ("cjk_3b", "漢", 800, 600),  # 800 chars = 2,400 B (> 2,048); 600 chars = 1,800 B
+    ],
+)
+def test_53_gang2_ram_guard_measures_utf8_bytes_for_multibyte(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    label: str,
+    unit_char: str,
+    over_count: int,
+    ok_count: int,
+) -> None:
+    """Audit #2: All 3 Gang-2 streaming parsers enforce UTF-8 byte limits on Emoji & CJK."""
+    import csv_editor.engine.importer as imp_mod
+
+    limit_bytes = 2_048
+    monkeypatch.setattr(imp_mod, "compute_gang2_record_char_limit", lambda: limit_bytes)
+
+    # 1. Standard Gang-2 (`_iter_sanitized_lines` via `open_raw_csv_rows`)
+    p_std_over = tmp_path / f"{label}_std_over.csv"
+    p_std_over.write_text(f"id;txt\n1;{unit_char * over_count}\n", encoding="utf-8")
+    cfg_std_over = CsvImportConfig(path=p_std_over, delimiter=";", encoding="utf-8")
+    with pytest.raises(RowMemoryLimitError) as exc_std:
+        with imp_mod.open_raw_csv_rows(cfg_std_over, report_progress=False) as rows:
+            list(rows)
+    assert exc_std.value.accumulated_bytes > limit_bytes
+    assert exc_std.value.limit_bytes == limit_bytes
+
+    p_std_ok = tmp_path / f"{label}_std_ok.csv"
+    p_std_ok.write_text(f"id;txt\n1;{unit_char * ok_count}\n", encoding="utf-8")
+    cfg_std_ok = CsvImportConfig(path=p_std_ok, delimiter=";", encoding="utf-8")
+    with imp_mod.open_raw_csv_rows(cfg_std_ok, report_progress=False) as rows:
+        parsed = list(rows)
+    assert len(parsed) == 2 and parsed[1][1] == unit_char * ok_count
+
+    # 2. Explicit-EOL Gang-2 (`iter_csv_rows_explicit_eol` with `\r`)
+    p_cr_over = tmp_path / f"{label}_cr_over.csv"
+    p_cr_over.write_bytes(f"id;txt\r1;{unit_char * over_count}\r".encode())
+    cfg_cr_over = CsvImportConfig(
+        path=p_cr_over, delimiter=";", encoding="utf-8", line_terminator="\r"
+    )
+    with pytest.raises(RowMemoryLimitError) as exc_cr:
+        with imp_mod.open_raw_csv_rows(cfg_cr_over, report_progress=False) as rows:
+            list(rows)
+    assert exc_cr.value.accumulated_bytes > limit_bytes
+
+    p_cr_ok = tmp_path / f"{label}_cr_ok.csv"
+    p_cr_ok.write_bytes(f"id;txt\r1;{unit_char * ok_count}\r".encode())
+    cfg_cr_ok = CsvImportConfig(
+        path=p_cr_ok, delimiter=";", encoding="utf-8", line_terminator="\r"
+    )
+    with imp_mod.open_raw_csv_rows(cfg_cr_ok, report_progress=False) as rows:
+        parsed_cr = list(rows)
+    assert len(parsed_cr) == 2 and parsed_cr[1][1] == unit_char * ok_count
+
+    # 3. Streaming-truncated Gang-2 (`iter_csv_rows_streaming_truncated` retained row bytes)
+    # 12 columns * 60 multibyte chars = 720 chars (< 2,048), but 2,160-2,880 UTF-8 bytes (> 2,048)
+    wide_row_over = ";".join([unit_char * 60] * 12) + "\n"
+    p_tr_over = tmp_path / f"{label}_trunc_over.csv"
+    p_tr_over.write_text(wide_row_over, encoding="utf-8")
+    cfg_tr_over = CsvImportConfig(
+        path=p_tr_over, delimiter=";", encoding="utf-8", max_cell_chars=60
+    )
+    with pytest.raises(RowMemoryLimitError) as exc_tr:
+        with imp_mod.open_raw_csv_rows(cfg_tr_over, report_progress=False) as rows:
+            list(rows)
+    assert exc_tr.value.accumulated_bytes > limit_bytes
+
+    # 4. Verify bounded readline step prevents 4x Emoji overshoot on newline-free line
+    p_no_nl = tmp_path / f"{label}_no_nl.csv"
+    p_no_nl.write_text(unit_char * 10_000, encoding="utf-8")
+    read_sizes: list[int] = []
+    orig_iter = imp_mod._iter_sanitized_lines
+
+    def _spy_iter(
+        text_stream: Any,
+        strip_leading_bom: bool,
+        cancel: Any,
+        stream_stats: Any = None,
+        pending_record_state: Any = None,
+        record_char_limit: int | None = None,
+    ) -> Any:
+        orig_rl = text_stream.readline
+
+        class _Proxy:
+            def __getattr__(self, name: str) -> Any:
+                return getattr(text_stream, name)
+
+            def readline(self, size: int = -1) -> str:
+                read_sizes.append(size)
+                return orig_rl(size)
+
+        return orig_iter(
+            _Proxy(),
+            strip_leading_bom,
+            cancel,
+            stream_stats=stream_stats,
+            pending_record_state=pending_record_state,
+            record_char_limit=record_char_limit,
+        )
+
+    monkeypatch.setattr(imp_mod, "_iter_sanitized_lines", _spy_iter)
+    cfg_no_nl = CsvImportConfig(path=p_no_nl, delimiter=";", encoding="utf-8")
+    with pytest.raises(RowMemoryLimitError):
+        with imp_mod.open_raw_csv_rows(cfg_no_nl, report_progress=False) as rows:
+            list(rows)
+    assert read_sizes and all(0 < sz <= (limit_bytes // 4) + 1 for sz in read_sizes)
+
+
+def test_53_preflight_catches_63mib_and_64mib_batches_at_768mib_ram() -> None:
+    """Audit #3: Pre-flight catches dangerous 63 MiB & 64 MiB batches (no 64 MiB blind spot)."""
+    mib = 1024 * 1024
+    avail_768 = 768 * mib  # 256 MiB headroom -> 217.6 MiB safe limit (85%)
+
+    # 63 MiB: sort peak = 220.5 MiB (> 217.6 MiB), export peak = 283.5 MiB (> 217.6 MiB)
+    with pytest.raises(InsufficientMemoryError) as exc_sort_63:
+        _giant_cell_guards.check_operation_memory_preflight(
+            "sort", 63 * mib, available_bytes=avail_768
+        )
+    assert exc_sort_63.value.operation == "sort"
+
+    with pytest.raises(InsufficientMemoryError) as exc_exp_63:
+        _giant_cell_guards.check_operation_memory_preflight(
+            "export", 63 * mib, available_bytes=avail_768
+        )
+    assert exc_exp_63.value.operation == "export"
+
+    # 64 MiB: both sort (224 MiB) and export (288 MiB) must also raise
+    with pytest.raises(InsufficientMemoryError):
+        _giant_cell_guards.check_operation_memory_preflight(
+            "sort", 64 * mib, available_bytes=avail_768
+        )
+    with pytest.raises(InsufficientMemoryError):
+        _giant_cell_guards.check_operation_memory_preflight(
+            "export", 64 * mib, available_bytes=avail_768
+        )
+
+    # Boundary check: 62 MiB sort (217.0 MiB <= 217.6 MiB) passes; export (279 MiB) raises
+    _giant_cell_guards.check_operation_memory_preflight(
+        "sort", 62 * mib, available_bytes=avail_768
+    )
+    with pytest.raises(InsufficientMemoryError):
+        _giant_cell_guards.check_operation_memory_preflight(
+            "export", 62 * mib, available_bytes=avail_768
+        )
+
+    # 48 MiB export (216.0 MiB <= 217.6 MiB) passes; tiny 500 KiB batch passes even at 512 MiB RAM
+    _giant_cell_guards.check_operation_memory_preflight(
+        "export", 48 * mib, available_bytes=avail_768
+    )
+    _giant_cell_guards.check_operation_memory_preflight(
+        "export", 500 * 1024, available_bytes=512 * mib
+    )

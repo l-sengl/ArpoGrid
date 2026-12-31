@@ -33,6 +33,7 @@ from csv_editor.engine._giant_cell_guards import (
     measure_string_series_cell_stats,
     prescan_utf8_quote_safety,
     truncate_string_series,
+    utf8_byte_len,
 )
 from csv_editor.engine.dates import (
     build_parse_datetime_expr,
@@ -251,7 +252,7 @@ def _iter_sanitized_lines(
     pending_record_state: list[int] | None = None,
     record_char_limit: int | None = None,
 ) -> Iterator[str]:
-    """Yield decoded text lines with NUL replacement and bounded streaming record guard."""
+    """Yield decoded text lines with NUL replacement and UTF-8 byte-bounded record guard."""
     first_line = True
     line_idx = 0
     readline = text_stream.readline
@@ -260,37 +261,57 @@ def _iter_sanitized_lines(
             cancel.raise_if_cancelled()
 
         if pending_record_state is not None and record_char_limit is not None:
-            remaining = max(0, record_char_limit - pending_record_state[0])
-            line = readline(remaining + 1)
+            # Step in <= (remaining_bytes // 4 + 1) chars so even 4-byte UTF-8 emojis
+            # on a newline-free giant line cannot overshoot `record_char_limit` by 4x.
+            pending_record_state[1] += 1
+            parts: list[str] | None = None
+            line = ""
+            while True:
+                remaining_bytes = max(0, record_char_limit - pending_record_state[0])
+                step_chars = max(1, (remaining_bytes // 4) + 1)
+                seg = readline(step_chars)
+                if not seg:
+                    break
+                raw_len = len(seg)
+                if first_line:
+                    first_line = False
+                    if strip_leading_bom and seg.startswith("\ufeff"):
+                        seg = seg[1:]
+                pending_record_state[0] += utf8_byte_len(seg)
+                if pending_record_state[0] > record_char_limit:
+                    raise build_row_memory_limit_error(
+                        pending_record_state[0],
+                        record_char_limit,
+                        suspected_unclosed_quote=(pending_record_state[1] > 1),
+                    )
+                if raw_len < step_chars or seg.endswith("\n"):
+                    if parts is None:
+                        line = seg
+                    else:
+                        parts.append(seg)
+                        line = "".join(parts)
+                    break
+                if parts is None:
+                    parts = [seg]
+                else:
+                    parts.append(seg)
+            if not line and parts is not None:
+                line = "".join(parts)
+            if not line:
+                break
+            line_idx += 1
         else:
             line = readline()
-        if not line:
-            break
-        line_idx += 1
-
-        if first_line:
-            first_line = False
-            if strip_leading_bom and line.startswith("\ufeff"):
-                line = line[1:]
-                if (
-                    pending_record_state is not None
-                    and record_char_limit is not None
-                    and len(line) == record_char_limit
-                    and not line.endswith(("\n", "\r"))
-                ):
-                    extra = readline(1)
-                    if extra:
-                        line += extra
-
-        if pending_record_state is not None:
-            pending_record_state[0] += len(line)
-            pending_record_state[1] += 1
-            if record_char_limit is not None and pending_record_state[0] > record_char_limit:
-                raise build_row_memory_limit_error(
-                    pending_record_state[0],
-                    record_char_limit,
-                    suspected_unclosed_quote=(pending_record_state[1] > 1),
-                )
+            if not line:
+                break
+            line_idx += 1
+            if first_line:
+                first_line = False
+                if strip_leading_bom and line.startswith("\ufeff"):
+                    line = line[1:]
+            if pending_record_state is not None:
+                pending_record_state[0] += utf8_byte_len(line)
+                pending_record_state[1] += 1
 
         if "\x00" in line:
             if stream_stats is not None:

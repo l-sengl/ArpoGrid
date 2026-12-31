@@ -47,11 +47,25 @@ EXPORT_PREFLIGHT_COPY_FACTOR: float = 4.5
 PREFLIGHT_HEADROOM_RATIO: float = 0.85
 
 # Bounds for Gang-2 streaming single-record byte guard.
-GANG2_MIN_RECORD_LIMIT_CHARS: int = 64 * BYTES_PER_MIB
-GANG2_MAX_RECORD_LIMIT_CHARS: int = 1_500_000_000
+GANG2_LOW_RAM_BUDGET_RATIO: float = 0.15
+GANG2_MIN_RECORD_LIMIT_BYTES: int = 64 * 1024
+GANG2_MAX_RECORD_LIMIT_BYTES: int = 1_500_000_000
+# Backwards-compatible aliases kept for internal callers/tests.
+GANG2_MIN_RECORD_LIMIT_CHARS: int = GANG2_MIN_RECORD_LIMIT_BYTES
+GANG2_MAX_RECORD_LIMIT_CHARS: int = GANG2_MAX_RECORD_LIMIT_BYTES
 
-# Minimum single-batch byte size before running Sort/Export Pre-Flight checks.
-PREFLIGHT_MIN_BATCH_BYTES: int = 64 * BYTES_PER_MIB
+# Tiny trivial-batch floor so normal small CSVs (< 1 MiB/batch) are not blocked if
+# available RAM momentarily dips to <= OS reserve; all >= 1 MiB batches are checked.
+PREFLIGHT_MIN_BATCH_BYTES: int = 1 * BYTES_PER_MIB
+
+
+def utf8_byte_len(text: str) -> int:
+    """Return exact UTF-8 byte length of ``text`` (O(1) zero-alloc fast path for ASCII)."""
+    if not text:
+        return 0
+    if text.isascii():
+        return len(text)
+    return len(text.encode("utf-8"))
 
 
 def available_ram_headroom_bytes(available_bytes: int | None = None) -> int:
@@ -158,14 +172,34 @@ def prescan_utf8_quote_safety(
     return True, None
 
 
-def compute_gang2_record_char_limit(*, available_bytes: int | None = None) -> int:
-    """Compute safe max accumulated characters for a single streaming CSV record in Gang 2."""
-    headroom = available_ram_headroom_bytes(available_bytes)
-    dynamic_limit = int(headroom / GANG2_IMPORT_COPY_FACTOR)
+def compute_gang2_record_byte_limit(*, available_bytes: int | None = None) -> int:
+    """Compute safe max accumulated UTF-8 bytes for a single streaming CSV record in Gang 2.
+
+    Monotonically scales with available RAM:
+    - Above the OS reserve (``headroom >= 0.15 * avail``): ``headroom / 6.5``, guaranteeing
+      estimated peak RAM (``× 6.5``) never exceeds usable headroom.
+    - Under severe RAM pressure (e.g. ``128..512 MiB`` free): bounded to
+      ``(0.15 * avail) / 6.5``, leaving 85 % of remaining RAM untouched for the OS.
+    """
+    if available_bytes is not None:
+        avail = max(0, int(available_bytes))
+    else:
+        try:
+            avail = int(psutil.virtual_memory().available)
+        except (psutil.Error, OSError):
+            avail = 2 * 1024 * BYTES_PER_MIB
+    headroom = available_ram_headroom_bytes(avail)
+    effective_budget = max(headroom, int(avail * GANG2_LOW_RAM_BUDGET_RATIO))
+    dynamic_limit = int(effective_budget / GANG2_IMPORT_COPY_FACTOR)
     return max(
-        GANG2_MIN_RECORD_LIMIT_CHARS,
-        min(dynamic_limit, GANG2_MAX_RECORD_LIMIT_CHARS),
+        GANG2_MIN_RECORD_LIMIT_BYTES,
+        min(dynamic_limit, GANG2_MAX_RECORD_LIMIT_BYTES),
     )
+
+
+def compute_gang2_record_char_limit(*, available_bytes: int | None = None) -> int:
+    """Backwards-compatible alias for `compute_gang2_record_byte_limit` (returns UTF-8 bytes)."""
+    return compute_gang2_record_byte_limit(available_bytes=available_bytes)
 
 
 def build_row_memory_limit_error(
@@ -382,8 +416,8 @@ def iter_csv_rows_streaming_truncated(
 
     Discards excess characters beyond `max_cell_chars` directly from incoming chunks without
     buffering multi-gigabyte cells or hitting `csv.field_size_limit` / `RowMemoryLimitError`.
-    Enforces `record_char_limit` only against *retained* characters in a row (guarding against
-    degenerate rows with millions of columns).
+    Enforces `record_char_limit` as a UTF-8 byte budget only against *retained* bytes in a row
+    (guarding against degenerate rows with millions of columns).
     """
     limit = max(1, int(max_cell_chars))
     if line_terminator == "auto":
@@ -406,7 +440,7 @@ def iter_csv_rows_streaming_truncated(
     state = st_start
     cr_origin_state = st_unquoted
     row: list[str] = []
-    row_retained_chars = 0
+    row_retained_bytes = 0
     row_idx = 0
     field_parts: list[str] = []
     field_len = 0
@@ -441,7 +475,7 @@ def iter_csv_rows_streaming_truncated(
 
     def _finish_field() -> None:
         nonlocal field_len, field_truncated, field_newlines, field_suspicious
-        nonlocal row_retained_chars
+        nonlocal row_retained_bytes
         val = "".join(field_parts) if field_parts else ""
         field_parts.clear()
         if field_truncated and on_truncated is not None and row_idx >= skip_rows_for_stats:
@@ -449,23 +483,23 @@ def iter_csv_rows_streaming_truncated(
         if field_suspicious and on_suspicious_multiline is not None:
             on_suspicious_multiline()
         row.append(val)
-        row_retained_chars += len(val) + 1
+        row_retained_bytes += utf8_byte_len(val) + 1
         field_len = 0
         field_truncated = False
         field_newlines = 0
         field_suspicious = False
-        if record_char_limit is not None and row_retained_chars > record_char_limit:
+        if record_char_limit is not None and row_retained_bytes > record_char_limit:
             raise build_row_memory_limit_error(
-                row_retained_chars,
+                row_retained_bytes,
                 record_char_limit,
                 suspected_unclosed_quote=False,
             )
 
     def _emit_row() -> list[str]:
-        nonlocal row, row_retained_chars, row_idx
+        nonlocal row, row_retained_bytes, row_idx
         out = row
         row = []
-        row_retained_chars = 0
+        row_retained_bytes = 0
         row_idx += 1
         return out
 

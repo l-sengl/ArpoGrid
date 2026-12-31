@@ -18,7 +18,7 @@ from typing import Literal, overload
 
 from charset_normalizer import from_bytes as cn_from_bytes
 
-from csv_editor.engine._giant_cell_guards import build_row_memory_limit_error
+from csv_editor.engine._giant_cell_guards import build_row_memory_limit_error, utf8_byte_len
 from csv_editor.engine.importers import (
     SOURCE_FORMAT_JSON,
     SOURCE_FORMAT_SPREADSHEET,
@@ -552,25 +552,26 @@ def iter_csv_rows_explicit_eol(
     When `yield_raw=True`, yields `(parsed_row, raw_record, had_quote_error)` tuples.
     When `max_unclosed_bytes` is set, flushes unclosed multiline quote buffers exceeding that
     character limit with `force_quote_error=True` to guarantee bounded RAM.
-    When `record_char_limit` is set, raises `RowMemoryLimitError` before unbounded single-row
-    or unclosed-quote accumulation can exhaust RAM.
+    When `record_char_limit` is set (in UTF-8 bytes), raises `RowMemoryLimitError` before
+    unbounded single-row or unclosed-quote accumulation can exhaust RAM.
     """
     buf_parts: list[str] = []
-    buf_chars = 0
+    buf_bytes = 0
     pending_parts: list[str] = []
-    pending_chars = 0
+    pending_bytes = 0
     pending_in_quotes = False
     pending_at_start = False
     row_count = 0
     eol_first = line_terminator[0]
+    eol_bytes = utf8_byte_len(line_terminator)
     unclosed_cap = (
         max(1024, int(max_unclosed_bytes)) if max_unclosed_bytes is not None else None
     )
 
-    def _check_record_limit(accum_chars: int, *, suspected_unclosed: bool) -> None:
-        if record_char_limit is not None and accum_chars > record_char_limit:
+    def _check_record_limit(accum_bytes: int, *, suspected_unclosed: bool) -> None:
+        if record_char_limit is not None and accum_bytes > record_char_limit:
             raise build_row_memory_limit_error(
-                accum_chars,
+                accum_bytes,
                 record_char_limit,
                 suspected_unclosed_quote=suspected_unclosed,
             )
@@ -593,9 +594,9 @@ def iter_csv_rows_explicit_eol(
         # Only join buffered chunks when the terminator can actually appear
         if not buf_parts and line_terminator not in chunk:
             buf_parts.append(chunk)
-            buf_chars += len(chunk)
+            buf_bytes += utf8_byte_len(chunk)
             _check_record_limit(
-                buf_chars + pending_chars, suspected_unclosed=bool(pending_parts)
+                buf_bytes + pending_bytes, suspected_unclosed=bool(pending_parts)
             )
             continue
         if (
@@ -608,20 +609,20 @@ def iter_csv_rows_explicit_eol(
             )
         ):
             buf_parts.append(chunk)
-            buf_chars += len(chunk)
+            buf_bytes += utf8_byte_len(chunk)
             _check_record_limit(
-                buf_chars + pending_chars, suspected_unclosed=bool(pending_parts)
+                buf_bytes + pending_bytes, suspected_unclosed=bool(pending_parts)
             )
             continue
 
         buf = ("".join(buf_parts) + chunk) if buf_parts else chunk
         buf_parts.clear()
-        buf_chars = 0
+        buf_bytes = 0
         if line_terminator not in buf:
             buf_parts.append(buf)
-            buf_chars = len(buf)
+            buf_bytes = utf8_byte_len(buf)
             _check_record_limit(
-                buf_chars + pending_chars, suspected_unclosed=bool(pending_parts)
+                buf_bytes + pending_bytes, suspected_unclosed=bool(pending_parts)
             )
             continue
 
@@ -629,7 +630,7 @@ def iter_csv_rows_explicit_eol(
         rem = parts.pop()
         if rem:
             buf_parts.append(rem)
-            buf_chars = len(rem)
+            buf_bytes = utf8_byte_len(rem)
 
         seg_queue = list(parts)
         q_idx = 0
@@ -641,8 +642,8 @@ def iter_csv_rows_explicit_eol(
 
             if pending_parts:
                 pending_parts.append(seg)
-                pending_chars += len(seg) + len(line_terminator)
-                _check_record_limit(pending_chars, suspected_unclosed=True)
+                pending_bytes += utf8_byte_len(seg) + eol_bytes
+                _check_record_limit(pending_bytes, suspected_unclosed=True)
                 if quote_char is not None:
                     pending_in_quotes, pending_at_start = advance_quote_state(
                         seg,
@@ -653,14 +654,14 @@ def iter_csv_rows_explicit_eol(
                         line_terminator=line_terminator,
                     )
                     if pending_in_quotes:
-                        if unclosed_cap is not None and pending_chars > unclosed_cap:
+                        if unclosed_cap is not None and pending_bytes > unclosed_cap:
                             if on_unclosed_quote is not None:
                                 on_unclosed_quote()
                             first_seg = pending_parts[0]
                             if len(pending_parts) > 1:
                                 seg_queue[q_idx:q_idx] = pending_parts[1:]
                             pending_parts.clear()
-                            pending_chars = 0
+                            pending_bytes = 0
                             pending_in_quotes = False
                             pending_at_start = False
                             row_count += 1
@@ -668,19 +669,24 @@ def iter_csv_rows_explicit_eol(
                         continue
                 full_record = line_terminator.join(pending_parts)
                 pending_parts.clear()
-                pending_chars = 0
+                pending_bytes = 0
                 row_count += 1
                 yield _emit_record(full_record)
                 continue
 
-            _check_record_limit(len(seg), suspected_unclosed=False)
+            seg_bytes = utf8_byte_len(seg) if record_char_limit is not None else 0
+            _check_record_limit(seg_bytes, suspected_unclosed=False)
             if quote_char is not None and quote_char in seg:
                 in_q, at_start = advance_quote_state(
                     seg, delimiter, quote_char, False, True, line_terminator=line_terminator
                 )
                 if in_q:
                     pending_parts.append(seg)
-                    pending_chars = len(seg)
+                    pending_bytes = (
+                        seg_bytes
+                        if record_char_limit is not None
+                        else utf8_byte_len(seg)
+                    )
                     pending_in_quotes = True
                     pending_at_start = at_start
                     continue
@@ -693,9 +699,9 @@ def iter_csv_rows_explicit_eol(
                 else:
                     yield [] if not seg else seg.split(delimiter)
 
-        if buf_chars > 0:
+        if buf_bytes > 0:
             _check_record_limit(
-                buf_chars + pending_chars, suspected_unclosed=bool(pending_parts)
+                buf_bytes + pending_bytes, suspected_unclosed=bool(pending_parts)
             )
 
     # Flush remaining tail at EOF
@@ -703,8 +709,8 @@ def iter_csv_rows_explicit_eol(
     if pending_parts:
         if tail_buf:
             pending_parts.append(tail_buf)
-            pending_chars += len(tail_buf) + len(line_terminator)
-            _check_record_limit(pending_chars, suspected_unclosed=True)
+            pending_bytes += utf8_byte_len(tail_buf) + eol_bytes
+            _check_record_limit(pending_bytes, suspected_unclosed=True)
             if quote_char is not None:
                 pending_in_quotes, pending_at_start = advance_quote_state(
                     tail_buf,
@@ -721,7 +727,8 @@ def iter_csv_rows_explicit_eol(
             line_terminator.join(pending_parts), force_quote_error=is_unclosed
         )
     elif tail_buf:
-        _check_record_limit(len(tail_buf), suspected_unclosed=False)
+        if record_char_limit is not None:
+            _check_record_limit(utf8_byte_len(tail_buf), suspected_unclosed=False)
         is_unclosed = quote_char is not None and _record_ends_in_quotes(
             tail_buf, delimiter, quote_char, line_terminator=line_terminator
         )
