@@ -10,9 +10,10 @@ Guarantees:
   `.unique(maintain_order=True)` / `.to_list()`; the whole sample stays within
   `SAMPLE_TEXT_BUDGET_BYTES`.
 - Deterministic order (`maintain_order=True`, batch-major, stable column order).
-- Two-stage early-stop: batch 0 is always scanned; further batches only while evidence is
-  insufficient and within a hard batch/time budget; `deep_scan=True` continues until the
-  evidence thresholds are met or the table is exhausted (cooperative `CancelToken`).
+- Two-stage early-stop: batch 0 is always scanned; automatic follow-up batches run only
+  while evidence is insufficient and within a hard batch/time budget; `deep_scan=True`
+  skips the evidence early-stop and continues until the table ends or the hard sample
+  budget is reached (cooperative `CancelToken`).
 - The live-row membership is computed by the caller (exactly once) and passed in.
 """
 
@@ -78,6 +79,7 @@ class NonAsciiSampleResult:
     text_bytes: int = 0
     has_unscanned_batches: bool = False
     cell_sample_cols: list[str] = field(default_factory=list)
+    hit_sample_limit: bool = False
 
     @property
     def samples(self) -> list[str]:
@@ -309,10 +311,12 @@ def scan_non_ascii_samples(
         if collector.full:
             break
         if b_idx >= 1:
-            # Stage 2: further batches only while evidence is insufficient.
-            if collector.evidence_reached():
-                break
+            # Stage 2: automatic follow-up scan stops on sufficient evidence or batch/time cap.
+            # Explicit deep_scan ("Search Further") skips evidence early-stop and continues
+            # until the table ends or the hard sample budget fills.
             if not deep_scan:
+                if collector.evidence_reached():
+                    break
                 if b_idx >= max_scan_batches:
                     break
                 if time_budget_s is not None and time.monotonic() - started > time_budget_s:
@@ -341,11 +345,16 @@ def scan_non_ascii_samples(
     if scanned > 0:
         progress(100, t("engine.mojibake.scan_progress", batch=scanned, total=total_batches))
     has_unscanned = scanned < total_batches and not exhausted_needs and not collector.full
-    return _result(collector, scanned, total_batches, has_unscanned)
+    hit_limit = (collector.full or exhausted_needs) and scanned < total_batches
+    return _result(collector, scanned, total_batches, has_unscanned, hit_limit)
 
 
 def _result(
-    collector: _SampleCollector, scanned: int, total: int, has_unscanned: bool
+    collector: _SampleCollector,
+    scanned: int,
+    total: int,
+    has_unscanned: bool,
+    hit_sample_limit: bool = False,
 ) -> NonAsciiSampleResult:
     return NonAsciiSampleResult(
         header_samples=list(collector.headers),
@@ -356,6 +365,7 @@ def _result(
         text_bytes=collector.text_bytes,
         has_unscanned_batches=has_unscanned,
         cell_sample_cols=list(collector.cell_cols),
+        hit_sample_limit=hit_sample_limit,
     )
 
 

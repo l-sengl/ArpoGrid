@@ -4034,6 +4034,31 @@ Aufgabe – Implementiere Teilpaket 39c (UI-, Clipboard-, OOC- & CI/Packaging-H�
 
 ---
 
+### Phase 57e (Audit-Nachbesserungen Zeichenfehler-Reparatur: Weiter suchen, Limit-Hinweis & Async-Fehlerzustand)
+
+> **Status:** `abgeschlossen`
+> **Hintergrund:** Das Nach-Audit zu Phase 57 hat drei gezielte Verbesserungen aufgedeckt: (1) `deep_scan=True` brach bislang weiterhin bei `evidence_reached()` (`>= 30` Werte / `>= 200` Nicht-ASCII-Zeichen) ab, (2) das harte Stichproben-Budget (`500` Werte / `32 KB`) widersprach dem Button-Versprechen „Gesamte Tabelle durchsuchen“, und (3) bei fehlgeschlagenem asynchronem Scan/Analyse-Worker blieben vorherige Kandidaten-/Vorschau-Zustände im Speicher und ließen den „Reparieren“-Button aktiv.
+> **Relevante Dateien:**
+> * `src/csv_editor/engine/_non_ascii_sampling.py`
+> * `src/csv_editor/ui/dialogs/mojibake_repair.py`
+> * `src/csv_editor/locales/de.json`, `src/csv_editor/locales/en.json`
+> * `tests/test_mojibake.py`
+
+* **Aufgaben:**
+  1. **`evidence_reached()` nur für Auto-Scan (`BUG-57-01`):** In `scan_non_ascii_samples()` den `evidence_reached()`-Abbruch in `if not deep_scan:` verschieben, sodass `deep_scan=True` bei wenigen sauberen Treffern nicht vorzeitig abbricht, sondern bis Tabellenende oder bis zum sicheren Stichproben-Budget (`500` Werte / `2.000` Nicht-ASCII-Zeichen / `32 KB`) weitersucht.
+  2. **Einheitliches Wording „Weiter suchen“ & Stichproben-Limit-Hinweis (`BUG-57-02`):** Button-Label auf **„Weiter suchen“** (DE) / **„Search Further“** (EN) mit erklärendem Tooltip umstellen; `NonAsciiSampleResult` um `hit_sample_limit: bool = False` erweitern und bei vorzeitigem Erreichen des Budgets einen kompakten Hinweis in der Statuszeile anzeigen (`(Stichproben-Limit nach X von Y Blöcken erreicht)`).
+  3. **Sauberer Async-Fehlerzustand (`BUG-57-03`):** In `MojibakeRepairDialog` beim Start eines neuen Spalten-Scans sowie in allen `_on_failed`-Handlern veraltete Samples/Kandidaten/Vorschau-Flags konsistent leeren und über ein explizites `_has_analysis_error`-Flag verhindern, dass der „Reparieren“-Button nach einem Fehler aktiv bleibt.
+
+* **Akzeptanzkriterien:**
+  1. `deep_scan=True` ignoriert `evidence_reached()`, findet späte Mojibake-Batches trotz ≥ 30 vorheriger sauberer Namen und meldet `hit_sample_limit=True`, falls das harte Budget vor Tabellenende greift.
+  2. UI zeigt „Weiter suchen“ / „Search Further“ inkl. Tooltip und den kompakten Limit-Hinweis bei `hit_sample_limit=True`.
+  3. Nach einem fehlgeschlagenen Scan- oder Analyse-Worker bleiben keine veralteten Kandidaten/Vorschauen zurück und der „Reparieren“-Button ist deaktiviert, bis eine neue Analyse erfolgreich abschließt.
+  4. `de.json`/`en.json` bleiben 1:1 synchron; `ruff check .`, `mypy` und die volle `pytest`-Suite (inkl. Phase-53-Bugfixes) laufen grün.
+
+* **Ziel-Tests:** `tests/test_mojibake.py`, `tests/test_i18n.py`, `tests/test_phase53c_giant_cell_protection.py` + volle `pytest`-Suite vor Push.
+
+---
+
 ### Phase 58 (UI-Überarbeitung & UX-Feinschliff)
 
 > **Status:** `offen` *(Konzept-/Design-Abstimmung mit Nutzer noch ausstehend)*

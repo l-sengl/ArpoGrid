@@ -207,6 +207,9 @@ def test_phase57d_mojibake_dialog_expanded_banners_contrast_and_fit(
                 qtbot.addWidget(dlg)
                 dlg.advanced_toggle_btn.setChecked(True)
                 dlg.scope_selected_radio.setChecked(True)
+                qtbot.waitUntil(
+                    lambda d=dlg: not d._is_analyzing, timeout=5000  # noqa: SLF001
+                )
                 utf8_idx = dlg.encode_as_combo.findData("utf-8")
                 dlg.encode_as_combo.setCurrentIndex(utf8_idx)
                 dlg.decode_as_combo.setCurrentIndex(utf8_idx)

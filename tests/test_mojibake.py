@@ -1386,6 +1386,191 @@ def test_phase57d_main_window_immediate_open_and_noop_statusbar(
         set_language(orig_lang)
 
 
+# ==============================================================================
+# Phase 57e: Audit Fixes (BUG-57-01, BUG-57-02, BUG-57-03)
+# ==============================================================================
+
+
+def test_phase57e_deep_scan_ignores_evidence_early_stop_and_reports_sample_limit(
+    qtbot, tmp_csv_dir: Path, tmp_path: Path
+) -> None:
+    """BUG-57-01/02: deep_scan skips evidence_reached(), finds late mojibake, reports limit."""
+    import polars as pl
+    import pyarrow as pa
+
+    from csv_editor.engine import _columns
+    from csv_editor.engine.mojibake import NonAsciiSampleResult
+    from csv_editor.engine.overlay import EditOverlay
+    from csv_editor.engine.temp_store import TempStore
+    from csv_editor.engine.types import BATCH_SIZE, TableSnapshot
+    from csv_editor.i18n import get_language, set_language
+
+    with TempStore(tmp_path / "temp_57e") as store:
+
+        def _make_snap(batch_lists: list[list[str]]) -> TableSnapshot:
+            ipc_path = store.next_path(prefix="b57e", suffix=".arrow")
+            schema = pa.schema([pa.field("c0", pa.string())])
+            with store.create_writer(ipc_path, schema) as writer:
+                for vals in batch_lists:
+                    arr = pa.array(vals, type=pa.string())
+                    writer.write_batch(pa.RecordBatch.from_arrays([arr], schema=schema))
+            total = sum(len(b) for b in batch_lists)
+            col = ColumnRef("c0", "txt", ipc_path, "c0", pl.String())
+            return TableSnapshot("t", total, (col,), None, total, None, total)
+
+        # 1. Batch 0 has 35 clean values (>=30 evidence); Batch 3 has late mojibake
+        clean_names = [f"Café_{i:02d}" for i in range(35)]
+        b_clean = [clean_names[i % len(clean_names)] for i in range(BATCH_SIZE)]
+        b_ascii = ["Berlin"] * BATCH_SIZE
+        b_late = ["Berlin"] * (BATCH_SIZE - 2) + ["StraÃŸe", "KÃ¶ln"]
+        snap = _make_snap([b_clean, b_ascii, b_ascii, b_late])
+
+        res_auto = _columns.sample_non_ascii_scan_multi_op(
+            snap, ["c0"], EditOverlay(), store, max_samples=500, max_scan_batches=20
+        )
+        assert res_auto.scanned_batches == 1
+        assert "StraÃŸe" not in res_auto.cell_samples
+        assert res_auto.hit_sample_limit is False
+
+        # deep_scan=True must NOT stop at evidence_reached() -> scans all 4 batches
+        res_deep = _columns.sample_non_ascii_scan_multi_op(
+            snap,
+            ["c0"],
+            EditOverlay(),
+            store,
+            max_samples=500,
+            max_scan_batches=20,
+            deep_scan=True,
+        )
+        assert res_deep.scanned_batches == 4
+        assert res_deep.total_batches == 4
+        assert "StraÃŸe" in res_deep.cell_samples
+        assert "KÃ¶ln" in res_deep.cell_samples
+        assert res_deep.hit_sample_limit is False
+
+        # 2. When deep_scan hits hard sample limit before last batch -> hit_sample_limit=True
+        many_b0 = [f"Müller_{i:04d}" for i in range(60)] + ["Berlin"] * (BATCH_SIZE - 60)
+        snap_cap = _make_snap([many_b0, b_ascii, b_ascii, b_late])
+        res_cap = _columns.sample_non_ascii_scan_multi_op(
+            snap_cap,
+            ["c0"],
+            EditOverlay(),
+            store,
+            max_samples=50,
+            max_scan_batches=20,
+            deep_scan=True,
+        )
+        assert res_cap.scanned_batches == 1
+        assert res_cap.total_batches == 4
+        assert res_cap.hit_sample_limit is True
+        assert res_cap.is_partial_scan is False
+
+    # 3. UI wording: "Weiter suchen" + sample-limit status hint
+    csv_path = tmp_csv_dir / "phase57e_ui.csv"
+    csv_path.write_text("id;name\n1;MÃ¼ller\n", encoding="utf-8")
+    orig_lang = get_language()
+    try:
+        set_language("de")
+        with CsvEngine(temp_root=tmp_path / "temp_57e_ui") as engine:
+            snap_ui = engine.load_csv(
+                CsvImportConfig(path=csv_path, delimiter=";", all_as_text=True)
+            )
+            partial = NonAsciiSampleResult(
+                header_samples=[],
+                cell_samples=["MÃ¼ller"],
+                scanned_batches=2,
+                total_batches=10,
+                non_ascii_chars=2,
+                text_bytes=8,
+                has_unscanned_batches=True,
+                cell_sample_cols=["name"],
+            )
+            dlg = MojibakeRepairDialog(engine, snap_ui.columns, initial_scan_result=partial)
+            qtbot.addWidget(dlg)
+            assert dlg.deep_scan_btn.text() == "Weiter suchen"
+            assert not dlg.deep_scan_btn.isHidden()
+            assert dlg.deep_scan_btn.toolTip()
+            dlg.close()
+
+            capped = NonAsciiSampleResult(
+                header_samples=[],
+                cell_samples=["MÃ¼ller"],
+                scanned_batches=3,
+                total_batches=12,
+                non_ascii_chars=2000,
+                text_bytes=32768,
+                has_unscanned_batches=False,
+                cell_sample_cols=["name"],
+                hit_sample_limit=True,
+            )
+            dlg_cap = MojibakeRepairDialog(engine, snap_ui.columns, initial_scan_result=capped)
+            qtbot.addWidget(dlg_cap)
+            assert dlg_cap.deep_scan_btn.isHidden()
+            assert "Stichproben-Limit nach 3 von 12 Blöcken erreicht" in dlg_cap.status_label.text()
+            dlg_cap.close()
+    finally:
+        set_language(orig_lang)
+
+
+def test_phase57e_async_analysis_error_clears_stale_state_and_disables_repair(
+    qtbot, tmp_csv_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BUG-57-03: Failed scan or candidate analysis clears stale state and disables Repair."""
+    from csv_editor.ui.dialogs import mojibake_repair as mr_mod
+
+    csv_path = tmp_csv_dir / "phase57e_err.csv"
+    csv_path.write_text("a;b\nMÃ¼ller;StraÃŸe\nKÃ¶ln;BÃ¼ro\n", encoding="utf-8")
+
+    with CsvEngine(temp_root=tmp_path / "temp_57e_err") as engine:
+        snap = engine.load_csv(CsvImportConfig(path=csv_path, delimiter=";", all_as_text=True))
+        dlg = MojibakeRepairDialog(engine, snap.columns, initial_samples=None)
+        qtbot.addWidget(dlg)
+
+        # Initial async scan succeeds -> OK button enabled
+        qtbot.waitUntil(lambda: dlg.candidate_list.count() >= 1, timeout=5000)
+        assert dlg._ok_btn is not None and dlg._ok_btn.isEnabled()  # noqa: SLF001
+
+        # 1. Fail on new column-scope scan -> stale candidates/preview cleared & OK disabled
+        orig_scan = engine.sample_non_ascii_scan_multi
+
+        def _failing_scan(*_args, **_kwargs):
+            raise RuntimeError("simulated disk read error")
+
+        monkeypatch.setattr(engine, "sample_non_ascii_scan_multi", _failing_scan)
+        dlg.scope_selected_radio.setChecked(True)
+        qtbot.waitUntil(lambda: dlg._has_analysis_error, timeout=5000)  # noqa: SLF001
+        assert "simulated disk read error" in dlg.status_label.text()
+        assert dlg.candidate_list.count() == 0
+        assert dlg.preview_table.rowCount() == 0
+        assert dlg._candidates == []  # noqa: SLF001
+        assert not dlg._ok_btn.isEnabled()  # noqa: SLF001
+
+        # Restore working scan and switch back to All -> recovers cleanly
+        monkeypatch.setattr(engine, "sample_non_ascii_scan_multi", orig_scan)
+        dlg.scope_all_radio.setChecked(True)
+        qtbot.waitUntil(
+            lambda: not dlg._has_analysis_error and dlg.candidate_list.count() >= 1,  # noqa: SLF001
+            timeout=5000,
+        )
+        assert dlg._ok_btn.isEnabled()  # noqa: SLF001
+
+        # 2. Fail on preset re-analysis -> stale candidates cleared & OK disabled
+        def _failing_detect(*_args, **_kwargs):
+            raise RuntimeError("simulated detector error")
+
+        monkeypatch.setattr(mr_mod, "detect_mojibake_candidates", _failing_detect)
+        fr_idx = dlg.preset_combo.findData("fr")
+        dlg.preset_combo.setCurrentIndex(fr_idx)
+        qtbot.waitUntil(lambda: dlg._has_analysis_error, timeout=5000)  # noqa: SLF001
+        assert "simulated detector error" in dlg.status_label.text()
+        assert dlg.candidate_list.count() == 0
+        assert dlg.preview_table.rowCount() == 0
+        assert not dlg._ok_btn.isEnabled()  # noqa: SLF001
+
+        dlg.close()
+        QThreadPool.globalInstance().waitForDone(2000)
+
+
 
 
 

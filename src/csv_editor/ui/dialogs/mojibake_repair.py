@@ -179,6 +179,7 @@ class MojibakeRepairDialog(QDialog):
         self._preview_has_header_changes = False
         self._is_analyzing = False
         self._is_deep_scanning = False
+        self._has_analysis_error = False
         self._sync_injected_samples = initial_samples is not None or initial_scan_result is not None
 
         self._sample_workers: set[TaskWorker] = set()
@@ -328,6 +329,7 @@ class MojibakeRepairDialog(QDialog):
         status_row.addWidget(self.status_label, 1)
 
         self.deep_scan_btn = QPushButton(t("dialogs.mojibake.deep_scan_btn"), self)
+        self.deep_scan_btn.setToolTip(t("dialogs.mojibake.deep_scan_tooltip"))
         self.deep_scan_btn.setVisible(False)
         status_row.addWidget(self.deep_scan_btn)
         cand_layout.addLayout(status_row)
@@ -569,7 +571,13 @@ class MojibakeRepairDialog(QDialog):
             or (self._manual_override and self._preview_has_changes)
             or self._preview_has_header_changes
         )
-        self._ok_btn.setEnabled(has_cols and not self._is_analyzing and not same_enc and has_action)
+        self._ok_btn.setEnabled(
+            has_cols
+            and not self._is_analyzing
+            and not self._has_analysis_error
+            and not same_enc
+            and has_action
+        )
 
     # ------------------------------------------------------------------
     # Column scope & advanced toggle interactions
@@ -663,22 +671,27 @@ class MojibakeRepairDialog(QDialog):
         self._cancel_active_sample_workers()
         super().closeEvent(event)
 
-    def _apply_empty_state(self) -> None:
-        self._scan_result = None
-        self._header_samples = []
-        self._cell_samples = []
-        self._cell_sample_cols = []
-        self._samples = []
+    def _reset_sample_and_analysis_state(self, *, clear_samples: bool = True) -> None:
+        if clear_samples:
+            self._scan_result = None
+            self._header_samples = []
+            self._cell_samples = []
+            self._cell_sample_cols = []
+            self._samples = []
         self._candidates = []
-        self._is_analyzing = False
-        self._is_deep_scanning = False
         self._preview_has_changes = False
         self._preview_has_header_changes = False
         self.candidate_list.clear()
         self.preview_table.setRowCount(0)
+        self._update_fffd_banner()
+
+    def _apply_empty_state(self) -> None:
+        self._is_analyzing = False
+        self._is_deep_scanning = False
+        self._has_analysis_error = False
+        self._reset_sample_and_analysis_state(clear_samples=True)
         self.deep_scan_btn.setVisible(False)
         self.status_label.setText(t("dialogs.mojibake.no_non_ascii"))
-        self._update_fffd_banner()
         self._update_ok_button_state()
 
     def _fetch_samples_async(self, col_ids: list[str], *, deep_scan: bool = False) -> None:
@@ -690,6 +703,7 @@ class MojibakeRepairDialog(QDialog):
 
         self._is_analyzing = True
         self._is_deep_scanning = deep_scan
+        self._has_analysis_error = False
         self.status_label.setText(
             t("dialogs.mojibake.deep_scanning") if deep_scan else t("dialogs.mojibake.analyzing")
         )
@@ -698,8 +712,7 @@ class MojibakeRepairDialog(QDialog):
             self.deep_scan_btn.setVisible(True)
         else:
             self.deep_scan_btn.setVisible(False)
-            self.candidate_list.clear()
-            self.preview_table.setRowCount(0)
+            self._reset_sample_and_analysis_state(clear_samples=True)
         self._update_ok_button_state()
 
         expected = self.target_chars_edit.text()
@@ -765,8 +778,11 @@ class MojibakeRepairDialog(QDialog):
             _cleanup()
             if not shiboken6.isValid(self) or gen != self._sample_generation:
                 return
+            was_deep = self._is_deep_scanning
             self._is_analyzing = False
             self._is_deep_scanning = False
+            self._has_analysis_error = True
+            self._reset_sample_and_analysis_state(clear_samples=not was_deep)
             self.status_label.setText(t("dialogs.mojibake.analyze_error", error=err))
             self._update_deep_scan_button()
             self._update_ok_button_state()
@@ -788,6 +804,7 @@ class MojibakeRepairDialog(QDialog):
             return
 
         self._is_analyzing = True
+        self._has_analysis_error = False
         self.status_label.setText(t("dialogs.mojibake.analyzing"))
         self._update_ok_button_state()
 
@@ -825,6 +842,8 @@ class MojibakeRepairDialog(QDialog):
             if not shiboken6.isValid(self) or gen != self._sample_generation:
                 return
             self._is_analyzing = False
+            self._has_analysis_error = True
+            self._reset_sample_and_analysis_state(clear_samples=False)
             self.status_label.setText(t("dialogs.mojibake.analyze_error", error=err))
             self._update_ok_button_state()
 
@@ -888,30 +907,34 @@ class MojibakeRepairDialog(QDialog):
         self._apply_analysis_result(cands)
 
     def _apply_analysis_result(self, candidates: list[MojibakeCandidate]) -> None:
+        self._has_analysis_error = False
         self._candidates = candidates
         self._update_fffd_banner()
         self._update_deep_scan_button()
 
-        partial_suffix = ""
-        if (
-            self._scan_result is not None
-            and self._scan_result.is_partial_scan
-            and self._scan_result.total_batches > 0
-        ):
-            partial_suffix = t(
-                "dialogs.mojibake.partial_scan_hint",
-                scanned=self._scan_result.scanned_batches,
-                total=self._scan_result.total_batches,
-            )
+        scan_suffix = ""
+        if self._scan_result is not None and self._scan_result.total_batches > 0:
+            if self._scan_result.is_partial_scan:
+                scan_suffix = t(
+                    "dialogs.mojibake.partial_scan_hint",
+                    scanned=self._scan_result.scanned_batches,
+                    total=self._scan_result.total_batches,
+                )
+            elif self._scan_result.hit_sample_limit:
+                scan_suffix = t(
+                    "dialogs.mojibake.sample_limit_hint",
+                    scanned=self._scan_result.scanned_batches,
+                    total=self._scan_result.total_batches,
+                )
 
         self._updating_controls = True
         try:
             self.candidate_list.clear()
             if not self._samples:
-                self.status_label.setText(t("dialogs.mojibake.no_non_ascii") + partial_suffix)
+                self.status_label.setText(t("dialogs.mojibake.no_non_ascii") + scan_suffix)
             elif not self._candidates:
                 self.status_label.setText(
-                    t("dialogs.mojibake.none_detected", count=len(self._samples)) + partial_suffix
+                    t("dialogs.mojibake.none_detected", count=len(self._samples)) + scan_suffix
                 )
             else:
                 self.status_label.setText(
@@ -920,7 +943,7 @@ class MojibakeRepairDialog(QDialog):
                         samples=len(self._samples),
                         candidates=len(self._candidates),
                     )
-                    + partial_suffix
+                    + scan_suffix
                 )
                 for cand in self._candidates:
                     matched = (
