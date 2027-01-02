@@ -178,7 +178,7 @@ def test_page_fetch_runnable_precomputes_byte_estimates_and_legacy_fallback(
         assert snap is not None
 
         # Reference byte total via direct calculation
-        ref_data, ref_formulas, ref_row_nums = eng.fetch_page_bundle(0, 16)
+        ref_data, ref_row_nums = eng.fetch_page_bundle(0, 16)
         expected_bytes = sum(
             estimate_col_values_bytes(vals) for vals in ref_data.values()
         ) + estimate_col_values_bytes(ref_row_nums)
@@ -220,13 +220,13 @@ def test_page_fetch_runnable_precomputes_byte_estimates_and_legacy_fallback(
         assert gui_estimate_calls == 0
         assert model.cached_bytes == expected_bytes
 
-        # Legacy 3-tuple / 2-tuple / dict payloads still fall back cleanly to identical byte totals
+        # Legacy 2-tuple / dict payloads still fall back cleanly to identical byte totals
         model._page_cache.clear()
         model._page_col_bytes.clear()
         model._page_row_numbers.clear()
         model._page_row_num_bytes.clear()
         model._cached_bytes = 0
-        model._on_page_loaded(model._generation, 0, (ref_data, ref_formulas, ref_row_nums))
+        model._on_page_loaded(model._generation, 0, (ref_data, ref_row_nums))
         assert gui_estimate_calls > 0
         assert model.cached_bytes == expected_bytes
 
@@ -311,7 +311,7 @@ def test_staged_pipeline_order_with_non_unique_or_is_empty_and_overlay_and_base_
         eng.apply_filters_and_sort(filters_a, [])
         assert _visible_rows_by_col(eng, "RowTag") == ["r2", "r3", "r4"]
         # Unfiltered 1-based row numbers in 6-row table (after deleting r5): r2=3, r3=4, r4=5
-        _, _, row_nums = eng.fetch_page_bundle(0, 10)
+        _, row_nums = eng.fetch_page_bundle(0, 10)
         assert row_nums == [3, 4, 5]
 
         # Same Order A with case_sensitive=True: K2 != k2 -> only r2("") survives!

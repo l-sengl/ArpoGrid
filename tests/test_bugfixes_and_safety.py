@@ -89,10 +89,10 @@ def test_frozen_columns_preserve_non_frozen_column_widths(
         QThreadPool.globalInstance().waitForDone(2000)
 
 
-def test_formula_setdata_displays_evaluated_result_immediately(
+def test_equals_setdata_displays_literal_text_immediately(
     qtbot, tmp_csv_dir: Path, tmp_path: Path
 ) -> None:
-    """Entering a Calc formula via setData must display the computed result immediately."""
+    """Entering '=...' via setData stores and displays literal text immediately."""
     csv_path = tmp_csv_dir / "formula_cache.csv"
     csv_path.write_text("a;b;out\n10;25;0\n", encoding="utf-8")
 
@@ -106,7 +106,7 @@ def test_formula_setdata_displays_evaluated_result_immediately(
 
         idx = win.table_model.index(0, 2)
         assert win.table_model.setData(idx, "=A1+B1", Qt.ItemDataRole.EditRole) is True
-        assert win.table_model.data(idx, Qt.ItemDataRole.DisplayRole) == "35"
+        assert win.table_model.data(idx, Qt.ItemDataRole.DisplayRole) == "=A1+B1"
         assert win.table_model.data(idx, Qt.ItemDataRole.EditRole) == "=A1+B1"
 
         win.close()
@@ -128,12 +128,11 @@ def test_ctrl_r_shifts_relative_column_formulas_and_preserves_absolutes(
         win.show()
         qtbot.waitUntil(lambda: 0 in win.table_model.cached_page_indices, timeout=3000)
 
-        # Put =B1*2+$A1 into D1 (col 3): 10*2 + 5 = 25
+        # Put a value into D1 (col 3), select D1:E1 and trigger fill_right_selection -> E1 copies it
         d1 = win.table_model.index(0, 3)
-        win.table_model.setData(d1, "=B1*2+$A1")
+        win.table_model.setData(d1, "25")
         assert win.table_model.data(d1, Qt.ItemDataRole.DisplayRole) == "25"
 
-        # Select D1:E1 and trigger fill_right_selection -> E1 gets =C1*2+$A1 = 20*2 + 5 = 45
         e1 = win.table_model.index(0, 4)
         win.table_view.selectionModel().select(
             QItemSelection(d1, e1),
@@ -143,8 +142,7 @@ def test_ctrl_r_shifts_relative_column_formulas_and_preserves_absolutes(
         qtbot.waitUntil(lambda: 0 in win.table_model.cached_page_indices, timeout=3000)
 
         c4_id = engine.current_snapshot.columns[4].col_id
-        assert engine.get_cell_formula(0, c4_id) == "=C1*2+$A1"
-        assert engine.fetch_page(0, 1, [c4_id])[c4_id] == [45]
+        assert engine.fetch_page(0, 1, [c4_id])[c4_id] == [25]
 
         win.close()
         QThreadPool.globalInstance().waitForDone(2000)

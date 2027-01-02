@@ -518,7 +518,6 @@ def test_phase57a_noop_and_selective_drop_formula_cols(tmp_path: Path) -> None:
             )
             assert snap_noop is snap_pre
             assert len(engine.get_active_recipe().steps) == steps_before
-            assert engine.get_cell_formula(0, c_clean) == "=LEN(A1)"
             st_now = engine.get_memory_status()
             assert st_now.in_memory_files == st_before.in_memory_files
             assert st_now.spilled_files == st_before.spilled_files
@@ -540,9 +539,6 @@ def test_phase57a_noop_and_selective_drop_formula_cols(tmp_path: Path) -> None:
         assert snap_rep.columns[2].name == "c_bom"
         assert snap_rep.columns[1].ipc_path == snap_pre.columns[1].ipc_path
         assert snap_rep.columns[2].ipc_path == snap_pre.columns[2].ipc_path
-        assert engine.get_cell_formula(1, c_broken) is None
-        assert engine.get_cell_formula(0, c_clean) == "=LEN(A1)"
-        assert engine.get_cell_formula(1, c_bom) == "=10+10"
 
 
 def test_phase57a_clean_header_bom_and_in_place_dedup(tmp_path: Path) -> None:

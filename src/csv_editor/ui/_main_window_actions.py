@@ -443,6 +443,23 @@ def build_actions_and_menus(window: MainWindow) -> None:
         lambda: window.merge_next_unfiltered_row_at()
     )
 
+    window.action_formula_wizard = QAction(t("menu.actions.formula_wizard"), window)
+    window.action_formula_wizard.setShortcut(QKeySequence("Ctrl+E"))
+    window.action_formula_wizard.setToolTip(t("menu.actions.formula_wizard_tooltip"))
+    window.action_formula_wizard.triggered.connect(lambda: window.open_formula_wizard())
+
+    window.action_formula_count_freq = QAction(t("menu.actions.formula_count_freq"), window)
+    window.action_formula_count_freq.setToolTip(t("menu.actions.formula_count_freq_tooltip"))
+    window.action_formula_count_freq.triggered.connect(
+        lambda: window.open_formula_wizard(initial_preset="freq")
+    )
+
+    window.action_formula_lookup_col = QAction(t("menu.actions.formula_lookup_col"), window)
+    window.action_formula_lookup_col.setToolTip(t("menu.actions.formula_lookup_col_tooltip"))
+    window.action_formula_lookup_col.triggered.connect(
+        lambda: window.open_formula_wizard(initial_preset="lookup")
+    )
+
     window.action_enable_python_code = QAction(t("menu.actions.enable_python_code"), window)
     window.action_enable_python_code.setCheckable(True)
     window.action_enable_python_code.setChecked(False)
@@ -452,18 +469,8 @@ def build_actions_and_menus(window: MainWindow) -> None:
     )
 
     window.action_python_calc = QAction(t("menu.actions.python_calc"), window)
-    window.action_python_calc.setShortcut(QKeySequence("Ctrl+E"))
     window.action_python_calc.setToolTip(t("menu.actions.python_calc_tooltip"))
     window.action_python_calc.triggered.connect(window.open_python_calc_dialog)
-
-    window.action_recalculate_formulas = QAction(
-        t("menu.actions.recalculate_formulas"), window
-    )
-    window.action_recalculate_formulas.setShortcut(QKeySequence("F9"))
-    window.action_recalculate_formulas.setToolTip(
-        t("menu.actions.recalculate_formulas_tooltip")
-    )
-    window.action_recalculate_formulas.triggered.connect(window.recalculate_formulas)
 
     window.action_recipe_panel = QAction(t("menu.actions.recipe_panel"), window)
     window.action_recipe_panel.triggered.connect(lambda: window.open_recipe_panel(None))
@@ -524,10 +531,15 @@ def build_actions_and_menus(window: MainWindow) -> None:
     data_menu.addAction(window.action_collapse_overlong)
     data_menu.addAction(window.action_merge_newline_row)
     data_menu.addSeparator()
-    data_menu.addAction(window.action_recalculate_formulas)
-    data_menu.addAction(window.action_enable_python_code)
-    data_menu.addAction(window.action_python_calc)
     data_menu.addAction(window.action_recipe_panel)
+
+    window.formulas_menu = menu_bar.addMenu(t("menu.formulas"))
+    window.formulas_menu.addAction(window.action_formula_wizard)
+    window.formulas_menu.addAction(window.action_formula_count_freq)
+    window.formulas_menu.addAction(window.action_formula_lookup_col)
+    window.formulas_menu.addSeparator()
+    window.formulas_menu.addAction(window.action_enable_python_code)
+    window.formulas_menu.addAction(window.action_python_calc)
 
     view_menu = menu_bar.addMenu(t("menu.view"))
     mem_menu = view_menu.addMenu(t("menu.memory_mode"))
@@ -660,7 +672,7 @@ def build_actions_and_menus(window: MainWindow) -> None:
     window.data_toolbar.setFloatable(False)
     window.data_toolbar.addAction(window.action_deduplicate)
     window.data_toolbar.addAction(window.action_text_to_cols)
-    window.data_toolbar.addAction(window.action_recalculate_formulas)
+    window.data_toolbar.addAction(window.action_formula_wizard)
     window.data_toolbar.addAction(window.action_python_calc)
     window.data_toolbar.addAction(window.action_recipe_panel)
     window.addToolBar(window.data_toolbar)

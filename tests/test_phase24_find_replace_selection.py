@@ -146,7 +146,7 @@ def test_replace_selection_respects_active_filter_and_sort(tmp_path: Path) -> No
         assert _col(eng, c_val, 3) == ["x4", "x2", "x0"]
 
 
-def test_replace_selection_overlay_inserted_rows_and_targeted_formula_cleanup(
+def test_replace_selection_overlay_inserted_rows_and_undo(
     tmp_path: Path,
 ) -> None:
     p = tmp_path / "formula_ins.csv"
@@ -155,30 +155,25 @@ def test_replace_selection_overlay_inserted_rows_and_targeted_formula_cleanup(
         snap0 = eng.load_csv(CsvImportConfig(path=p, delimiter=";", all_as_text=True))
         _c_a, c_b = snap0.columns[0].col_id, snap0.columns[1].col_id
 
-        # Put formulas in rows 0 and 2, and append an inserted row (INSERTED_ROW_BIT) at row 3
-        eng.set_cells([(0, c_b, "=A1*10"), (2, c_b, "=A3*10")])
-        assert _col(eng, c_b, 3) == [100, "x1", 300]
-        assert eng.get_cell_formula(0, c_b) == "=A1*10"
-        assert eng.get_cell_formula(2, c_b) == "=A3*10"
+        # Put values in rows 0 and 2, and append an inserted row (INSERTED_ROW_BIT) at row 3
+        eng.set_cells([(0, c_b, "100"), (2, c_b, "300")])
+        assert _col(eng, c_b, 3) == ["100", "x1", "300"]
 
         eng.materialize_and_set_cells([(3, 1, "100_ins")])
-        assert _col(eng, c_b, 4) == [100, "x1", 300, "100_ins"]
+        assert _col(eng, c_b, 4) == ["100", "x1", "300", "100_ins"]
 
-        # Replace "100" -> "999" ONLY in rows 0 and 3 (disjoint); row 2 formula stays intact!
+        # Replace "100" -> "999" ONLY in rows 0 and 3 (disjoint); row 2 stays intact!
         _snap, n = eng.replace_all(
             "100",
             "999",
             selection_blocks=[(slice(0, 1), [c_b]), (slice(3, 4), [c_b])],
         )
         assert n == 2
-        assert _col(eng, c_b, 4) == ["999", "x1", 300, "999_ins"]
-        assert eng.get_cell_formula(0, c_b) is None
-        assert eng.get_cell_formula(2, c_b) == "=A3*10"
+        assert _col(eng, c_b, 4) == ["999", "x1", "300", "999_ins"]
 
-        # Undo restores formula in row 0 and inserted row's previous value
+        # Undo restores row 0 and inserted row's previous value
         eng.undo()
-        assert eng.get_cell_formula(0, c_b) == "=A1*10"
-        assert _col(eng, c_b, 4) == [100, "x1", 300, "100_ins"]
+        assert _col(eng, c_b, 4) == ["100", "x1", "300", "100_ins"]
 
 
 # ---------------------------------------------------------------------------
@@ -199,10 +194,8 @@ def test_replace_large_selection_streams_sidecar_with_mask_formulas_and_undo(
         cid = snap0.columns[0].col_id
         orig_ipc = snap0.columns[0].ipc_path
 
-        # Place two formulas: one outside selection (row 5), one inside selection (row 1_005)
-        eng.set_cells([(5, cid, '="item_f5"'), (1_005, cid, '="item_f1005"')])
-        assert eng.get_cell_formula(5, cid) == '="item_f5"'
-        assert eng.get_cell_formula(1_005, cid) == '="item_f1005"'
+        # Place two overlay edits: one outside selection (row 5), one inside selection (row 1_005)
+        eng.set_cells([(5, cid, "item_f5"), (1_005, cid, "item_f1005")])
 
         # Select middle 118,000 rows (> OVERLAY_PROMOTION_THRESHOLD), leaving head & tail unselected
         sel = [(slice(1_000, n - 1_000), [cid])]
@@ -229,9 +222,6 @@ def test_replace_large_selection_streams_sidecar_with_mask_formulas_and_undo(
             f"item_{n - 1_000}",
             f"item_{n - 999}",
         ]
-        # Targeted formula cleanup: row 5 kept, row 1_005 removed
-        assert eng.get_cell_formula(5, cid) == '="item_f5"'
-        assert eng.get_cell_formula(1_005, cid) is None
 
         # No-op replace on large selection creates no sidecar and pushes no Undo snapshot
         undo_depth_before = len(eng._undo_stack)  # noqa: SLF001
@@ -245,7 +235,7 @@ def test_replace_large_selection_streams_sidecar_with_mask_formulas_and_undo(
         # O(1) Undo / Redo works cleanly
         eng.undo()
         assert eng.fetch_page(1_000, 1, [cid])[cid] == ["item_1000"]
-        assert eng.get_cell_formula(1_005, cid) == '="item_f1005"'
+        assert eng.fetch_page(1_005, 1, [cid])[cid] == ["item_f1005"]
         eng.redo()
         assert eng.fetch_page(1_000, 1, [cid])[cid] == ["$OK_1000"]
 

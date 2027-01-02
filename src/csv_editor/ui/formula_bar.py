@@ -26,8 +26,8 @@ class FormulaBar(QWidget):
     # (mode: 'fx' | 'py', text: str, col_delta: int) — emitted on Tab (+1) / Shift+Tab (-1)
     commit_and_advance_requested = Signal(str, str, int)
     cancel_requested = Signal()
+    open_formula_wizard_requested = Signal()
     open_python_dialog_requested = Signal()
-    recalculate_formulas_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -62,9 +62,9 @@ class FormulaBar(QWidget):
         self.apply_btn.setToolTip(t("formula_bar.apply_tooltip"))
         self.apply_btn.clicked.connect(self._on_commit)
 
-        self.recalc_btn = QPushButton(t("formula_bar.recalc_btn"), self)
-        self.recalc_btn.setToolTip(t("menu.actions.recalculate_formulas_tooltip"))
-        self.recalc_btn.clicked.connect(self.recalculate_formulas_requested)
+        self.formula_wizard_btn = QPushButton(t("formula_bar.formula_wizard_btn"), self)
+        self.formula_wizard_btn.setToolTip(t("formula_bar.formula_wizard_tooltip"))
+        self.formula_wizard_btn.clicked.connect(self.open_formula_wizard_requested)
 
         self.calc_dialog_btn = QPushButton(t("formula_bar.calc_column_btn"), self)
         self.calc_dialog_btn.setToolTip(t("formula_bar.calc_column_tooltip"))
@@ -74,7 +74,7 @@ class FormulaBar(QWidget):
         layout.addWidget(self.mode_combo)
         layout.addWidget(self.input_edit, 1)
         layout.addWidget(self.apply_btn)
-        layout.addWidget(self.recalc_btn)
+        layout.addWidget(self.formula_wizard_btn)
         layout.addWidget(self.calc_dialog_btn)
 
         self.set_python_code_enabled(False)

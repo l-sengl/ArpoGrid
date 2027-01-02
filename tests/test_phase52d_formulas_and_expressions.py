@@ -8,13 +8,12 @@ import polars as pl
 import pyarrow as pa
 import pytest
 
-from csv_editor.engine import _expression_ops, _formula_agg, _formula_recalc, calc_parser, formulas
+from csv_editor.engine import _expression_ops, _formula_agg, calc_parser, formulas
 from csv_editor.engine._calc_compiler import FormulaCompiler
-from csv_editor.engine.csv_engine import CsvEngine
 from csv_editor.engine.exporter import read_columns_for_physical_ids
 from csv_editor.engine.overlay import EditOverlay
 from csv_editor.engine.temp_store import TempStore
-from csv_editor.engine.types import ColumnRef, CsvImportConfig, TableSnapshot
+from csv_editor.engine.types import ColumnRef, TableSnapshot
 
 
 def _make_typed_snapshot(
@@ -145,12 +144,18 @@ def test_date_functions_and_date_ctor_handle_inf_nan_and_huge_numbers(tmp_path: 
             ("=MONTH(B1)", 3),
             ("=DAY(B1)", 15),
         ):
-            prev = _expression_ops.preview_expression_op(snap, f, "calc", None, 4, ov, store)
-            assert [after for _, after in prev] == ["#VALUE!", "#VALUE!", "#VALUE!", valid_val]
+            prev_err = _expression_ops.preview_expression_op(
+                snap, f, "calc", None, 4, ov, store, error_policy="error_code"
+            )
+            assert [after for _, after in prev_err] == ["#VALUE!", "#VALUE!", "#VALUE!", valid_val]
+            prev_null = _expression_ops.preview_expression_op(
+                snap, f, "calc", None, 4, ov, store, error_policy="null"
+            )
+            assert [after for _, after in prev_null] == [None, None, None, valid_val]
 
         # DATE(C1; D1; E1) with inf, nan, 1e20 -> #NUM! (never InvalidOperationError)
         prev_date = _expression_ops.preview_expression_op(
-            snap, "=DATE(C1; D1; E1)", "calc", None, 4, ov, store
+            snap, "=DATE(C1; D1; E1)", "calc", None, 4, ov, store, error_policy="error_code"
         )
         assert [after for _, after in prev_date] == ["#NUM!", "#NUM!", "#NUM!", "2024-03-15"]
 
@@ -184,7 +189,9 @@ def test_overflow_returns_num_error_in_range_horizontal_and_sumif(tmp_path: Path
             sc = formulas.evaluate_calc_formula(f, snap, ov, store, row_shift=0)
             assert sc == "#NUM!", f"Scalar {f} returned {sc!r}"
             # Vectorized compiler path
-            prev = _expression_ops.preview_expression_op(snap, f, "calc", None, 2, ov, store)
+            prev = _expression_ops.preview_expression_op(
+                snap, f, "calc", None, 2, ov, store, error_policy="error_code"
+            )
             assert [after for _, after in prev] == ["#NUM!", "#NUM!"], f"Vec {f} returned {prev!r}"
 
 
@@ -311,7 +318,8 @@ def test_python_and_polars_dos_guards_and_stateful_block(tmp_path: Path) -> None
 
         # ReDoS nested quantifier blocked; safe regex allowed
         p_redos = _expression_ops.preview_expression_op(
-            snap, 'bool(re.match("(a+)+$", A))', "python", None, 1, ov, store
+            snap, 'bool(re.match("(a+)+$", A))', "python", None, 1, ov, store,
+            error_policy="error_code",
         )
         assert p_redos[0][1] == "#FEHLER"
         p_ok_re = _expression_ops.preview_expression_op(
@@ -321,11 +329,11 @@ def test_python_and_polars_dos_guards_and_stateful_block(tmp_path: Path) -> None
 
         # Power & factorial DoS blocked; small values allowed
         p_pow = _expression_ops.preview_expression_op(
-            snap, "2 ** 1000000", "python", None, 1, ov, store
+            snap, "2 ** 1000000", "python", None, 1, ov, store, error_policy="error_code"
         )
         assert p_pow[0][1] == "#FEHLER"
         p_pow_fn = _expression_ops.preview_expression_op(
-            snap, "pow(2, 1000000)", "python", None, 1, ov, store
+            snap, "pow(2, 1000000)", "python", None, 1, ov, store, error_policy="error_code"
         )
         assert p_pow_fn[0][1] == "#FEHLER"
         p_pow_ok = _expression_ops.preview_expression_op(
@@ -334,7 +342,7 @@ def test_python_and_polars_dos_guards_and_stateful_block(tmp_path: Path) -> None
         assert p_pow_ok[0][1] == 1024
 
         p_fac = _expression_ops.preview_expression_op(
-            snap, "math.factorial(100000)", "python", None, 1, ov, store
+            snap, "math.factorial(100000)", "python", None, 1, ov, store, error_policy="error_code"
         )
         assert p_fac[0][1] == "#FEHLER"
         p_fac_ok = _expression_ops.preview_expression_op(
@@ -419,29 +427,3 @@ def test_round_large_and_bias_recalc_over_limit_shift_whitespace_and_dead_code(
 
     # Dead unbatched helper removed
     assert not hasattr(_formula_agg, "build_hash_lookup_conditional_agg")
-
-    # changed_cells > auto_limit evaluates ALL direct changed formulas (including 2001..N)
-    csv_path = tmp_path / "recalc_limit.csv"
-    csv_path.write_text(
-        "a;b\n" + "".join(f"{i};0\n" for i in range(1, 16)),
-        encoding="utf-8",
-    )
-    with CsvEngine(temp_root=tmp_path / "recalc_tmp") as eng:
-        eng.load_csv(CsvImportConfig(path=csv_path, delimiter=";", all_as_text=False))
-        snap_r = eng.current_snapshot
-        ov_r = eng._get_overlay_for(snap_r)
-        cur_formulas = {"c1": {r: f"=A{r + 1}*2" for r in range(15)}}
-        changed = [(1, r) for r in range(15)]
-        res = _formula_recalc.recalculate_dependent_formulas(
-            snap_r,
-            ov_r,
-            cur_formulas,
-            eng._temp_store,
-            changed_cells=changed,
-            include_changed_formulas=True,
-            auto_limit=5,
-        )
-        assert res.limit_exceeded is True
-        assert res.recalculated_count == 15
-        for r in range(15):
-            assert res.overlay.get_cell("c1", r) == (r + 1) * 2

@@ -170,7 +170,7 @@ def test_filter_insert_then_delete_preserves_base_row_idx_parity(tmp_path: Path)
             assert engine.find_visual_row_for_unfiltered_row(bidx + 1) == (vis_i, True, bidx + 1)
 
         # Verify page row numbers match base_row_idx + 1
-        _, _, row_nums = engine.fetch_page_bundle(0, 20)
+        _, row_nums = engine.fetch_page_bundle(0, 20)
         assert row_nums == [b + 1 for b in b_after_del]
 
 

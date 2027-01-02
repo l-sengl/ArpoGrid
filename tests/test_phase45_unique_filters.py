@@ -310,7 +310,7 @@ def test_base_row_ids_and_phase42_original_row_numbers(tmp_path: Path) -> None:
             [],
         )
         assert [r["name"] for r in _visible_rows(engine)] == ["r3", "r4"]
-        assert engine.fetch_page_bundle(0, 2)[2] == [4, 5]
+        assert engine.fetch_page_bundle(0, 2)[1] == [4, 5]
 
         # [grp non_unique, Land == DE] -> idx 0 (r1), idx 3 (r3), idx 4 (r4)
         engine.apply_filters_and_sort(
@@ -321,7 +321,7 @@ def test_base_row_ids_and_phase42_original_row_numbers(tmp_path: Path) -> None:
             [],
         )
         assert [r["name"] for r in _visible_rows(engine)] == ["r1", "r3", "r4"]
-        assert engine.fetch_page_bundle(0, 3)[2] == [1, 4, 5]
+        assert engine.fetch_page_bundle(0, 3)[1] == [1, 4, 5]
 
 
 def test_combined_with_sorting_and_cascading_distinct_sample(tmp_path: Path) -> None:

@@ -232,14 +232,8 @@ def test_calc_scalar_date_parser_dmy_high_years_and_real_tz_offsets(tmp_path: Pa
     csv_path.write_text("d;tag;jahr\n15-01-2500;;\n31-12-9999;;\n", encoding="utf-8")
     with CsvEngine(temp_root=tmp_path / "tmp") as eng:
         snap = eng.load_csv(CsvImportConfig(path=csv_path, delimiter=";", all_as_text=True))
-        eng.set_cells(
-            [
-                (0, snap.columns[1].col_id, "=DAY(A1)"),
-                (1, snap.columns[1].col_id, "=DAY(A2)"),
-                (0, snap.columns[2].col_id, "=YEAR(A1)"),
-                (1, snap.columns[2].col_id, "=YEAR(A2)"),
-            ]
-        )
+        eng.apply_expression_column("tag", snap.columns[1].col_id, "=DAY(A1)", mode="calc")
+        eng.apply_expression_column("jahr", snap.columns[2].col_id, "=YEAR(A1)", mode="calc")
         page = eng.fetch_page(0, 2, [snap.columns[1].col_id, snap.columns[2].col_id])
         assert page[snap.columns[1].col_id] == [15, 31]
         assert page[snap.columns[2].col_id] == [2500, 9999]

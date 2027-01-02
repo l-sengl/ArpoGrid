@@ -17,7 +17,7 @@ import gc
 import math
 import re
 import weakref
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -47,9 +47,25 @@ from csv_editor.i18n import t
 CondAggKind = Literal["COUNTIF", "SUMIF", "AVERAGEIF"]
 _OP_PREFIXES: tuple[str, ...] = ("<>", "<=", ">=", "<", ">", "=")
 _DYNAMIC_CRIT_RE: str = r"^(?:<>|<=|>=|<|>|=)|[*?]|~[~*?]"
+_DYNAMIC_CRIT_TOKENS: tuple[str, ...] = ("<", ">", "=", "*", "?", "~")
+_MAYBE_NUM_KEY_RE: str = r"^\s*[0-9+\-.,]"
+_MAYBE_BOOL_KEY_RE: str = r"^\s*(?i:true|false|wahr|falsch)\s*$"
+_IN_RAM_JOIN_MAX_BYTES: int = 12 * 1024 * 1024
 MAX_WILDCARD_PATTERN_LEN: int = 1_024
 MAX_WILDCARD_STAR_COUNT: int = 32
 _COMPACT_PARTIALS_THRESHOLD: int = 8
+_HASH_SEED: int = 0x517CC1B7
+
+
+def _partition_id_expr(key_col: str, num_parts: int) -> pl.Expr:
+    """Deterministic Polars hash partition index in `[0, num_parts - 1]`."""
+    return (pl.col(key_col).hash(seed=_HASH_SEED) % num_parts).cast(pl.UInt16)
+
+
+def _safe_remove_scratch_list(temp_store: TempStore, paths: list[Path]) -> None:
+    for path in list(paths):
+        _safe_remove_scratch(temp_store, path)
+    paths.clear()
 
 
 def has_unescaped_wildcards(pattern: str) -> bool:
@@ -575,6 +591,54 @@ def build_canonical_match_key_expr(val_expr: pl.Expr, kind: str) -> pl.Expr:
     )
 
 
+def _eval_canonical_match_key_series(s: pl.Series, kind: str) -> pl.Series:
+    """Fast-path eager canonical match-key computation for a 65k batch Series.
+
+    Skips expensive float/number regex normalization and boolean uppercase scans on batches
+    whose strings cannot parse as numbers or Calc booleans (e.g. alphanumeric IDs/SKUs),
+    producing output bit-for-bit identical to `build_canonical_match_key_expr`.
+    """
+    eff_kind = kind
+    if eff_kind not in ("num", "bool"):
+        eff_kind = _col_kind_from_dtype(s.dtype)
+
+    if eff_kind in ("num", "bool"):
+        return (
+            pl.DataFrame({"__v": s})
+            .select(build_canonical_match_key_expr(pl.col("__v"), eff_kind).alias("__k"))["__k"]
+        )
+
+    if s.dtype == pl.String:
+        has_maybe_num = bool(s.str.contains(_MAYBE_NUM_KEY_RE).any())
+        has_maybe_bool = bool(s.str.contains(_MAYBE_BOOL_KEY_RE).any())
+        if not has_maybe_num and not has_maybe_bool:
+            return (
+                pl.DataFrame({"__v": s})
+                .select(
+                    pl.when(pl.col("__v").is_null() | (pl.col("__v") == ""))
+                    .then(pl.lit(""))
+                    .otherwise(pl.concat_str([pl.lit("\x01S:"), pl.col("__v").str.to_lowercase()]))
+                    .alias("__k")
+                )["__k"]
+            )
+
+    return (
+        pl.DataFrame({"__v": s})
+        .select(build_canonical_match_key_expr(pl.col("__v"), "any").alias("__k"))["__k"]
+    )
+
+
+def _has_dynamic_criteria_in_series(raw_crit_s: pl.Series) -> bool:
+    """Fast SIMD pre-filter before running `_DYNAMIC_CRIT_RE` on string criteria."""
+    if raw_crit_s.dtype != pl.String:
+        return False
+    if not bool(raw_crit_s.str.contains_any(list(_DYNAMIC_CRIT_TOKENS)).any()):
+        return False
+    return bool(
+        (raw_crit_s.is_not_null() & raw_crit_s.str.contains(_DYNAMIC_CRIT_RE)).any()
+    )
+
+
 def _col_kind_from_dtype(dtype: pl.DataType) -> str:
     if dtype.is_numeric():
         return "num"
@@ -698,13 +762,14 @@ def lookup_active_cond_agg(alias: str) -> ConditionalAggLookup | None:
 
 
 class ConditionalAggLookup:
-    """Bounded-RAM / OOC lookup table for column-wide COUNTIF / SUMIF / AVERAGEIF.
+    """Bounded-RAM / O(N) partitioned OOC lookup table for COUNTIF / SUMIF / AVERAGEIF.
 
     - Low/medium cardinality: keeps deduplicated `(__k, __val)` DataFrame in RAM and joins
       each batch once (avoiding 153x/306x `replace_strict` hashmap rebuilds).
-    - High cardinality (exceeding budget): spills partial aggregates to a `TempStore` LZ4 IPC
-      file, aggregates via `scan_ipc_no_mmap` + `engine="streaming"`, and evaluates batches
-      via streaming left-join with deterministic scratch cleanup.
+    - High cardinality (exceeding budget): hash-partitions partial aggregates across `P`
+      `TempStore` LZ4 IPC partitions, aggregates each partition independently in bounded RAM,
+      and supports a single-pass O(N) Grace Hash Partitioned + Direct-Scatter pre-join
+      (`prepare_ooc_aligned_values`) so 10M-row evaluation never re-scans disk per batch.
     - Dynamic wildcard/operator criteria (`">10"`, `"*abc*"`, `"<>foo"`): isolated to matching
       rows with per-key memoization instead of aborting the whole column to O(N^2).
     """
@@ -727,6 +792,7 @@ class ConditionalAggLookup:
         temp_store: TempStore,
         agg_df: pl.DataFrame | None = None,
         agg_ipc_path: Path | None = None,
+        agg_part_paths: Sequence[Path | None] = (),
     ) -> None:
         self.val_alias = val_alias
         self.err_alias = err_alias
@@ -742,35 +808,469 @@ class ConditionalAggLookup:
         self.overlay = overlay
         self.temp_store = temp_store
         self.agg_df = agg_df
-        self.agg_ipc_path = agg_ipc_path
+        if agg_part_paths:
+            self.agg_part_paths: tuple[Path | None, ...] = tuple(agg_part_paths)
+        elif agg_ipc_path is not None:
+            self.agg_part_paths = (agg_ipc_path,)
+        else:
+            self.agg_part_paths = ()
+        self.prejoined_val_path: Path | None = None
+        self._prejoined_has_dynamic: bool = False
+        self.ooc_partition_read_count: int = 0
         self._dyn_cache: dict[str, tuple[float | None, str | None]] = {}
+        self._owned_scratch_paths: list[Path] = [
+            p for p in self.agg_part_paths if p is not None
+        ]
         self._finalizer: weakref.finalize | None = (
-            weakref.finalize(self, _safe_remove_scratch, temp_store, agg_ipc_path)
-            if agg_ipc_path is not None
+            weakref.finalize(
+                self, _safe_remove_scratch_list, temp_store, self._owned_scratch_paths
+            )
+            if self._owned_scratch_paths
             else None
         )
         _ACTIVE_COND_AGG_LOOKUPS[val_alias] = self
         _ACTIVE_COND_AGG_LOOKUPS[err_alias] = self
 
     @property
+    def agg_ipc_path(self) -> Path | None:
+        """Primary OOC scratch IPC path (first non-empty partition), or `None`."""
+        for p in self.agg_part_paths:
+            if p is not None:
+                return p
+        return self.prejoined_val_path
+
+    @property
     def is_ooc(self) -> bool:
-        return self.agg_ipc_path is not None
+        return any(p is not None for p in self.agg_part_paths) or (
+            self.prejoined_val_path is not None
+        )
+
+    def _track_scratch(self, path: Path) -> None:
+        self._owned_scratch_paths.append(path)
+        if self._finalizer is None:
+            self._finalizer = weakref.finalize(
+                self, _safe_remove_scratch_list, self.temp_store, self._owned_scratch_paths
+            )
 
     def close(self) -> None:
-        """Deterministically remove any OOC scratch IPC file from `TempStore`."""
-        path = self.agg_ipc_path
-        self.agg_ipc_path = None
+        """Deterministically remove all OOC scratch IPC files owned by this lookup."""
+        self.agg_part_paths = ()
+        self.prejoined_val_path = None
         if self._finalizer is not None:
             self._finalizer.detach()
             self._finalizer = None
-        if path is not None:
-            _safe_remove_scratch(self.temp_store, path)
+        _safe_remove_scratch_list(self.temp_store, self._owned_scratch_paths)
+
+    def _finalize_val_and_err_from_raw(
+        self, raw_val: pl.Series, n: int
+    ) -> tuple[pl.Series, pl.Series]:
+        if self.func_name == "AVERAGEIF":
+            val_s = raw_val.cast(pl.Float64).alias(self.val_alias)
+            err_s = (
+                pl.DataFrame({"_v": val_s})
+                .lazy()
+                .select(
+                    pl.when(pl.col("_v").is_null())
+                    .then(pl.lit(ERR_DIV0))
+                    .when(~pl.col("_v").is_finite())
+                    .then(pl.lit(ERR_NUM))
+                    .otherwise(None)
+                    .cast(pl.String)
+                    .alias(self.err_alias)
+                )
+                .collect()[self.err_alias]
+            )
+            return val_s, err_s
+
+        val_s = raw_val.fill_null(0.0).cast(pl.Float64).alias(self.val_alias)
+        if self.func_name == "SUMIF" and bool((~val_s.is_finite()).any()):
+            err_s = (
+                pl.DataFrame({"_v": val_s})
+                .lazy()
+                .select(
+                    pl.when(~pl.col("_v").is_finite())
+                    .then(pl.lit(ERR_NUM))
+                    .otherwise(None)
+                    .cast(pl.String)
+                    .alias(self.err_alias)
+                )
+                .collect()[self.err_alias]
+            )
+        else:
+            err_s = pl.repeat(None, n, dtype=pl.String, eager=True).alias(self.err_alias)
+        return val_s, err_s
+
+    def _join_keys_against_partitions(
+        self,
+        key_s: pl.Series,
+        *,
+        cancel: CancelToken | None = None,
+    ) -> pl.Series:
+        """Ad-hoc single-batch join against hash-partitioned `agg_part_paths`."""
+        n = len(key_s)
+        num_parts = len(self.agg_part_paths)
+        if num_parts == 0:
+            return pl.repeat(None, n, dtype=pl.Float64, eager=True)
+        if num_parts == 1:
+            p0 = self.agg_part_paths[0]
+            if p0 is None:
+                return pl.repeat(None, n, dtype=pl.Float64, eager=True)
+            self.ooc_partition_read_count += 1
+            with self.temp_store.polars_ooc_query():
+                return (
+                    pl.DataFrame({"__k": key_s})
+                    .lazy()
+                    .join(scan_ipc_no_mmap(p0), on="__k", how="left", maintain_order="left")
+                    .select("__val")
+                    .collect(engine="streaming")["__val"]
+                )
+
+        probe_df = (
+            pl.DataFrame({"__k": key_s})
+            .with_row_index("__pos")
+            .with_columns(_partition_id_expr("__k", num_parts).alias("__p"))
+        )
+        val_arr = np.zeros(n, dtype=np.float64)
+        valid_arr = np.zeros(n, dtype=np.bool_)
+        grouped = probe_df.partition_by("__p", as_dict=True, include_key=False)
+        for p_key, sub_df in grouped.items():
+            if cancel is not None:
+                cancel.raise_if_cancelled()
+            p_idx = int(p_key[0]) if isinstance(p_key, tuple) else int(p_key)
+            agg_p = self.agg_part_paths[p_idx]
+            if agg_p is None or len(sub_df) == 0:
+                continue
+            self.ooc_partition_read_count += 1
+            with self.temp_store.polars_ooc_query():
+                matched = (
+                    sub_df.lazy()
+                    .join(scan_ipc_no_mmap(agg_p), on="__k", how="inner")
+                    .select(["__pos", "__val"])
+                    .collect(engine="streaming")
+                )
+            if len(matched) > 0:
+                pos_np = matched["__pos"].to_numpy()
+                val_np = matched["__val"].to_numpy()
+                val_arr[pos_np] = val_np
+                valid_arr[pos_np] = True
+        arr = pa.array(val_arr, mask=~valid_arr, type=pa.float64())
+        res_s = pl.from_arrow(arr)
+        assert isinstance(res_s, pl.Series)
+        return res_s
+
+    def prepare_ooc_aligned_values(
+        self,
+        *,
+        phys_count: int,
+        batch_df_iter: Iterator[tuple[int, pl.DataFrame]],
+        cancel: CancelToken | None = None,
+    ) -> None:
+        """Execute a single O(N) Grace Hash Partitioned Join into aligned 65k-row batches.
+
+        Each OOC aggregate partition is read AT MOST ONCE regardless of total row count
+        (eliminating 153x per-batch disk re-scans on 10M-row tables). Fully cancellable
+        via `cancel` with deterministic cleanup of all intermediate scratch files.
+        """
+        if not self.agg_part_paths or self.prejoined_val_path is not None or phys_count <= 0:
+            return
+
+        num_parts = len(self.agg_part_paths)
+        probe_schema = pa.schema(
+            [pa.field("__rid", pa.uint32()), pa.field("__k", pa.string())]
+        )
+        probe_paths: list[Path | None] = [None] * num_parts
+        probe_writers: list[ManagedIpcWriter | None] = [None] * num_parts
+        bucket_paths: list[Path | None] = []
+        bucket_writers: list[ManagedIpcWriter | None] = []
+        out_path: Path | None = None
+        out_writer: ManagedIpcWriter | None = None
+        has_any_dynamic = False
+
+        try:
+            # Pass 1: Partition probe keys `(__rid, __k)` in a single O(N) pass
+            for b_idx, df in batch_df_iter:
+                if cancel is not None:
+                    cancel.raise_if_cancelled()
+                n = len(df)
+                if n == 0:
+                    continue
+                b_start = b_idx * BATCH_SIZE
+                raw_crit_s = (
+                    df.lazy()
+                    .select(self.crit_expr.alias("__raw_crit__"))
+                    .collect()["__raw_crit__"]
+                )
+                if len(raw_crit_s) == 1 and n > 1:
+                    raw_crit_s = pl.repeat(raw_crit_s[0], n, dtype=raw_crit_s.dtype, eager=True)
+                key_s = _eval_canonical_match_key_series(raw_crit_s, self.crit_kind)
+                if not has_any_dynamic and _has_dynamic_criteria_in_series(raw_crit_s):
+                    has_any_dynamic = True
+
+                rids_s = pl.Series(
+                    "__rid", np.arange(b_start, b_start + n, dtype=np.uint32), dtype=pl.UInt32
+                )
+                probe_df = pl.DataFrame({"__rid": rids_s, "__k": key_s})
+                if num_parts == 1:
+                    if self.agg_part_paths[0] is not None:
+                        if probe_writers[0] is None:
+                            pp_new = self.temp_store.next_path(
+                                prefix="condagg_probe", suffix=".arrow"
+                            )
+                            probe_paths[0] = pp_new
+                            probe_writers[0] = self.temp_store.create_writer(
+                                pp_new, probe_schema, force_disk=True
+                            )
+                        w0 = probe_writers[0]
+                        assert w0 is not None
+                        _write_df_to_ipc_writer(probe_df, w0, probe_schema)
+                else:
+                    parted = probe_df.with_columns(
+                        _partition_id_expr("__k", num_parts).alias("__p")
+                    ).partition_by("__p", as_dict=True, include_key=False)
+                    for p_key, sub_df in parted.items():
+                        p_idx = int(p_key[0]) if isinstance(p_key, tuple) else int(p_key)
+                        if self.agg_part_paths[p_idx] is None or len(sub_df) == 0:
+                            continue
+                        w_p = probe_writers[p_idx]
+                        if w_p is None:
+                            pp_new = self.temp_store.next_path(
+                                prefix="condagg_probe", suffix=".arrow"
+                            )
+                            probe_paths[p_idx] = pp_new
+                            w_p = self.temp_store.create_writer(
+                                pp_new, probe_schema, force_disk=True
+                            )
+                            probe_writers[p_idx] = w_p
+                        _write_df_to_ipc_writer(sub_df, w_p, probe_schema)
+
+            for i, w_p in enumerate(probe_writers):
+                if w_p is not None:
+                    w_p.close()
+                    probe_writers[i] = None
+
+            # Pass 2 + 3: Join each partition ONCE and direct-scatter into aligned 65k batches
+            batches_per_bucket = 4 if self.temp_store.memory_mode == "eco" else 16
+            bucket_rows = batches_per_bucket * BATCH_SIZE
+            num_buckets = (phys_count + bucket_rows - 1) // bucket_rows
+            val_schema = pa.schema([pa.field("__val", pa.float64())])
+            out_path = self.temp_store.next_path(prefix="condagg_aligned", suffix=".arrow")
+
+            if num_buckets == 1:
+                val_arr = np.zeros(phys_count, dtype=np.float64)
+                valid_arr = np.zeros(phys_count, dtype=np.bool_)
+                for p_idx in range(num_parts):
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    pp_opt = probe_paths[p_idx]
+                    agg_p = self.agg_part_paths[p_idx]
+                    if pp_opt is None or agg_p is None:
+                        continue
+                    self.ooc_partition_read_count += 1
+                    agg_df_p = scan_ipc_no_mmap(agg_p).collect()
+                    for batch_df in scan_ipc_no_mmap(pp_opt).collect_batches(
+                        chunk_size=BATCH_SIZE, lazy=True
+                    ):
+                        if cancel is not None:
+                            cancel.raise_if_cancelled()
+                        if len(batch_df) == 0:
+                            continue
+                        matched = batch_df.join(agg_df_p, on="__k", how="inner").select(
+                            ["__rid", "__val"]
+                        )
+                        if len(matched) > 0:
+                            rids_np = matched["__rid"].to_numpy()
+                            vals_np = matched["__val"].to_numpy()
+                            val_arr[rids_np] = vals_np
+                            valid_arr[rids_np] = True
+                    _safe_remove_scratch(self.temp_store, pp_opt)
+                    probe_paths[p_idx] = None
+
+                out_writer = self.temp_store.create_writer(out_path, val_schema, force_disk=True)
+                for b_start in range(0, phys_count, BATCH_SIZE):
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    b_end = min(phys_count, b_start + BATCH_SIZE)
+                    arr = pa.array(
+                        val_arr[b_start:b_end],
+                        mask=~valid_arr[b_start:b_end],
+                        type=pa.float64(),
+                    )
+                    out_writer.write_batch(pa.RecordBatch.from_arrays([arr], schema=val_schema))
+                out_writer.close()
+                out_writer = None
+            else:
+                bucket_schema = pa.schema(
+                    [pa.field("__rid", pa.uint32()), pa.field("__val", pa.float64())]
+                )
+                bucket_paths = [None] * num_buckets
+                bucket_writers = [None] * num_buckets
+
+                for p_idx in range(num_parts):
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    pp_opt = probe_paths[p_idx]
+                    agg_p = self.agg_part_paths[p_idx]
+                    if pp_opt is None or agg_p is None:
+                        continue
+                    self.ooc_partition_read_count += 1
+                    agg_df_p = scan_ipc_no_mmap(agg_p).collect()
+                    for batch_df in scan_ipc_no_mmap(pp_opt).collect_batches(
+                        chunk_size=BATCH_SIZE, lazy=True
+                    ):
+                        if cancel is not None:
+                            cancel.raise_if_cancelled()
+                        if len(batch_df) == 0:
+                            continue
+                        matched = batch_df.join(agg_df_p, on="__k", how="inner").select(
+                            ["__rid", "__val"]
+                        )
+                        if len(matched) == 0:
+                            continue
+                        bucketed = matched.with_columns(
+                            (pl.col("__rid") // bucket_rows).cast(pl.UInt16).alias("__b")
+                        ).partition_by("__b", as_dict=True, include_key=False)
+                        for b_key, sub_m in bucketed.items():
+                            b_id = int(b_key[0]) if isinstance(b_key, tuple) else int(b_key)
+                            if len(sub_m) == 0:
+                                continue
+                            wb = bucket_writers[b_id]
+                            if wb is None:
+                                bp_new = self.temp_store.next_path(
+                                    prefix="condagg_bkt", suffix=".arrow"
+                                )
+                                bucket_paths[b_id] = bp_new
+                                wb = self.temp_store.create_writer(
+                                    bp_new, bucket_schema, force_disk=True
+                                )
+                                bucket_writers[b_id] = wb
+                            _write_df_to_ipc_writer(sub_m, wb, bucket_schema)
+                    _safe_remove_scratch(self.temp_store, pp_opt)
+                    probe_paths[p_idx] = None
+
+                for i, wb in enumerate(bucket_writers):
+                    if wb is not None:
+                        wb.close()
+                        bucket_writers[i] = None
+
+                out_writer = self.temp_store.create_writer(out_path, val_schema, force_disk=True)
+                for b_id in range(num_buckets):
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    row_s = b_id * bucket_rows
+                    row_e = min(phys_count, row_s + bucket_rows)
+                    b_len = row_e - row_s
+                    val_arr = np.zeros(b_len, dtype=np.float64)
+                    valid_arr = np.zeros(b_len, dtype=np.bool_)
+                    bp_opt = bucket_paths[b_id]
+                    if bp_opt is not None:
+                        for b_df in scan_ipc_no_mmap(bp_opt).collect_batches(
+                            chunk_size=BATCH_SIZE, lazy=True
+                        ):
+                            if cancel is not None:
+                                cancel.raise_if_cancelled()
+                            if len(b_df) == 0:
+                                continue
+                            local_rids = b_df["__rid"].to_numpy() - np.uint32(row_s)
+                            val_arr[local_rids] = b_df["__val"].to_numpy()
+                            valid_arr[local_rids] = True
+                        _safe_remove_scratch(self.temp_store, bp_opt)
+                        bucket_paths[b_id] = None
+
+                    for off in range(0, b_len, BATCH_SIZE):
+                        if cancel is not None:
+                            cancel.raise_if_cancelled()
+                        end_off = min(b_len, off + BATCH_SIZE)
+                        arr = pa.array(
+                            val_arr[off:end_off],
+                            mask=~valid_arr[off:end_off],
+                            type=pa.float64(),
+                        )
+                        out_writer.write_batch(
+                            pa.RecordBatch.from_arrays([arr], schema=val_schema)
+                        )
+                out_writer.close()
+                out_writer = None
+
+            self.prejoined_val_path = out_path
+            self._prejoined_has_dynamic = has_any_dynamic
+            self._track_scratch(out_path)
+            out_path = None
+        except BaseException:
+            if out_writer is not None:
+                out_writer.abort()
+            elif out_path is not None:
+                _safe_remove_scratch(self.temp_store, out_path)
+            raise
+        finally:
+            for i, w_p in enumerate(probe_writers):
+                if w_p is not None:
+                    try:
+                        w_p.abort()
+                    except Exception:
+                        pass
+                    probe_writers[i] = None
+            for i, pp_rem in enumerate(probe_paths):
+                if pp_rem is not None:
+                    _safe_remove_scratch(self.temp_store, pp_rem)
+                    probe_paths[i] = None
+            for i, wb in enumerate(bucket_writers):
+                if wb is not None:
+                    try:
+                        wb.abort()
+                    except Exception:
+                        pass
+                    bucket_writers[i] = None
+            for i, bp_rem in enumerate(bucket_paths):
+                if bp_rem is not None:
+                    _safe_remove_scratch(self.temp_store, bp_rem)
+                    bucket_paths[i] = None
+
+    def _apply_dynamic_overrides(
+        self,
+        raw_crit_s: pl.Series,
+        val_s: pl.Series,
+        err_s: pl.Series,
+        *,
+        cancel: CancelToken | None = None,
+    ) -> tuple[pl.Series, pl.Series]:
+        if not _has_dynamic_criteria_in_series(raw_crit_s):
+            return val_s, err_s
+        dyn_mask = raw_crit_s.is_not_null() & raw_crit_s.str.contains(_DYNAMIC_CRIT_RE)
+        dyn_idx_s = dyn_mask.arg_true()
+        dyn_raw_vals = raw_crit_s.gather(dyn_idx_s).to_list()
+        for d_str in dict.fromkeys(dyn_raw_vals):
+            if d_str not in self._dyn_cache:
+                if cancel is not None:
+                    cancel.raise_if_cancelled()
+                try:
+                    dv = eval_conditional_agg_streaming(
+                        func_name=self.func_name,
+                        crit_cols=self.crit_cols,
+                        crit_start=self.crit_start,
+                        crit_end=self.crit_end,
+                        crit_val=d_str,
+                        sum_cols=self.sum_cols,
+                        sum_start=self.sum_start,
+                        snapshot=self.snapshot,
+                        overlay=self.overlay,
+                        temp_store=self.temp_store,
+                        cancel=cancel,
+                    )
+                    self._dyn_cache[d_str] = (float(dv), None)
+                except CalcError as exc:
+                    self._dyn_cache[d_str] = (None, exc.code)
+        sc_vals = [self._dyn_cache[d_str][0] for d_str in dyn_raw_vals]
+        sc_errs = [self._dyn_cache[d_str][1] for d_str in dyn_raw_vals]
+        val_s = val_s.scatter(dyn_idx_s, pl.Series("_dv", sc_vals, dtype=pl.Float64))
+        err_s = err_s.scatter(dyn_idx_s, pl.Series("_de", sc_errs, dtype=pl.String))
+        return val_s, err_s
 
     def apply_to_batch(
         self,
         df: pl.DataFrame,
         *,
         cancel: CancelToken | None = None,
+        batch_idx: int | None = None,
     ) -> tuple[pl.Series, pl.Series]:
         """Compute `(val_series, err_series)` for one 65k batch DataFrame."""
         n = len(df)
@@ -780,28 +1280,37 @@ class ConditionalAggLookup:
                 pl.Series(self.err_alias, [], dtype=pl.String),
             )
 
-        key_df = (
-            df.lazy()
-            .select(
-                self.crit_expr.alias("__raw_crit__"),
-                build_canonical_match_key_expr(self.crit_expr, self.crit_kind).alias("__k"),
+        # Fast O(1) path: pre-joined aligned OOC batch (0 partition re-scans!)
+        if self.prejoined_val_path is not None and batch_idx is not None:
+            arr = self.temp_store.get_column_batch(
+                self.prejoined_val_path, batch_idx, "__val", use_cache=False
             )
-            .collect()
+            if len(arr) > n:
+                arr = arr.slice(0, n)
+            raw_val = pl.from_arrow(arr)
+            assert isinstance(raw_val, pl.Series)
+            val_s, err_s = self._finalize_val_and_err_from_raw(raw_val, n)
+            if self._prejoined_has_dynamic:
+                raw_crit_s = df.lazy().select(self.crit_expr.alias("__raw_crit__")).collect()[
+                    "__raw_crit__"
+                ]
+                if len(raw_crit_s) == 1 and n > 1:
+                    raw_crit_s = pl.repeat(raw_crit_s[0], n, dtype=raw_crit_s.dtype, eager=True)
+                val_s, err_s = self._apply_dynamic_overrides(
+                    raw_crit_s, val_s, err_s, cancel=cancel
+                )
+            return val_s.rename(self.val_alias), err_s.rename(self.err_alias)
+
+        raw_crit_s = (
+            df.lazy()
+            .select(self.crit_expr.alias("__raw_crit__"))
+            .collect()["__raw_crit__"]
         )
-        raw_crit_s = key_df["__raw_crit__"]
-        key_s = key_df["__k"]
         if len(raw_crit_s) == 1 and n > 1:
             raw_crit_s = pl.repeat(raw_crit_s[0], n, dtype=raw_crit_s.dtype, eager=True)
-        if len(key_s) == 1 and n > 1:
-            key_s = pl.repeat(key_s[0], n, dtype=key_s.dtype, eager=True)
+        key_s = _eval_canonical_match_key_series(raw_crit_s, self.crit_kind)
 
-        dyn_mask: pl.Series | None = None
-        if raw_crit_s.dtype == pl.String:
-            cand_mask = raw_crit_s.is_not_null() & raw_crit_s.str.contains(_DYNAMIC_CRIT_RE)
-            if bool(cand_mask.any()):
-                dyn_mask = cand_mask
-
-        if self.agg_df is None and self.agg_ipc_path is None:
+        if self.agg_df is None and not self.agg_part_paths:
             if self.func_name == "AVERAGEIF":
                 val_s = pl.repeat(None, n, dtype=pl.Float64, eager=True).alias(self.val_alias)
                 err_s = pl.repeat(ERR_DIV0, n, dtype=pl.String, eager=True).alias(self.err_alias)
@@ -809,90 +1318,19 @@ class ConditionalAggLookup:
                 val_s = pl.repeat(0.0, n, dtype=pl.Float64, eager=True).alias(self.val_alias)
                 err_s = pl.repeat(None, n, dtype=pl.String, eager=True).alias(self.err_alias)
         else:
-            left_lf = pl.DataFrame({"__k": key_s}).lazy()
             if self.agg_df is not None:
-                joined = (
-                    left_lf.join(self.agg_df.lazy(), on="__k", how="left", maintain_order="left")
-                    .select("__val")
-                    .collect()
-                )
-            else:
-                assert self.agg_ipc_path is not None
-                with self.temp_store.polars_ooc_query():
-                    joined = (
-                        left_lf.join(
-                            scan_ipc_no_mmap(self.agg_ipc_path),
-                            on="__k",
-                            how="left",
-                            maintain_order="left",
-                        )
-                        .select("__val")
-                        .collect(engine="streaming")
-                    )
-            raw_val = joined["__val"]
-            if self.func_name == "AVERAGEIF":
-                val_s = raw_val.cast(pl.Float64).alias(self.val_alias)
-                err_s = (
-                    pl.DataFrame({"_v": val_s})
+                raw_val = (
+                    pl.DataFrame({"__k": key_s})
                     .lazy()
-                    .select(
-                        pl.when(pl.col("_v").is_null())
-                        .then(pl.lit(ERR_DIV0))
-                        .when(~pl.col("_v").is_finite())
-                        .then(pl.lit(ERR_NUM))
-                        .otherwise(None)
-                        .cast(pl.String)
-                        .alias(self.err_alias)
-                    )
-                    .collect()[self.err_alias]
+                    .join(self.agg_df.lazy(), on="__k", how="left", maintain_order="left")
+                    .select("__val")
+                    .collect()["__val"]
                 )
             else:
-                val_s = raw_val.fill_null(0.0).cast(pl.Float64).alias(self.val_alias)
-                if self.func_name == "SUMIF" and bool((~val_s.is_finite()).any()):
-                    err_s = (
-                        pl.DataFrame({"_v": val_s})
-                        .lazy()
-                        .select(
-                            pl.when(~pl.col("_v").is_finite())
-                            .then(pl.lit(ERR_NUM))
-                            .otherwise(None)
-                            .cast(pl.String)
-                            .alias(self.err_alias)
-                        )
-                        .collect()[self.err_alias]
-                    )
-                else:
-                    err_s = pl.repeat(None, n, dtype=pl.String, eager=True).alias(self.err_alias)
+                raw_val = self._join_keys_against_partitions(key_s, cancel=cancel)
+            val_s, err_s = self._finalize_val_and_err_from_raw(raw_val, n)
 
-        if dyn_mask is not None:
-            dyn_idx_s = dyn_mask.arg_true()
-            dyn_raw_vals = raw_crit_s.gather(dyn_idx_s).to_list()
-            for d_str in dict.fromkeys(dyn_raw_vals):
-                if d_str not in self._dyn_cache:
-                    if cancel is not None:
-                        cancel.raise_if_cancelled()
-                    try:
-                        dv = eval_conditional_agg_streaming(
-                            func_name=self.func_name,
-                            crit_cols=self.crit_cols,
-                            crit_start=self.crit_start,
-                            crit_end=self.crit_end,
-                            crit_val=d_str,
-                            sum_cols=self.sum_cols,
-                            sum_start=self.sum_start,
-                            snapshot=self.snapshot,
-                            overlay=self.overlay,
-                            temp_store=self.temp_store,
-                            cancel=cancel,
-                        )
-                        self._dyn_cache[d_str] = (float(dv), None)
-                    except CalcError as exc:
-                        self._dyn_cache[d_str] = (None, exc.code)
-            sc_vals = [self._dyn_cache[d_str][0] for d_str in dyn_raw_vals]
-            sc_errs = [self._dyn_cache[d_str][1] for d_str in dyn_raw_vals]
-            val_s = val_s.scatter(dyn_idx_s, pl.Series("_dv", sc_vals, dtype=pl.Float64))
-            err_s = err_s.scatter(dyn_idx_s, pl.Series("_de", sc_errs, dtype=pl.String))
-
+        val_s, err_s = self._apply_dynamic_overrides(raw_crit_s, val_s, err_s, cancel=cancel)
         return val_s.rename(self.val_alias), err_s.rename(self.err_alias)
 
 
@@ -951,7 +1389,10 @@ def build_conditional_agg_lookup(
     ooc_budget_bytes = (
         max(0, int(max_ram_bytes))
         if max_ram_bytes is not None
-        else max(2 * 1024 * 1024, compute_ooc_key_budget_bytes(temp_store) // 2)
+        else max(
+            2 * 1024 * 1024,
+            min(_IN_RAM_JOIN_MAX_BYTES, compute_ooc_key_budget_bytes(temp_store) // 2),
+        )
     )
 
     if func_name == "COUNTIF":
@@ -967,21 +1408,40 @@ def build_conditional_agg_lookup(
             ]
         )
 
+    num_parts = 32 if temp_store.memory_mode == "eco" else 16
     partials: list[pl.DataFrame] = []
     acc_bytes = 0
-    raw_spill_path: Path | None = None
-    raw_writer: ManagedIpcWriter | None = None
-    agg_ipc_path: Path | None = None
+    spilled_to_ooc = False
+    raw_part_paths: list[Path | None] = [None] * num_parts
+    raw_part_writers: list[ManagedIpcWriter | None] = [None] * num_parts
+    agg_part_paths: list[Path | None] = [None] * num_parts
+
+    def _write_part_to_ooc(p_df: pl.DataFrame) -> None:
+        if len(p_df) == 0:
+            return
+        parted = p_df.with_columns(
+            _partition_id_expr("__k", num_parts).alias("__p")
+        ).partition_by("__p", as_dict=True, include_key=False)
+        for p_key, sub_df in parted.items():
+            if len(sub_df) == 0:
+                continue
+            p_idx = int(p_key[0]) if isinstance(p_key, tuple) else int(p_key)
+            w_p = raw_part_writers[p_idx]
+            if w_p is None:
+                rp = temp_store.next_path(prefix="condagg_rawp", suffix=".arrow")
+                raw_part_paths[p_idx] = rp
+                w_p = temp_store.create_writer(rp, raw_schema, force_disk=True)
+                raw_part_writers[p_idx] = w_p
+            _write_df_to_ipc_writer(sub_df, w_p, raw_schema)
 
     def _switch_to_ooc_spill() -> None:
-        nonlocal raw_spill_path, raw_writer, acc_bytes
-        if raw_writer is not None:
+        nonlocal spilled_to_ooc, acc_bytes
+        if spilled_to_ooc:
             return
         temp_store.evict_read_cache()
-        raw_spill_path = temp_store.next_path(prefix="condagg_raw", suffix=".arrow")
-        raw_writer = temp_store.create_writer(raw_spill_path, raw_schema, force_disk=True)
+        spilled_to_ooc = True
         for p_df in partials:
-            _write_df_to_ipc_writer(p_df, raw_writer, raw_schema)
+            _write_part_to_ooc(p_df)
         partials.clear()
         acc_bytes = 0
 
@@ -1002,10 +1462,10 @@ def build_conditional_agg_lookup(
                 df_c = read_columns_as_polars_frame(
                     (crit_col,), c_pids, temp_store, overlay=overlay, use_cache=False
                 )
-                k_expr = build_canonical_match_key_expr(
-                    pl.col(crit_col.col_id), _col_kind_from_dtype(df_c.schema[crit_col.col_id])
-                ).alias("__k")
-                lf_c = df_c.lazy().select(k_expr)
+                k_s = _eval_canonical_match_key_series(
+                    df_c[crit_col.col_id], _col_kind_from_dtype(df_c.schema[crit_col.col_id])
+                )
+                lf_c = pl.DataFrame({"__k": k_s}).lazy()
                 if filter_key_list is not None:
                     lf_c = lf_c.filter(pl.col("__k").is_in(filter_key_list))
                 part = (
@@ -1022,15 +1482,15 @@ def build_conditional_agg_lookup(
                 df_b = read_columns_as_polars_frame(
                     cols_to_read, c_pids, temp_store, overlay=overlay, use_cache=False
                 )
-                k_expr = build_canonical_match_key_expr(
-                    pl.col(crit_col.col_id), _col_kind_from_dtype(df_b.schema[crit_col.col_id])
-                ).alias("__k")
+                k_s = _eval_canonical_match_key_series(
+                    df_b[crit_col.col_id], _col_kind_from_dtype(df_b.schema[crit_col.col_id])
+                )
                 s_num = _sum_col_float_expr(eff_sum_col.col_id, df_b.schema[eff_sum_col.col_id])
                 valid = s_num.is_not_null() & s_num.is_finite()
                 if need_count:
-                    lf_b = df_b.lazy().select(
+                    lf_b = df_b.with_columns(k_s.alias("__k")).lazy().select(
                         [
-                            k_expr,
+                            pl.col("__k"),
                             pl.when(valid).then(s_num).otherwise(0.0).alias("__sv"),
                             valid.cast(pl.Int64).alias("__sn"),
                         ]
@@ -1048,9 +1508,9 @@ def build_conditional_agg_lookup(
                         .collect()
                     )
                 else:
-                    lf_b = df_b.lazy().select(
+                    lf_b = df_b.with_columns(k_s.alias("__k")).lazy().select(
                         [
-                            k_expr,
+                            pl.col("__k"),
                             pl.when(valid).then(s_num).otherwise(0.0).alias("__sv"),
                         ]
                     )
@@ -1081,15 +1541,8 @@ def build_conditional_agg_lookup(
                 df_s = read_columns_as_polars_frame(
                     (eff_sum_col,), s_pids, temp_store, overlay=overlay, use_cache=False
                 )
-                k_s = (
-                    df_c.lazy()
-                    .select(
-                        build_canonical_match_key_expr(
-                            pl.col(crit_col.col_id),
-                            _col_kind_from_dtype(df_c.schema[crit_col.col_id]),
-                        ).alias("__k")
-                    )
-                    .collect()["__k"]
+                k_s = _eval_canonical_match_key_series(
+                    df_c[crit_col.col_id], _col_kind_from_dtype(df_c.schema[crit_col.col_id])
                 )
                 v_s = (
                     df_s.lazy()
@@ -1136,8 +1589,8 @@ def build_conditional_agg_lookup(
                         .collect()
                     )
 
-            if raw_writer is not None:
-                _write_df_to_ipc_writer(part, raw_writer, raw_schema)
+            if spilled_to_ooc:
+                _write_part_to_ooc(part)
             else:
                 partials.append(part)
                 acc_bytes += int(part.estimated_size())
@@ -1155,59 +1608,70 @@ def build_conditional_agg_lookup(
 
             pos += take
 
-        if raw_writer is not None:
-            raw_writer.close()
-            raw_writer = None
-            assert raw_spill_path is not None
-            lf = scan_ipc_no_mmap(raw_spill_path)
-            if func_name == "COUNTIF":
-                agg_lf = lf.group_by("__k").agg(
-                    pl.col("__cnt").sum().cast(pl.Float64).alias("__val")
-                )
-            elif func_name == "SUMIF":
-                agg_lf = lf.group_by("__k").agg(
-                    pl.col("__sum").sum().cast(pl.Float64).alias("__val")
-                )
-            else:
-                agg_lf = (
-                    lf.group_by("__k")
-                    .agg(
-                        [
-                            pl.col("__sum").sum().alias("__sum"),
-                            pl.col("__cnt").sum().alias("__cnt"),
-                        ]
-                    )
-                    .filter(pl.col("__cnt") > 0)
-                    .select(
-                        [
-                            pl.col("__k"),
-                            (pl.col("__sum") / pl.col("__cnt").cast(pl.Float64))
-                            .cast(pl.Float64)
-                            .alias("__val"),
-                        ]
-                    )
-                )
+        if spilled_to_ooc:
+            for i, w_p in enumerate(raw_part_writers):
+                if w_p is not None:
+                    w_p.close()
+                    raw_part_writers[i] = None
 
             agg_schema = pa.schema([pa.field("__k", pa.string()), pa.field("__val", pa.float64())])
-            agg_ipc_path = temp_store.next_path(prefix="condagg_tbl", suffix=".arrow")
-            wrote_any = False
-            with (
-                temp_store.polars_ooc_query(),
-                temp_store.create_writer(agg_ipc_path, agg_schema, force_disk=True) as agg_writer,
-            ):
-                for batch_df in agg_lf.collect_batches(
-                    chunk_size=BATCH_SIZE, lazy=True, engine="streaming"
+            for p_idx in range(num_parts):
+                if cancel is not None:
+                    cancel.raise_if_cancelled()
+                rp = raw_part_paths[p_idx]
+                if rp is None:
+                    continue
+                lf = scan_ipc_no_mmap(rp)
+                if func_name == "COUNTIF":
+                    agg_lf = lf.group_by("__k").agg(
+                        pl.col("__cnt").sum().cast(pl.Float64).alias("__val")
+                    )
+                elif func_name == "SUMIF":
+                    agg_lf = lf.group_by("__k").agg(
+                        pl.col("__sum").sum().cast(pl.Float64).alias("__val")
+                    )
+                else:
+                    agg_lf = (
+                        lf.group_by("__k")
+                        .agg(
+                            [
+                                pl.col("__sum").sum().alias("__sum"),
+                                pl.col("__cnt").sum().alias("__cnt"),
+                            ]
+                        )
+                        .filter(pl.col("__cnt") > 0)
+                        .select(
+                            [
+                                pl.col("__k"),
+                                (pl.col("__sum") / pl.col("__cnt").cast(pl.Float64))
+                                .cast(pl.Float64)
+                                .alias("__val"),
+                            ]
+                        )
+                    )
+                part_agg_path = temp_store.next_path(prefix="condagg_tbl", suffix=".arrow")
+                wrote_any = False
+                with (
+                    temp_store.polars_ooc_query(),
+                    temp_store.create_writer(
+                        part_agg_path, agg_schema, force_disk=True
+                    ) as agg_writer,
                 ):
-                    if cancel is not None:
-                        cancel.raise_if_cancelled()
-                    if len(batch_df) > 0:
-                        _write_df_to_ipc_writer(batch_df, agg_writer, agg_schema)
-                        wrote_any = True
-            _safe_remove_scratch(temp_store, raw_spill_path)
-            raw_spill_path = None
-            if not wrote_any:
-                _safe_remove_scratch(temp_store, agg_ipc_path)
-                agg_ipc_path = None
+                    for batch_df in agg_lf.collect_batches(
+                        chunk_size=BATCH_SIZE, lazy=True, engine="streaming"
+                    ):
+                        if cancel is not None:
+                            cancel.raise_if_cancelled()
+                        if len(batch_df) > 0:
+                            _write_df_to_ipc_writer(batch_df, agg_writer, agg_schema)
+                            wrote_any = True
+                _safe_remove_scratch(temp_store, rp)
+                raw_part_paths[p_idx] = None
+                if wrote_any:
+                    agg_part_paths[p_idx] = part_agg_path
+                else:
+                    _safe_remove_scratch(temp_store, part_agg_path)
+
             return ConditionalAggLookup(
                 val_alias=val_alias,
                 err_alias=err_alias,
@@ -1223,7 +1687,7 @@ def build_conditional_agg_lookup(
                 overlay=overlay,
                 temp_store=temp_store,
                 agg_df=None,
-                agg_ipc_path=agg_ipc_path,
+                agg_part_paths=tuple(agg_part_paths),
             )
 
         if not partials:
@@ -1286,10 +1750,19 @@ def build_conditional_agg_lookup(
             agg_ipc_path=None,
         )
     except BaseException:
-        if raw_writer is not None:
-            raw_writer.abort()
-        elif raw_spill_path is not None:
-            _safe_remove_scratch(temp_store, raw_spill_path)
-        if agg_ipc_path is not None:
-            _safe_remove_scratch(temp_store, agg_ipc_path)
+        for i, w_p in enumerate(raw_part_writers):
+            if w_p is not None:
+                try:
+                    w_p.abort()
+                except Exception:
+                    pass
+                raw_part_writers[i] = None
+        for i, rp in enumerate(raw_part_paths):
+            if rp is not None:
+                _safe_remove_scratch(temp_store, rp)
+                raw_part_paths[i] = None
+        for i, ap in enumerate(agg_part_paths):
+            if ap is not None:
+                _safe_remove_scratch(temp_store, ap)
+                agg_part_paths[i] = None
         raise

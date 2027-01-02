@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -362,15 +362,21 @@ def coerce_value_for_column_dtype(value: Any, dtype: pl.DataType) -> Any:
 def _build_canonical_num_str_expr(
     col_expr: pl.Expr,
     decimal_separator: DecimalSeparatorMode = "auto",
+    *,
+    stage_fn: Callable[[pl.Expr], pl.Expr] | None = None,
 ) -> pl.Expr:
     """Normalize numeric strings (thousands/decimal separators) to canonical dot-decimal form."""
-    cleaned = (
+
+    def _s(e: pl.Expr) -> pl.Expr:
+        return stage_fn(e) if stage_fn is not None else e
+
+    cleaned = _s(
         col_expr.cast(pl.String, strict=False)
         .str.replace_all("\u00a0", "", literal=True)
         .str.replace_all("\u202f", "", literal=True)
         .str.strip_chars()
     )
-    non_empty = (
+    non_empty = _s(
         pl.when((cleaned.str.len_chars() > 0) & (~cleaned.str.contains("_", literal=True)))
         .then(cleaned)
         .otherwise(None)
@@ -400,8 +406,8 @@ def _build_canonical_num_str_expr(
             .otherwise(None)
         )
 
-    has_comma = non_empty.str.contains(",", literal=True)
-    has_dot = non_empty.str.contains(".", literal=True)
+    has_comma = _s(non_empty.str.contains(",", literal=True))
+    has_dot = _s(non_empty.str.contains(".", literal=True))
     single_comma = (~has_dot) & (non_empty.str.count_matches(",", literal=True) == 1)
     de_thousands = has_dot & non_empty.str.contains(
         r"^[+-]?\d{1,3}(?:\.\d{3})+,\d+$", literal=False
@@ -428,10 +434,19 @@ def build_parse_float_expr(
     decimal_separator: DecimalSeparatorMode = "auto",
     *,
     allow_large_int_as_float: bool = False,
+    stage_fn: Callable[[pl.Expr], pl.Expr] | None = None,
 ) -> pl.Expr:
     """Build a vectorized Polars `Float64` parser handling dot and comma decimals."""
-    canon = _build_canonical_num_str_expr(col_expr, decimal_separator=decimal_separator)
-    raw_f = canon.cast(pl.Float64, strict=False)
+
+    def _s(e: pl.Expr) -> pl.Expr:
+        return stage_fn(e) if stage_fn is not None else e
+
+    canon = _s(
+        _build_canonical_num_str_expr(
+            col_expr, decimal_separator=decimal_separator, stage_fn=stage_fn
+        )
+    )
+    raw_f = _s(canon.cast(pl.Float64, strict=False))
 
     if not allow_large_int_as_float:
         is_int_like = canon.str.contains(r"^[+-]?\d+(?:\.0+)?$", literal=False)
@@ -441,7 +456,7 @@ def build_parse_float_expr(
             & is_int_like
             & int_part_str.cast(pl.Int64, strict=False).is_null()
         )
-        raw_f = pl.when(oversize_int).then(None).otherwise(raw_f)
+        raw_f = _s(pl.when(oversize_int).then(None).otherwise(raw_f))
 
     return pl.when(raw_f.is_finite()).then(raw_f).otherwise(None)
 

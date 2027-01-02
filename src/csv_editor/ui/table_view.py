@@ -331,7 +331,6 @@ class _SpreadsheetItemDelegate(QStyledItemDelegate):
                 and vmodel.snapshot is not None
                 and 0 <= col < len(vmodel.snapshot.columns)
                 and vmodel.is_cell_truncated(row, col)
-                and not vmodel.has_formula_at(row, col)
             ):
                 snap = vmodel.snapshot
                 col_id = snap.columns[col].col_id
@@ -380,6 +379,14 @@ class _SpreadsheetItemDelegate(QStyledItemDelegate):
     ) -> None:
         if isinstance(editor, QLineEdit) and bool(editor.property("_oversized_readonly")):
             return
+        if isinstance(editor, QLineEdit):
+            interceptor = getattr(self._table_view, "_manual_cell_commit_interceptor", None)
+            if interceptor is not None:
+                new_text = editor.text()
+                old_raw = model.data(index, Qt.ItemDataRole.EditRole)
+                old_text = "" if old_raw is None else str(old_raw)
+                if not interceptor(index.row(), index.column(), new_text, old_text):
+                    return
         super().setModelData(editor, model, index)
 
     def destroyEditor(
@@ -918,6 +925,9 @@ class SpreadsheetTableView(QTableView):
         self.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.viewport().setMouseTracking(True)
 
+        self._manual_cell_commit_interceptor: (
+            Callable[[int, int, str, str], bool] | None
+        ) = None
         self._delegate = _SpreadsheetItemDelegate(self)
         self.setItemDelegate(self._delegate)
 
@@ -973,6 +983,12 @@ class SpreadsheetTableView(QTableView):
     # ------------------------------------------------------------------
     # Configuration & Properties
     # ------------------------------------------------------------------
+
+    def set_manual_cell_commit_interceptor(
+        self, callback: Callable[[int, int, str, str], bool] | None
+    ) -> None:
+        """Install a hook called on manual inline cell commit; returning False discards commit."""
+        self._manual_cell_commit_interceptor = callback
 
     @staticmethod
     def _configure_performance_defaults(view: QTableView) -> None:

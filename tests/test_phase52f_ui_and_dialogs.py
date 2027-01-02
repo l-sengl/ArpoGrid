@@ -395,41 +395,6 @@ def test_52f_staged_lock_released_on_stale_and_close_and_unfreeze_on_second_file
         QThreadPool.globalInstance().waitForDone(3000)
 
 
-def test_52f_formula_bar_error_hint_cleared_on_phantom_and_scoped_to_active_cell(
-    qtbot: Any, tmp_path: Path
-) -> None:
-    """FormulaBar error hint updates only for active cell and clears on phantom cell focus."""
-    csv_path = _write_csv(tmp_path / "fbar.csv", ["a;b", "1;2"])
-    with CsvEngine(temp_root=tmp_path / "tmp") as engine:
-        snap = engine.load_csv(CsvImportConfig(path=csv_path, delimiter=";"))
-        win = MainWindow(engine=engine, confirm_unsaved_on_close=False)
-        qtbot.addWidget(win)
-        win.table_model.set_snapshot(snap)
-        win.show()
-        qtbot.waitUntil(lambda: 0 in win.table_model.cached_page_indices, timeout=3000)
-
-        # Enter #DIV/0! formula in A1
-        win.table_view.setCurrentIndex(win.table_model.index(0, 0))
-        win.table_model.setData(win.table_model.index(0, 0), "=1/0", Qt.ItemDataRole.EditRole)
-        assert win.formula_bar.input_edit.toolTip() != ""
-
-        # Navigating to a phantom row must clear the stale error hint
-        phantom_row = win.table_model.data_row_count
-        win.table_view.setCurrentIndex(win.table_model.index(phantom_row, 0))
-        assert win.formula_bar.input_edit.toolTip() == ""
-
-        # Navigating to B1 (no error), then dataChanged on A1 must NOT overwrite B1's hint
-        win.table_view.setCurrentIndex(win.table_model.index(0, 1))
-        assert win.formula_bar.input_edit.toolTip() == ""
-        win._on_model_data_changed(  # noqa: SLF001
-            win.table_model.index(0, 0),
-            win.table_model.index(0, 0),
-            [int(Qt.ItemDataRole.EditRole)],
-        )
-        assert win.formula_bar.input_edit.toolTip() == ""
-        win.close()
-
-
 # ---------------------------------------------------------------------------
 # 4. Dialogs: AutoFilter, PythonCalc, JaggedRepair, Mojibake, Settings, Export, etc.
 # ---------------------------------------------------------------------------

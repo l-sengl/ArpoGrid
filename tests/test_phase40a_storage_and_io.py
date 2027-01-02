@@ -578,13 +578,3 @@ def test_global_overlay_limit_and_vectorized_promote_and_cow_formulas(tmp_path: 
         assert res["c2"] == ["yes", "no", None, "True", "False"]
         # >53-bit Int64 preserved losslessly as String!
         assert res["c3"] == ["1.5", "9007199254740993", "3", "4", "5"]
-
-    # CoW drop_formulas_for_edits: untouched column dicts are shared by identity
-    cur_f = {"c0": {0: "=A1+1", 1: "=A2+1"}, "c1": {0: "=B1*2"}, "c2": {5: "=C6"}}
-    assert _arrow_utils.drop_formulas_for_edits(cur_f, {"c0": [99]}) is None
-    updated_f = _arrow_utils.drop_formulas_for_edits(cur_f, {"c0": [0]})
-    assert updated_f is not None
-    assert updated_f["c0"] == {1: "=A2+1"}
-    assert updated_f["c0"] is not cur_f["c0"]
-    assert updated_f["c1"] is cur_f["c1"]
-    assert updated_f["c2"] is cur_f["c2"]

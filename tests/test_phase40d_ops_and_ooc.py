@@ -169,45 +169,8 @@ def test_delete_cells_shift_horizontal_streams_once_and_cleans_up_on_cancel(
 
 
 # ---------------------------------------------------------------------------
-# 2. _autofill.py: refs_self O(1) scratch, cyclic/filtered streaming & fill_right CoW
+# 2. _autofill.py: cyclic/filtered streaming & fill_right CoW
 # ---------------------------------------------------------------------------
-
-
-def test_autofill_refs_self_no_quadratic_with_edits(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    n = 2_000
-    csv_path = _write_csv(
-        tmp_path / "refs_self.csv",
-        "val\n" + "\n".join(["1"] + ["0"] * (n - 1)) + "\n",
-    )
-    engine = CsvEngine(temp_root=tmp_path / "tmp", memory_mode="eco")
-    try:
-        snap0 = engine.load_csv(CsvImportConfig(path=csv_path, delimiter=";", all_as_text=False))
-        cid = snap0.columns[0].col_id
-        # Put a self-referencing cumulative formula in row 1: =A1+1 (row 1 references row 0)
-        engine.set_cells([(1, cid, "=A1+1")])
-
-        call_count = 0
-        orig_with_edits = EditOverlay.with_edits
-
-        def _counting_with_edits(self: EditOverlay, edits_by_col: Any) -> EditOverlay:
-            nonlocal call_count
-            call_count += 1
-            return orig_with_edits(self, edits_by_col)
-
-        monkeypatch.setattr(EditOverlay, "with_edits", _counting_with_edits)
-        engine.auto_fill(slice(1, 2), slice(2, n), [cid])
-
-        # Must NOT call with_edits once per row (O(N^2)); should be O(1) calls!
-        assert call_count <= 5
-        page = engine.fetch_page(0, n)[cid]
-        assert page[0] == 1
-        assert page[1] == 2
-        assert page[100] == 101
-        assert page[n - 1] == n
-    finally:
-        engine.close()
 
 
 def test_autofill_cyclic_and_filtered_series_stream_to_sidecar(
@@ -430,7 +393,7 @@ def test_replace_all_lazy_sidecars_batch_outer_and_cancel_cleanup(tmp_path: Path
         # replace_in_selection_op (streaming path > threshold): cached mask + lazy sidecar
         sel_cids = [c.col_id for c in snap0.columns if c.col_id != c3_id]
         pre_files_sel = set(engine._temp_store.session_dir.glob("*.arrow"))
-        new_cols_sel, new_ov_sel, sel_cnt, _cleared = operations.replace_in_selection_op(
+        new_cols_sel, new_ov_sel, sel_cnt = operations.replace_in_selection_op(
             snapshot=snap1,
             query="v_0_1",
             replacement="SEL_REPL",

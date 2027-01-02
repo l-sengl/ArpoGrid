@@ -20,7 +20,7 @@ import datetime
 import math
 import re
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
@@ -35,10 +35,18 @@ from csv_editor.engine._arrow_utils import (
     arrow_to_polars_type,
     build_pid_membership,
     infer_arrow_type_from_sample,
+    is_filtered_unsorted,
     iter_row_id_chunks,
+    polars_to_arrow_type,
     to_sidecar_arrow_type,
 )
-from csv_editor.engine._calc_compiler import CompiledFormula, FormulaCompiler
+from csv_editor.engine._calc_compiler import (
+    CompiledFormula,
+    FormulaCompiler,
+    formula_has_range_ref,
+    lookup_staged_precompute_expr,
+    validate_column_formula_row_semantics,
+)
 from csv_editor.engine._formula_agg import (
     ConditionalAggLookup,
     lookup_active_cond_agg,
@@ -46,19 +54,24 @@ from csv_editor.engine._formula_agg import (
 from csv_editor.engine._formula_dates import parse_calc_date_series_adaptive
 from csv_editor.engine.calc_parser import (
     CALC_ERROR_CODES,
+    ERR_DIV0,
     ERR_NUM,
     ERR_REF,
+    ERR_VALUE,
     BinOpNode,
     CalcError,
     CalcNode,
     CellRefNode,
     FuncCallNode,
     UnaryOpNode,
+    error_detail_for_code,
+    is_calc_error_value,
     parse_calc_formula,
 )
 from csv_editor.engine.exporter import (
     read_columns_as_polars_frame,
     read_columns_for_physical_ids,
+    read_row_ids_and_base_indices_slice,
     read_row_ids_slice,
 )
 from csv_editor.engine.numbers import (
@@ -74,7 +87,9 @@ from csv_editor.engine.types import (
     INSERTED_ROW_BIT,
     CancelToken,
     ColumnRef,
+    ExpressionErrorPolicy,
     ExpressionMode,
+    ExpressionRunStats,
     ProgressCallback,
     TableSnapshot,
     excel_col_name,
@@ -84,6 +99,7 @@ from csv_editor.i18n import t
 
 _CALC_ERROR_LIST: tuple[str, ...] = tuple(sorted(CALC_ERROR_CODES))
 _INT_SAFE_LIMIT: float = float(1 << 53)
+MAX_SCALAR_FALLBACK_ROWS: int = 100_000
 
 MAX_SAFE_FACTORIAL: int = 1_000
 MAX_SAFE_COMB_N: int = 10_000
@@ -1017,6 +1033,8 @@ def eval_python_batch(
     needs_row_dict: bool = True,
     row_escapes: bool = True,
     cancel: CancelToken | None = None,
+    error_count_mask: np.ndarray | None = None,
+    error_stats_out: dict[str, Any] | None = None,
 ) -> list[Any]:
     """Evaluate a compiled Python row expression across a 65k batch with restricted builtins."""
     active_cols = [col for col in columns if col.col_id in col_data]
@@ -1050,6 +1068,10 @@ def eval_python_batch(
     if needs_row_dict:
         eval_ns["row"] = shared_row_dict
 
+    err_count = 0
+    first_err_idx: int | None = None
+    first_err_detail: str | None = None
+
     for r in range(row_count):
         if (r & 4095) == 0 and cancel is not None:
             cancel.raise_if_cancelled()
@@ -1071,36 +1093,55 @@ def eval_python_batch(
             eval_ns["val"] = None
         try:
             out[r] = eval(code_obj, eval_ns)  # noqa: S307
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             out[r] = error_value
+            if error_count_mask is None or bool(error_count_mask[r]):
+                err_count += 1
+                if first_err_idx is None:
+                    first_err_idx = r
+                    first_err_detail = str(exc) or type(exc).__name__
+
+    if error_stats_out is not None and err_count > 0:
+        error_stats_out["count"] = err_count
+        error_stats_out["first_local_idx"] = first_err_idx
+        error_stats_out["first_code"] = "#FEHLER"
+        error_stats_out["first_detail"] = first_err_detail
     return out
 
 
-def eval_batch_polars_series(
-    expr: pl.Expr,
+def _apply_staged_precompute(lf: pl.LazyFrame, exprs: Sequence[pl.Expr]) -> pl.LazyFrame:
+    """Apply precompute expressions in topological stages so dependent aliases resolve cleanly."""
+    stage: list[pl.Expr] = []
+    stage_names: set[str] = set()
+    for e in exprs:
+        roots = set(e.meta.root_names())
+        if stage and (roots & stage_names):
+            lf = lf.with_columns(stage)
+            stage = []
+            stage_names = set()
+        stage.append(e)
+        stage_names.add(e.meta.output_name())
+    if stage:
+        lf = lf.with_columns(stage)
+    return lf
+
+
+def _prepare_batch_df_for_eval(
     ref_cols: Sequence[ColumnRef],
     phys_ids: Sequence[int] | np.ndarray,
     overlay: EditOverlay,
     temp_store: TempStore,
-    err_expr: pl.Expr | None = None,
-    normalize_int: bool = False,
     *,
-    use_cache: bool = True,
-    precompute: tuple[pl.Expr, ...] = (),
-    date_precompute: tuple[tuple[str, str, str], ...] = (),
-    cond_agg_lookups: tuple[ConditionalAggLookup, ...] = (),
-    date_format_hints: dict[str, list[str]] | None = None,
-    cancel: CancelToken | None = None,
-) -> pl.Series | list[Any]:
-    """Evaluate a compiled Polars expression via `.lazy()` (Polars CSE) + precompute staging.
-
-    Returns a `pl.Series` directly (0 Python cell objects) whenever no Calc error strings
-    need to be mixed into a numeric series; falls back to `list[Any]` only on batches that
-    actually produce mixed error strings.
-    """
+    use_cache: bool,
+    precompute: Sequence[pl.Expr],
+    date_precompute: Sequence[tuple[str, str, str]],
+    cond_agg_lookups: Sequence[ConditionalAggLookup],
+    date_format_hints: dict[str, list[str]] | None,
+    cancel: CancelToken | None,
+    batch_idx: int | None = None,
+) -> tuple[pl.DataFrame, list[pl.Expr]]:
+    """Read `ref_cols`, apply date/precompute staging, and attach conditional-agg lookup cols."""
     n_rows = len(phys_ids)
-    if n_rows == 0:
-        return pl.Series("__out__", [], dtype=pl.Null)
     if ref_cols:
         df = read_columns_as_polars_frame(
             ref_cols,
@@ -1111,67 +1152,6 @@ def eval_batch_polars_series(
         )
     else:
         df = pl.DataFrame({"__dummy__": pl.repeat(0, n_rows, dtype=pl.Int8, eager=True)})
-
-    if not precompute and not date_precompute and not cond_agg_lookups:
-        # Backwards-compatibility: auto-resolve `__fpc_*` aliases when legacy callers pass
-        # `compiled.expr` / `compiled.err_expr` without forwarding `precompute` / lookups.
-        root_names: set[str] = set(expr.meta.root_names())
-        if err_expr is not None:
-            root_names.update(err_expr.meta.root_names())
-        missing_fpc = [r for r in root_names if r.startswith("__fpc_") and r not in df.columns]
-        if missing_fpc:
-            auto_pre: list[pl.Expr] = []
-            auto_dates: list[tuple[str, str, str]] = []
-            auto_lookups: list[ConditionalAggLookup] = []
-            seen_aliases: set[str] = set()
-            seen_lk_ids: set[int] = set()
-
-            def _add_fpc_alias(alias: str) -> None:
-                if alias in seen_aliases:
-                    return
-                seen_aliases.add(alias)
-                if alias.startswith("__fpc_err_"):
-                    cid = alias[len("__fpc_err_") :]
-                    if cid in df.columns:
-                        s = pl.col(cid).cast(pl.String, strict=False)
-                        auto_pre.append(
-                            pl.when(s.is_in(_CALC_ERROR_LIST)).then(s).otherwise(None).alias(alias)
-                        )
-                elif alias.startswith("__fpc_num_"):
-                    cid = alias[len("__fpc_num_") :]
-                    if cid in df.columns:
-                        auto_pre.append(build_parse_float_expr(pl.col(cid)).alias(alias))
-                elif alias.startswith("__fpc_blank_"):
-                    cid = alias[len("__fpc_blank_") :]
-                    if cid in df.columns:
-                        s = pl.col(cid).cast(pl.String, strict=False).str.strip_chars()
-                        auto_pre.append(
-                            (pl.col(cid).is_null() | (s.str.len_chars() == 0)).alias(alias)
-                        )
-                elif alias.startswith("__fpc_date_"):
-                    cid = alias[len("__fpc_date_") :]
-                    if cid in df.columns:
-                        dt = df.schema[cid]
-                        kind = "num" if dt.is_numeric() else ("bool" if dt == pl.Boolean else "any")
-                        auto_dates.append((alias, cid, kind))
-                elif alias.startswith(("__fpc_cagg_val_", "__fpc_cagg_err_")):
-                    lk = lookup_active_cond_agg(alias)
-                    if lk is not None and id(lk) not in seen_lk_ids:
-                        seen_lk_ids.add(id(lk))
-                        # Topological post-order: resolve inner lookup dependencies before outer
-                        for sub_r in lk.crit_expr.meta.root_names():
-                            if sub_r.startswith("__fpc_") and sub_r not in df.columns:
-                                _add_fpc_alias(sub_r)
-                        auto_lookups.append(lk)
-
-            for m_alias in missing_fpc:
-                _add_fpc_alias(m_alias)
-            if auto_pre:
-                precompute = tuple(auto_pre)
-            if auto_dates:
-                date_precompute = tuple(auto_dates)
-            if auto_lookups:
-                cond_agg_lookups = tuple(auto_lookups)
 
     computed_aliases: set[str] = set()
     if date_precompute:
@@ -1199,11 +1179,127 @@ def eval_batch_polars_series(
 
     if cond_agg_lookups:
         if rem_precompute:
-            df = df.lazy().with_columns(rem_precompute).collect()
+            df = _apply_staged_precompute(df.lazy(), rem_precompute).collect()
             rem_precompute = []
         for lk in cond_agg_lookups:
-            v_s, e_s = lk.apply_to_batch(df, cancel=cancel)
+            v_s, e_s = lk.apply_to_batch(df, cancel=cancel, batch_idx=batch_idx)
             df = df.with_columns([v_s, e_s])
+
+    return df, rem_precompute
+
+
+def eval_batch_polars_series(
+    expr: pl.Expr,
+    ref_cols: Sequence[ColumnRef],
+    phys_ids: Sequence[int] | np.ndarray,
+    overlay: EditOverlay,
+    temp_store: TempStore,
+    err_expr: pl.Expr | None = None,
+    normalize_int: bool = False,
+    *,
+    use_cache: bool = True,
+    precompute: tuple[pl.Expr, ...] = (),
+    date_precompute: tuple[tuple[str, str, str], ...] = (),
+    cond_agg_lookups: tuple[ConditionalAggLookup, ...] = (),
+    date_format_hints: dict[str, list[str]] | None = None,
+    cancel: CancelToken | None = None,
+    coerce_mixed_errors_to_str: bool = True,
+    error_policy: ExpressionErrorPolicy = "error_code",
+    batch_idx: int | None = None,
+    error_count_mask: np.ndarray | None = None,
+    error_stats_out: dict[str, Any] | None = None,
+) -> pl.Series | list[Any]:
+    """Evaluate a compiled Polars expression via `.lazy()` (Polars CSE) + precompute staging.
+
+    Returns a `pl.Series` directly (0 Python cell objects) whenever no Calc error strings
+    need to be mixed into a numeric series; with `error_policy="null"`, error rows are
+    natively masked to `None` while preserving the expression's Arrow/Polars dtype.
+    """
+    n_rows = len(phys_ids)
+    if n_rows == 0:
+        return pl.Series("__out__", [], dtype=pl.Null)
+
+    if not precompute and not date_precompute and not cond_agg_lookups:
+        # Backwards-compatibility: auto-resolve `__fpc_*` aliases when legacy callers pass
+        # `compiled.expr` / `compiled.err_expr` without forwarding `precompute` / lookups.
+        root_names: set[str] = set(expr.meta.root_names())
+        if err_expr is not None:
+            root_names.update(err_expr.meta.root_names())
+        col_dtype_by_id = {c.col_id: c.dtype for c in ref_cols}
+        missing_fpc = [r for r in root_names if r.startswith("__fpc_") and r not in col_dtype_by_id]
+        if missing_fpc:
+            auto_pre: list[pl.Expr] = []
+            auto_dates: list[tuple[str, str, str]] = []
+            auto_lookups: list[ConditionalAggLookup] = []
+            seen_aliases: set[str] = set()
+            seen_lk_ids: set[int] = set()
+
+            def _add_fpc_alias(alias: str) -> None:
+                if alias in seen_aliases:
+                    return
+                seen_aliases.add(alias)
+                if alias.startswith("__fpc_err_"):
+                    cid = alias[len("__fpc_err_") :]
+                    if cid in col_dtype_by_id:
+                        s = pl.col(cid).cast(pl.String, strict=False)
+                        auto_pre.append(
+                            pl.when(s.is_in(_CALC_ERROR_LIST)).then(s).otherwise(None).alias(alias)
+                        )
+                elif alias.startswith("__fpc_num_"):
+                    cid = alias[len("__fpc_num_") :]
+                    if cid in col_dtype_by_id:
+                        auto_pre.append(build_parse_float_expr(pl.col(cid)).alias(alias))
+                elif alias.startswith("__fpc_blank_"):
+                    cid = alias[len("__fpc_blank_") :]
+                    if cid in col_dtype_by_id:
+                        s = pl.col(cid).cast(pl.String, strict=False).str.strip_chars()
+                        auto_pre.append(
+                            (pl.col(cid).is_null() | (s.str.len_chars() == 0)).alias(alias)
+                        )
+                elif alias.startswith("__fpc_date_"):
+                    cid = alias[len("__fpc_date_") :]
+                    if cid in col_dtype_by_id:
+                        dt = col_dtype_by_id[cid]
+                        kind = "num" if dt.is_numeric() else ("bool" if dt == pl.Boolean else "any")
+                        auto_dates.append((alias, cid, kind))
+                elif alias.startswith(("__fpc_cagg_val_", "__fpc_cagg_err_")):
+                    lk = lookup_active_cond_agg(alias)
+                    if lk is not None and id(lk) not in seen_lk_ids:
+                        seen_lk_ids.add(id(lk))
+                        for sub_r in lk.crit_expr.meta.root_names():
+                            if sub_r.startswith("__fpc_") and sub_r not in col_dtype_by_id:
+                                _add_fpc_alias(sub_r)
+                        auto_lookups.append(lk)
+                else:
+                    staged_e = lookup_staged_precompute_expr(alias)
+                    if staged_e is not None:
+                        for sub_r in staged_e.meta.root_names():
+                            if sub_r.startswith("__fpc_") and sub_r not in col_dtype_by_id:
+                                _add_fpc_alias(sub_r)
+                        auto_pre.append(staged_e)
+
+            for m_alias in missing_fpc:
+                _add_fpc_alias(m_alias)
+            if auto_pre:
+                precompute = tuple(auto_pre)
+            if auto_dates:
+                date_precompute = tuple(auto_dates)
+            if auto_lookups:
+                cond_agg_lookups = tuple(auto_lookups)
+
+    df, rem_precompute = _prepare_batch_df_for_eval(
+        ref_cols,
+        phys_ids,
+        overlay,
+        temp_store,
+        use_cache=use_cache,
+        precompute=precompute,
+        date_precompute=date_precompute,
+        cond_agg_lookups=cond_agg_lookups,
+        date_format_hints=date_format_hints,
+        cancel=cancel,
+        batch_idx=batch_idx,
+    )
 
     def _maybe_norm_series(s: pl.Series) -> pl.Series:
         if not normalize_int or s.dtype != pl.Float64:
@@ -1229,28 +1325,93 @@ def eval_batch_polars_series(
 
     lf = df.lazy()
     if rem_precompute:
-        lf = lf.with_columns(rem_precompute)
+        lf = _apply_staged_precompute(lf, rem_precompute)
 
     if err_expr is None:
         res_series = _maybe_norm_series(lf.select(expr.alias("__out__")).collect()["__out__"])
         return _ensure_len(res_series)
 
     res_df = lf.select([expr.alias("__out__"), err_expr.alias("__err__")]).collect()
-    out_s = res_df["__out__"]
-    err_s = res_df["__err__"]
+    out_s = _ensure_len(res_df["__out__"])
+    err_s = _ensure_len(res_df["__err__"])
     if err_s.null_count() == len(err_s):
-        return _ensure_len(_maybe_norm_series(out_s))
+        return _maybe_norm_series(out_s)
 
-    out_vals = out_s.to_list()
-    err_vals = err_s.to_list()
-    if len(out_vals) == 1 and n_rows > 1:
-        out_vals = out_vals * n_rows
-    if len(err_vals) == 1 and n_rows > 1:
-        err_vals = err_vals * n_rows
-    return [
-        err_v if err_v is not None else (normalize_scalar(out_v) if normalize_int else out_v)
-        for out_v, err_v in zip(out_vals, err_vals, strict=True)
-    ]
+    if error_stats_out is not None:
+        err_bool = err_s.is_not_null()
+        if error_count_mask is not None:
+            err_bool = err_bool & pl.Series("_m", error_count_mask)
+        err_cnt = int(err_bool.sum() or 0)
+        if err_cnt > 0:
+            first_idx = int(err_bool.arg_true()[0])
+            error_stats_out["count"] = err_cnt
+            error_stats_out["first_local_idx"] = first_idx
+            error_stats_out["first_code"] = str(err_s[first_idx])
+
+    if error_policy == "null":
+        masked_s = (
+            pl.DataFrame({"__out__": out_s, "__err__": err_s})
+            .lazy()
+            .select(
+                pl.when(pl.col("__err__").is_not_null())
+                .then(None)
+                .otherwise(pl.col("__out__"))
+                .alias("__out__")
+            )
+            .collect()["__out__"]
+        )
+        return _maybe_norm_series(masked_s)
+
+    if not coerce_mixed_errors_to_str:
+        out_vals = out_s.to_list()
+        err_vals = err_s.to_list()
+        return [
+            err_v if err_v is not None else (normalize_scalar(out_v) if normalize_int else out_v)
+            for out_v, err_v in zip(out_vals, err_vals, strict=True)
+        ]
+
+    # Zero-copy Polars merge for mixed error batches (0 Python cell allocations)
+    out_col = pl.col("__out__")
+    err_col = pl.col("__err__").cast(pl.String, strict=False)
+    if normalize_int and out_s.dtype == pl.Float64:
+        is_int = (
+            out_col.is_not_null()
+            & out_col.is_finite()
+            & (out_col == out_col.floor())
+            & (out_col.abs() < _INT_SAFE_LIMIT)
+        )
+        out_str = (
+            pl.when(out_col.is_null())
+            .then(None)
+            .when(out_col == 0.0)
+            .then(pl.lit("0"))
+            .when(is_int)
+            .then(out_col.cast(pl.Int64, strict=False).cast(pl.String))
+            .otherwise(out_col.cast(pl.String, strict=False))
+        )
+    elif out_s.dtype == pl.Boolean:
+        out_str = (
+            pl.when(out_col.is_null())
+            .then(None)
+            .when(out_col)
+            .then(pl.lit("True"))
+            .otherwise(pl.lit("False"))
+        )
+    else:
+        out_str = out_col.cast(pl.String, strict=False)
+
+    merged_s = (
+        pl.DataFrame({"__out__": out_s, "__err__": err_s})
+        .lazy()
+        .select(
+            pl.when(err_col.is_not_null())
+            .then(err_col)
+            .otherwise(out_str)
+            .alias("__out__")
+        )
+        .collect()["__out__"]
+    )
+    return merged_s
 
 
 def eval_batch_polars_expr(
@@ -1268,6 +1429,8 @@ def eval_batch_polars_expr(
     cond_agg_lookups: tuple[ConditionalAggLookup, ...] = (),
     date_format_hints: dict[str, list[str]] | None = None,
     cancel: CancelToken | None = None,
+    error_policy: ExpressionErrorPolicy = "error_code",
+    error_stats_out: dict[str, Any] | None = None,
 ) -> list[Any]:
     """Evaluate a Polars expression on `phys_ids` and return a Python list of results."""
     if len(phys_ids) == 0:
@@ -1286,6 +1449,9 @@ def eval_batch_polars_expr(
         cond_agg_lookups=cond_agg_lookups,
         date_format_hints=date_format_hints,
         cancel=cancel,
+        coerce_mixed_errors_to_str=False,
+        error_policy=error_policy,
+        error_stats_out=error_stats_out,
     )
     return res.to_list() if isinstance(res, pl.Series) else res
 
@@ -1422,6 +1588,94 @@ def extract_fallback_cell_refs(
     )
 
 
+def _make_unfiltered_snapshot(snapshot: TableSnapshot) -> TableSnapshot:
+    """Return a snapshot over the real, unfiltered table for `$A:$A` & `$A$1` parity."""
+    if snapshot.view_row_ids_path is None:
+        return snapshot
+    return replace(
+        snapshot,
+        view_row_ids_path=None,
+        visible_rows=snapshot.total_rows,
+        active_filters=(),
+        active_sorts=(),
+    )
+
+
+def _resolve_unfiltered_row_indices_for_pids(
+    snapshot: TableSnapshot,
+    unfiltered_snap: TableSnapshot,
+    pids: Sequence[int],
+    n_rows: int,
+    temp_store: TempStore,
+    cancel: CancelToken | None = None,
+) -> list[int]:
+    """Map a small slice of preview `pids` to their 0-based row indices in `unfiltered_snap`."""
+    if unfiltered_snap.base_row_ids_path is None:
+        return [int(p) for p in pids]
+    if is_filtered_unsorted(snapshot) and snapshot.view_row_ids_path is not None:
+        _vis, base_indices = read_row_ids_and_base_indices_slice(
+            snapshot.view_row_ids_path, 0, n_rows, temp_store
+        )
+        if base_indices is not None and len(base_indices) == len(pids):
+            return [int(i) for i in base_indices]
+    pid_set = {int(p) for p in pids}
+    found: dict[int, int] = {}
+    pos = 0
+    for chunk in iter_row_id_chunks(
+        unfiltered_snap.base_row_ids_path, unfiltered_snap.total_rows, temp_store
+    ):
+        if cancel is not None:
+            cancel.raise_if_cancelled()
+        for off, raw_p in enumerate(chunk.tolist()):
+            p_int = int(raw_p)
+            if p_int in pid_set and p_int not in found:
+                found[p_int] = pos + off
+        if len(found) >= len(pid_set):
+            break
+        pos += int(chunk.size)
+    return [found.get(int(p), idx) for idx, p in enumerate(pids)]
+
+
+def _probe_static_polars_arrow_type(
+    pl_expr: pl.Expr,
+    ref_cols: Sequence[ColumnRef],
+) -> pa.DataType | None:
+    """Infer a Polars expression's output Arrow type via a 0-row schema probe (< 0.1 ms)."""
+    try:
+        if ref_cols:
+            empty_df = pl.DataFrame(
+                {c.col_id: pl.Series(c.col_id, [], dtype=c.dtype) for c in ref_cols}
+            )
+        else:
+            empty_df = pl.DataFrame({"__dummy__": pl.Series("__dummy__", [], dtype=pl.Int8)})
+        out_dt = empty_df.lazy().select(pl_expr.alias("__out__")).collect_schema()["__out__"]
+        if out_dt == pl.Null:
+            return None
+        return to_sidecar_arrow_type(polars_to_arrow_type(out_dt))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _reconcile_static_arrow_type(
+    expr_type: pa.DataType | None,
+    overwrite_col: ColumnRef | None,
+    only_visible: bool,
+) -> pa.DataType | None:
+    """Combine static expression Arrow type with existing column type when `only_visible=True`."""
+    if expr_type is None:
+        return None
+    if not only_visible or overwrite_col is None:
+        return expr_type
+    orig_t = to_sidecar_arrow_type(polars_to_arrow_type(overwrite_col.dtype))
+    if orig_t == expr_type:
+        return expr_type
+    if (pa.types.is_int64(orig_t) and pa.types.is_float64(expr_type)) or (
+        pa.types.is_float64(orig_t) and pa.types.is_int64(expr_type)
+    ):
+        return pa.float64()
+    return pa.large_string()
+
+
 def preview_expression_op(
     snapshot: TableSnapshot,
     expr_text: str,
@@ -1432,6 +1686,7 @@ def preview_expression_op(
     temp_store: TempStore,
     *,
     cancel: CancelToken | None = None,
+    error_policy: ExpressionErrorPolicy = "null",
     compiler_cls: type[FormulaCompiler] | None = None,
     validate_syntax_fn: Callable[[str], str | None] | None = None,
     evaluate_calc_fn: Callable[..., Any] | None = None,
@@ -1439,6 +1694,19 @@ def preview_expression_op(
     """Evaluate `expr_text` on the first `sample_rows` visible rows -> `[(before, after), ...]`."""
     if cancel is not None:
         cancel.raise_if_cancelled()
+    if mode == "calc":
+        eff_validate_pre = validate_syntax_fn
+        if eff_validate_pre is None:
+            from csv_editor.engine.formulas import validate_calc_formula_syntax
+
+            eff_validate_pre = validate_calc_formula_syntax
+        syntax_err = eff_validate_pre(expr_text)
+        if syntax_err is not None:
+            raise ValueError(syntax_err)
+        rel_base_row = validate_column_formula_row_semantics(expr_text)
+    else:
+        rel_base_row = 0
+
     n_rows = min(max(0, sample_rows), snapshot.visible_rows)
     if n_rows == 0 or not snapshot.columns:
         return []
@@ -1463,27 +1731,20 @@ def preview_expression_op(
     )[before_col.col_id]
 
     if mode == "calc":
-        if compiler_cls is None or validate_syntax_fn is None or evaluate_calc_fn is None:
+        if compiler_cls is None or evaluate_calc_fn is None:
             from csv_editor.engine.formulas import (
                 FormulaCompiler as FacadeFormulaCompiler,
             )
-            from csv_editor.engine.formulas import (
-                evaluate_calc_formula,
-                validate_calc_formula_syntax,
-            )
+            from csv_editor.engine.formulas import evaluate_calc_formula
 
             eff_compiler_cls: type[FormulaCompiler] = compiler_cls or FacadeFormulaCompiler
-            eff_validate = validate_syntax_fn or validate_calc_formula_syntax
             eff_eval = evaluate_calc_fn or evaluate_calc_formula
         else:
             eff_compiler_cls = compiler_cls
-            eff_validate = validate_syntax_fn
             eff_eval = evaluate_calc_fn
 
-        syntax_err = eff_validate(expr_text)
-        if syntax_err is not None:
-            raise ValueError(syntax_err)
-        compiler = eff_compiler_cls(snapshot, overlay, temp_store)
+        unfiltered_snap = _make_unfiltered_snapshot(snapshot)
+        compiler = eff_compiler_cls(unfiltered_snap, overlay, temp_store)
         if cancel is not None:
             cancel.raise_if_cancelled()
         compiled = compiler.try_compile(
@@ -1493,7 +1754,7 @@ def preview_expression_op(
             try:
                 if cancel is not None:
                     cancel.raise_if_cancelled()
-                col_map = {c.col_id: c for c in snapshot.columns}
+                col_map = {c.col_id: c for c in unfiltered_snap.columns}
                 ref_cols = tuple(col_map[cid] for cid in compiled.referenced_col_ids)
                 after_vals = eval_batch_polars_expr(
                     compiled.expr,
@@ -1506,17 +1767,29 @@ def preview_expression_op(
                     precompute=compiled.precompute,
                     date_precompute=compiled.date_precompute,
                     cond_agg_lookups=compiled.cond_agg_lookups,
+                    cancel=cancel,
+                    error_policy=error_policy,
                 )
             finally:
                 compiled.close()
         else:
+            unfiltered_rows = _resolve_unfiltered_row_indices_for_pids(
+                snapshot, unfiltered_snap, pids, n_rows, temp_store, cancel=cancel
+            )
             after_vals = []
-            for r in range(n_rows):
+            for base_r in unfiltered_rows:
                 if cancel is not None:
                     cancel.raise_if_cancelled()
-                after_vals.append(
-                    eff_eval(expr_text, snapshot, overlay, temp_store, row_shift=r)
+                val_r = eff_eval(
+                    expr_text,
+                    unfiltered_snap,
+                    overlay,
+                    temp_store,
+                    row_shift=base_r - rel_base_row,
                 )
+                if error_policy == "null" and is_calc_error_value(val_r):
+                    val_r = None
+                after_vals.append(val_r)
     elif mode == "polars":
         if cancel is not None:
             cancel.raise_if_cancelled()
@@ -1547,6 +1820,7 @@ def preview_expression_op(
             col_data,
             source_col_id=before_col.col_id,
             row_count=len(pids),
+            error_value=None if error_policy == "null" else "#FEHLER",
             letter_bindings=py_letter_bindings,
             needs_row_dict=py_needs_row,
             row_escapes=py_row_escapes,
@@ -1556,6 +1830,184 @@ def preview_expression_op(
         raise ValueError(f"Unsupported expression mode: {mode!r}")
 
     return list(zip(before_vals, after_vals, strict=True))
+
+
+def preview_expression_detailed_op(
+    snapshot: TableSnapshot,
+    expr_text: str,
+    mode: ExpressionMode,
+    source_col_id: str | None,
+    sample_rows: int,
+    overlay: EditOverlay,
+    temp_store: TempStore,
+    *,
+    cancel: CancelToken | None = None,
+    error_policy: ExpressionErrorPolicy = "null",
+    compiler_cls: type[FormulaCompiler] | None = None,
+    validate_syntax_fn: Callable[[str], str | None] | None = None,
+    evaluate_calc_fn: Callable[..., Any] | None = None,
+) -> Any:
+    """Evaluate sample visible rows with referenced input columns & plain-language errors."""
+    from csv_editor.engine._formula_wizard_helpers import (
+        MAX_PREVIEW_INPUT_COLS,
+        ExpressionPreviewResult,
+        format_friendly_calc_error,
+        inspect_expression_live,
+    )
+
+    if cancel is not None:
+        cancel.raise_if_cancelled()
+
+    inspection = inspect_expression_live(
+        expr_text, mode, snapshot.columns, total_rows=snapshot.total_rows
+    )
+    if not inspection.valid:
+        raise ValueError(inspection.error_message or t("engine.formulas.err_empty_expr"))
+
+    n_rows = min(max(0, sample_rows), snapshot.visible_rows)
+    if n_rows == 0 or not snapshot.columns:
+        return ExpressionPreviewResult(
+            input_col_ids=(),
+            input_rows=[],
+            result_values=[],
+            row_errors=[],
+            error_count_in_sample=0,
+        )
+
+    # Choose preview input columns:
+    # - Overwrite mode: show the column being overwritten.
+    # - New column mode: show up to 4 actually referenced input columns (or none for constants).
+    if source_col_id is not None:
+        ov_col = next((c for c in snapshot.columns if c.col_id == source_col_id), None)
+        input_cols: tuple[ColumnRef, ...] = (
+            (ov_col,) if ov_col is not None else (snapshot.columns[0],)
+        )
+    elif inspection.referenced_col_indices:
+        chosen = inspection.referenced_col_indices[:MAX_PREVIEW_INPUT_COLS]
+        input_cols = tuple(snapshot.columns[i] for i in chosen if 0 <= i < len(snapshot.columns))
+    else:
+        input_cols = ()
+
+    row_ids_path = (
+        snapshot.view_row_ids_path
+        if snapshot.view_row_ids_path is not None
+        else snapshot.base_row_ids_path
+    )
+    if row_ids_path is not None:
+        pids: Sequence[int] = read_row_ids_slice(row_ids_path, 0, n_rows, temp_store)
+    else:
+        pids = range(0, n_rows)
+
+    input_col_ids = tuple(c.col_id for c in input_cols)
+    if input_cols:
+        col_data_map = read_columns_for_physical_ids(
+            input_cols, pids, temp_store, overlay=overlay
+        )
+        input_rows = [
+            [col_data_map[cid][r_i] for cid in input_col_ids]
+            for r_i in range(len(pids))
+        ]
+    else:
+        input_rows = [[] for _ in range(len(pids))]
+
+    # Evaluate with error_code on the tiny <=20-row sample so we always know exact per-row errors
+    # even when error_policy == "null"!
+    raw_pairs = preview_expression_op(
+        snapshot,
+        expr_text,
+        mode,
+        source_col_id,
+        sample_rows,
+        overlay,
+        temp_store,
+        cancel=cancel,
+        error_policy="error_code",
+        compiler_cls=compiler_cls,
+        validate_syntax_fn=validate_syntax_fn,
+        evaluate_calc_fn=evaluate_calc_fn,
+    )
+    raw_after = [after for _before, after in raw_pairs]
+
+    # When error_policy=="null" and some rows errored, re-evaluate typed values cleanly for non-err
+    # rows (only if needed to preserve exact numeric/bool display instead of stringified numbers).
+    has_any_err = any(is_calc_error_value(v) for v in raw_after)
+    if error_policy == "null" and has_any_err:
+        null_pairs = preview_expression_op(
+            snapshot,
+            expr_text,
+            mode,
+            source_col_id,
+            sample_rows,
+            overlay,
+            temp_store,
+            cancel=cancel,
+            error_policy="null",
+            compiler_cls=compiler_cls,
+            validate_syntax_fn=validate_syntax_fn,
+            evaluate_calc_fn=evaluate_calc_fn,
+        )
+        result_values = [after for _before, after in null_pairs]
+    else:
+        result_values = list(raw_after)
+
+    # Build plain-language per-row error explanations (zero full-table rescans!)
+    row_errors: list[str | None] = [None] * len(raw_after)
+    err_count = 0
+    unfiltered_snap: TableSnapshot | None = None
+    unfiltered_rows: list[int] | None = None
+    has_range = mode == "calc" and formula_has_range_ref(expr_text)
+    rel_base_row = (
+        validate_column_formula_row_semantics(expr_text) if mode == "calc" else 0
+    )
+
+    for idx_r, raw_v in enumerate(raw_after):
+        if not is_calc_error_value(raw_v):
+            continue
+        err_count += 1
+        code = str(raw_v)
+        detail: str | None = None
+        bad_text: str | None = None
+
+        if mode == "calc" and code == ERR_VALUE and input_rows and idx_r < len(input_rows):
+            # Look for an offending non-numeric string in the referenced input cells of this row
+            for cell_v in input_rows[idx_r]:
+                if isinstance(cell_v, str) and cell_v.strip():
+                    from csv_editor.engine.numbers import parse_number_scalar
+
+                    if parse_number_scalar(cell_v) is None:
+                        bad_text = cell_v.strip()
+                        break
+
+        if mode == "calc" and not has_range and bad_text is None and code != ERR_DIV0:
+            if unfiltered_snap is None:
+                unfiltered_snap = _make_unfiltered_snapshot(snapshot)
+                unfiltered_rows = _resolve_unfiltered_row_indices_for_pids(
+                    snapshot, unfiltered_snap, pids, len(pids), temp_store, cancel=cancel
+                )
+            if unfiltered_rows is not None and idx_r < len(unfiltered_rows):
+                from csv_editor.engine.formulas import diagnose_calc_formula
+
+                _v, diag_detail = diagnose_calc_formula(
+                    expr_text,
+                    unfiltered_snap,
+                    overlay,
+                    temp_store,
+                    row_shift=unfiltered_rows[idx_r] - rel_base_row,
+                )
+                if diag_detail:
+                    detail = diag_detail
+
+        row_errors[idx_r] = format_friendly_calc_error(
+            code, detail, bad_text_sample=bad_text
+        )
+
+    return ExpressionPreviewResult(
+        input_col_ids=input_col_ids,
+        input_rows=input_rows,
+        result_values=result_values,
+        row_errors=row_errors,
+        error_count_in_sample=err_count,
+    )
 
 
 def apply_expression_column_op(
@@ -1570,6 +2022,8 @@ def apply_expression_column_op(
     cancel: CancelToken | None = None,
     progress: ProgressCallback = noop_progress,
     *,
+    error_policy: ExpressionErrorPolicy = "null",
+    stats_out: list[ExpressionRunStats] | None = None,
     compiler_cls: type[FormulaCompiler] | None = None,
     evaluate_calc_fn: Callable[..., Any] | None = None,
     read_single_cell_fn: Callable[..., Any] | None = None,
@@ -1585,7 +2039,9 @@ def apply_expression_column_op(
     )
     physical_name = overwrite_col.physical_name if overwrite_col is not None else target_col_id
 
-    # Compile expression once up front
+    # Always evaluate whole-column & absolute refs (`$A:$A`, `$A$1`) against the unfiltered table.
+    eval_snap = _make_unfiltered_snapshot(snapshot)
+
     compiled_calc: CompiledFormula | None = None
     pl_expr: pl.Expr | None = None
     pl_err_expr: pl.Expr | None = None
@@ -1599,13 +2055,8 @@ def apply_expression_column_op(
     py_letter_bindings: list[tuple[str, str]] = []
     py_needs_row_dict: bool = True
     py_row_escapes: bool = True
-
-    unfiltered_snap: TableSnapshot | None = (
-        replace(snapshot, view_row_ids_path=None, visible_rows=snapshot.total_rows)
-        if (not only_visible and snapshot.view_row_ids_path is not None)
-        else None
-    )
-    eval_snap = unfiltered_snap if unfiltered_snap is not None else snapshot
+    rel_base_row: int = 0
+    static_expr_arrow_type: pa.DataType | None = None
 
     eff_eval: Callable[..., Any] | None = evaluate_calc_fn
     eff_read_cell: Callable[..., Any] | None = read_single_cell_fn
@@ -1616,20 +2067,25 @@ def apply_expression_column_op(
         else (snapshot.columns[0].col_id if snapshot.columns else None)
     )
     if mode == "calc":
-        if compiler_cls is None or eff_eval is None or eff_read_cell is None:
-            from csv_editor.engine.formulas import (
-                FormulaCompiler as FacadeFormulaCompiler,
-            )
-            from csv_editor.engine.formulas import (
-                evaluate_calc_formula,
-                read_single_cell,
-            )
+        from csv_editor.engine.formulas import (
+            FormulaCompiler as FacadeFormulaCompiler,
+        )
+        from csv_editor.engine.formulas import (
+            diagnose_calc_formula,
+            evaluate_calc_formula,
+            read_single_cell,
+            validate_calc_formula_syntax,
+        )
 
-            eff_compiler_cls: type[FormulaCompiler] = compiler_cls or FacadeFormulaCompiler
-            eff_eval = eff_eval or evaluate_calc_formula
-            eff_read_cell = eff_read_cell or read_single_cell
-        else:
-            eff_compiler_cls = compiler_cls
+        syntax_err = validate_calc_formula_syntax(expr_text)
+        if syntax_err is not None:
+            raise ValueError(syntax_err)
+        # Strict per-row semantics validation BEFORE try_compile (never swallowed!)
+        rel_base_row = validate_column_formula_row_semantics(expr_text)
+
+        eff_compiler_cls: type[FormulaCompiler] = compiler_cls or FacadeFormulaCompiler
+        eff_eval = eff_eval or evaluate_calc_formula
+        eff_read_cell = eff_read_cell or read_single_cell
 
         compiler = eff_compiler_cls(eval_snap, overlay, temp_store)
         compiled_calc = compiler.try_compile(
@@ -1643,9 +2099,32 @@ def apply_expression_column_op(
             pl_date_precompute = compiled_calc.date_precompute
             pl_cond_agg_lookups = compiled_calc.cond_agg_lookups
             ref_cols = tuple(col_map[cid] for cid in compiled_calc.referenced_col_ids)
+            if compiled_calc.result_kind == "num":
+                static_expr_arrow_type = (
+                    pa.int64() if compiled_calc.is_integer_expr else pa.float64()
+                )
+            elif compiled_calc.result_kind == "bool":
+                static_expr_arrow_type = pa.bool_()
+            elif compiled_calc.result_kind == "str":
+                static_expr_arrow_type = pa.large_string()
+        else:
+            effective_eval_rows = (
+                snapshot.visible_rows
+                if (only_visible and snapshot.view_row_ids_path is not None)
+                else snapshot.total_rows
+            )
+            if effective_eval_rows > MAX_SCALAR_FALLBACK_ROWS:
+                raise ValueError(
+                    t(
+                        "engine.formulas.err_scalar_fallback_too_large",
+                        rows=f"{effective_eval_rows:,}",
+                        limit=f"{MAX_SCALAR_FALLBACK_ROWS:,}",
+                    )
+                )
     elif mode == "polars":
         pl_expr, ref_ids = build_polars_expr_from_text(expr_text, snapshot.columns)
         ref_cols = tuple(col_map[cid] for cid in ref_ids)
+        static_expr_arrow_type = _probe_static_polars_arrow_type(pl_expr, ref_cols)
     elif mode == "python":
         py_tree = validate_safe_expr_ast(expr_text)
         py_code = _compile_validated_python_ast(py_tree)
@@ -1655,17 +2134,47 @@ def apply_expression_column_op(
     else:
         raise ValueError(f"Unsupported expression mode: {mode!r}")
 
+    total_error_count = 0
+    first_error_row: int | None = None
+    first_error_code: str | None = None
+    first_error_detail: str | None = None
+
     try:
         # Optional visible-row mask when `only_visible=True` and filter is active
         vis_mask: np.ndarray | None = None
+        vis_inserted_set: set[int] | None = None
         if (
             only_visible
             and snapshot.view_row_ids_path is not None
             and snapshot.physical_row_count > 0
         ):
-            vis_mask, _ = build_pid_membership(
+            vis_mask, vis_inserted_set = build_pid_membership(
                 snapshot.view_row_ids_path,
                 snapshot.visible_rows,
+                snapshot.physical_row_count,
+                temp_store,
+                cancel=cancel,
+            )
+        elif only_visible and snapshot.view_row_ids_path is not None:
+            _, vis_inserted_set = build_pid_membership(
+                snapshot.view_row_ids_path,
+                snapshot.visible_rows,
+                0,
+                temp_store,
+                cancel=cancel,
+            )
+
+        # Optional live physical-row mask so deleted physical rows never skew `error_count`
+        live_phys_mask: np.ndarray | None = None
+        if (
+            vis_mask is None
+            and snapshot.base_row_ids_path is not None
+            and snapshot.physical_row_count > 0
+            and snapshot.total_rows < snapshot.physical_row_count
+        ):
+            live_phys_mask, _ = build_pid_membership(
+                snapshot.base_row_ids_path,
+                snapshot.total_rows,
                 snapshot.physical_row_count,
                 temp_store,
                 cancel=cancel,
@@ -1676,25 +2185,44 @@ def apply_expression_column_op(
         sidecar_path: Path | None = None
         target_arrow_type: pa.DataType = pa.large_string()
 
-        # Build visual-row mapping for non-vectorizable Calc formulas & collect inserted rows
-        phys_to_vis_vrow: np.ndarray | None = None
-        phys_to_base_vrow: np.ndarray | None = None
+        # Prevent late 10M sidecar widening from Int64 -> Float64 across batches:
+        # on multi-batch tables, keep non-integer numeric formulas stably as Float64.
+        eff_normalize_int = pl_normalize_int
+        if (
+            num_batches > 1
+            and compiled_calc is not None
+            and compiled_calc.result_kind == "num"
+            and not compiled_calc.is_integer_expr
+        ):
+            eff_normalize_int = False
+
+        # Reconcile static target Arrow type (only lock when safe from string error widening)
+        static_arrow_type: pa.DataType | None = None
+        if error_policy == "null" or pl_err_expr is None:
+            static_arrow_type = _reconcile_static_arrow_type(
+                static_expr_arrow_type,
+                overwrite_col,
+                only_visible and (vis_mask is not None),
+            )
+            if (
+                static_arrow_type is not None
+                and pa.types.is_float64(static_arrow_type)
+                and eff_normalize_int
+                and num_batches <= 1
+            ):
+                # Single-batch tables can still normalize exact ints (e.g. `=A1*2` -> Int64)
+                static_arrow_type = None
+
+        # Build base-row mapping for non-vectorizable Calc formulas & collect inserted rows
+        phys_to_base_row: np.ndarray | None = None
         inserted_vis_entries: list[tuple[int, int]] = []
 
-        active_ids_path = (
-            eval_snap.view_row_ids_path
-            if eval_snap.view_row_ids_path is not None
-            else eval_snap.base_row_ids_path
-        )
-        active_row_total = (
-            eval_snap.visible_rows
-            if eval_snap.view_row_ids_path is not None
-            else eval_snap.total_rows
-        )
+        active_ids_path = eval_snap.base_row_ids_path
+        active_row_total = eval_snap.total_rows
 
         need_calc_map = mode == "calc" and pl_expr is None
         if need_calc_map and phys_count > 0 and active_ids_path is not None:
-            phys_to_vis_vrow = np.full(phys_count, -1, dtype=np.int32)
+            phys_to_base_row = np.full(phys_count, -1, dtype=np.int32)
 
         if active_ids_path is not None and active_row_total > 0:
             vpos = 0
@@ -1704,11 +2232,13 @@ def apply_expression_column_op(
                 ins_offs = np.flatnonzero(chunk >= INSERTED_ROW_BIT)
                 for off_val in ins_offs:
                     off_i = int(off_val)
-                    inserted_vis_entries.append((vpos + off_i, int(chunk[off_i])))
-                if phys_to_vis_vrow is not None:
+                    ins_pid = int(chunk[off_i])
+                    if vis_inserted_set is None or ins_pid in vis_inserted_set:
+                        inserted_vis_entries.append((vpos + off_i, ins_pid))
+                if phys_to_base_row is not None:
                     valid_offs = np.flatnonzero(chunk < phys_count)
                     if valid_offs.size > 0:
-                        phys_to_vis_vrow[chunk[valid_offs]] = vpos + valid_offs
+                        phys_to_base_row[chunk[valid_offs]] = vpos + valid_offs
                 vpos += int(chunk.size)
 
         # Pre-extract fallback cell ref info once for non-vectorizable Calc formulas
@@ -1721,6 +2251,8 @@ def apply_expression_column_op(
             fb_rel_cols, fb_min_off, fb_max_off, fb_abs_coords = extract_fallback_cell_refs(
                 expr_text, len(eval_snap.columns)
             )
+            fb_min_off -= rel_base_row
+            fb_max_off -= rel_base_row
             for ac_idx, ar_idx in fb_abs_coords:
                 fb_abs_cache[(ac_idx, ar_idx)] = eff_read_cell(
                     ac_idx, ar_idx, eval_snap, overlay, temp_store
@@ -1729,10 +2261,69 @@ def apply_expression_column_op(
         date_format_hints: dict[str, list[str]] = {}
         progress(0, t("engine.formulas.start", name=target_col_name))
 
+        # True O(N) Grace Hash Partitioned pre-join for any high-cardinality OOC lookup
+        if phys_count > 0 and pl_cond_agg_lookups:
+            use_ooc_cache = temp_store.memory_mode != "eco"
+            for lk_i, lk in enumerate(pl_cond_agg_lookups):
+                if not lk.is_ooc:
+                    continue
+                prior_lks = pl_cond_agg_lookups[:lk_i]
+
+                def _iter_probe_batches(
+                    _prior: tuple[ConditionalAggLookup, ...] = prior_lks,
+                ) -> Iterator[tuple[int, pl.DataFrame]]:
+                    for pb_idx in range(num_batches):
+                        if cancel is not None:
+                            cancel.raise_if_cancelled()
+                        pb_start = pb_idx * BATCH_SIZE
+                        pb_len = min(BATCH_SIZE, phys_count - pb_start)
+                        if vis_mask is not None and not np.any(
+                            vis_mask[pb_start : pb_start + pb_len]
+                        ):
+                            continue
+                        pb_df, pb_rem = _prepare_batch_df_for_eval(
+                            ref_cols,
+                            range(pb_start, pb_start + pb_len),
+                            overlay,
+                            temp_store,
+                            use_cache=use_ooc_cache,
+                            precompute=pl_precompute,
+                            date_precompute=pl_date_precompute,
+                            cond_agg_lookups=_prior,
+                            date_format_hints=date_format_hints,
+                            cancel=cancel,
+                            batch_idx=pb_idx,
+                        )
+                        if pb_rem:
+                            pb_df = _apply_staged_precompute(pb_df.lazy(), pb_rem).collect()
+                        yield pb_idx, pb_df
+
+                lk.prepare_ooc_aligned_values(
+                    phys_count=phys_count,
+                    batch_df_iter=_iter_probe_batches(),
+                    cancel=cancel,
+                )
+
         if phys_count > 0:
             sidecar_path = temp_store.next_path(prefix="sidecar", suffix=".arrow")
             writer: ManagedIpcWriter | None = None
             schema: pa.Schema | None = None
+            deferred_null_batches: list[int] = []
+
+            def _open_writer_with_deferred(chosen_type: pa.DataType) -> None:
+                nonlocal writer, schema, target_arrow_type
+                assert sidecar_path is not None
+                target_arrow_type = chosen_type
+                schema = pa.schema([pa.field(physical_name, target_arrow_type)])
+                writer = temp_store.create_writer(sidecar_path, schema)
+                for n_def in deferred_null_batches:
+                    writer.write_batch(
+                        pa.RecordBatch.from_arrays(
+                            [pa.nulls(n_def, type=target_arrow_type)], schema=schema
+                        )
+                    )
+                deferred_null_batches.clear()
+
             try:
                 for b_idx in range(num_batches):
                     if cancel is not None:
@@ -1748,6 +2339,16 @@ def apply_expression_column_op(
                     sub_mask: np.ndarray | None = (
                         vis_mask[b_start : b_start + expected] if vis_mask is not None else None
                     )
+                    err_mask: np.ndarray | None = (
+                        sub_mask
+                        if sub_mask is not None
+                        else (
+                            live_phys_mask[b_start : b_start + expected]
+                            if live_phys_mask is not None
+                            else None
+                        )
+                    )
+                    batch_err_stats: dict[str, Any] = {}
 
                     # Fast zero-copy skip when `only_visible=True` and batch has 0 visible rows
                     if sub_mask is not None and not np.any(sub_mask):
@@ -1771,13 +2372,17 @@ def apply_expression_column_op(
                             overlay,
                             temp_store,
                             err_expr=pl_err_expr,
-                            normalize_int=pl_normalize_int,
+                            normalize_int=eff_normalize_int,
                             use_cache=use_batch_cache,
                             precompute=pl_precompute,
                             date_precompute=pl_date_precompute,
                             cond_agg_lookups=pl_cond_agg_lookups,
                             date_format_hints=date_format_hints,
                             cancel=cancel,
+                            error_policy=error_policy,
+                            batch_idx=b_idx,
+                            error_count_mask=err_mask,
+                            error_stats_out=batch_err_stats,
                         )
                         if isinstance(res, pl.Series):
                             batch_series = res
@@ -1801,10 +2406,13 @@ def apply_expression_column_op(
                             col_data,
                             source_col_id=py_val_col_id,
                             row_count=expected,
+                            error_value=None if error_policy == "null" else "#FEHLER",
                             letter_bindings=py_letter_bindings,
                             needs_row_dict=py_needs_row_dict,
                             row_escapes=py_row_escapes,
                             cancel=cancel,
+                            error_count_mask=err_mask,
+                            error_stats_out=batch_err_stats,
                         )
                     else:
                         assert eff_eval is not None and eff_read_cell is not None
@@ -1813,7 +2421,7 @@ def apply_expression_column_op(
                         preloaded_by_cidx: dict[int, list[Any]] = {}
                         win_start = 0
                         win_end = 0
-                        if phys_to_vis_vrow is None and fb_rel_cols:
+                        if phys_to_base_row is None and fb_rel_cols:
                             w_s = max(0, b_start + fb_min_off)
                             w_e = min(vis_rows_total, b_start + expected + fb_max_off)
                             if w_e > w_s and (w_e - w_s) <= BATCH_SIZE + 256:
@@ -1851,55 +2459,51 @@ def apply_expression_column_op(
                                 return col_buf[r_idx - _ws]
                             return _rc(c_idx, r_idx, eval_snap, overlay, temp_store)
 
-                        if phys_to_vis_vrow is None:
-                            vals = [None] * expected
-                            for i in range(expected):
-                                if (i & 1023) == 0 and cancel is not None:
-                                    cancel.raise_if_cancelled()
-                                vals[i] = eff_eval(
+                        vals = [None] * expected
+                        orig_fallback: list[Any] | None = None
+                        for i in range(expected):
+                            if (i & 1023) == 0 and cancel is not None:
+                                cancel.raise_if_cancelled()
+                            if sub_mask is not None and not bool(sub_mask[i]):
+                                continue
+                            pid_i = b_start + i
+                            base_r_i = (
+                                pid_i if phys_to_base_row is None else int(phys_to_base_row[pid_i])
+                            )
+                            if base_r_i >= 0:
+                                val_r = eff_eval(
                                     expr_text,
                                     eval_snap,
                                     overlay,
                                     temp_store,
-                                    row_shift=b_start + i,
+                                    row_shift=base_r_i - rel_base_row,
                                     _cell_reader=_fast_cell_reader,
                                 )
-                        else:
-                            vals = [None] * expected
-                            orig_fallback: list[Any] | None = None
-                            for i in range(expected):
-                                if (i & 1023) == 0 and cancel is not None:
-                                    cancel.raise_if_cancelled()
-                                pid_i = b_start + i
-                                vrow_i = int(phys_to_vis_vrow[pid_i])
-                                if vrow_i >= 0:
-                                    vals[i] = eff_eval(
-                                        expr_text,
-                                        eval_snap,
-                                        overlay,
-                                        temp_store,
-                                        row_shift=vrow_i,
-                                        _cell_reader=_fast_cell_reader,
-                                    )
-                                elif (
-                                    not only_visible
-                                    and phys_to_base_vrow is not None
-                                    and unfiltered_snap is not None
-                                    and int(phys_to_base_vrow[pid_i]) >= 0
-                                ):
-                                    vals[i] = eff_eval(
-                                        expr_text,
-                                        unfiltered_snap,
-                                        overlay,
-                                        temp_store,
-                                        row_shift=int(phys_to_base_vrow[pid_i]),
-                                    )
-                                elif overwrite_col is not None:
-                                    if orig_fallback is None:
-                                        orig_fallback = read_columns_for_physical_ids(
-                                            (overwrite_col,), pids, temp_store, overlay=overlay
-                                        )[overwrite_col.col_id]
-                                    vals[i] = orig_fallback[i]
+                                if is_calc_error_value(val_r):
+                                    if err_mask is None or bool(err_mask[i]):
+                                        total_error_count += 1
+                                        if first_error_row is None:
+                                            first_error_row = base_r_i
+                                            first_error_code = str(val_r)
+                                    if error_policy == "null":
+                                        val_r = None
+                                vals[i] = val_r
+                            elif overwrite_col is not None:
+                                if orig_fallback is None:
+                                    orig_fallback = read_columns_for_physical_ids(
+                                        (overwrite_col,), pids, temp_store, overlay=overlay
+                                    )[overwrite_col.col_id]
+                                vals[i] = orig_fallback[i]
+
+                    if batch_err_stats:
+                        b_cnt = int(batch_err_stats.get("count", 0))
+                        total_error_count += b_cnt
+                        if first_error_row is None and b_cnt > 0:
+                            local_i = int(batch_err_stats["first_local_idx"])
+                            first_error_row = b_start + local_i
+                            first_error_code = str(batch_err_stats["first_code"])
+                            if "first_detail" in batch_err_stats:
+                                first_error_detail = batch_err_stats["first_detail"]
 
                     # Preserve non-visible rows if `only_visible=True` (partial batch)
                     if sub_mask is not None and np.any(sub_mask) and not np.all(sub_mask):
@@ -1936,11 +2540,26 @@ def apply_expression_column_op(
 
                     if batch_series is not None:
                         if writer is None:
-                            target_arrow_type = infer_arrow_type_from_series(batch_series)
-                            schema = pa.schema([pa.field(physical_name, target_arrow_type)])
-                            writer = temp_store.create_writer(sidecar_path, schema)
+                            is_all_null = (
+                                len(batch_series) == 0
+                                or batch_series.null_count() == len(batch_series)
+                            )
+                            if is_all_null and static_arrow_type is None:
+                                deferred_null_batches.append(expected)
+                                pct = min(99, int(((b_idx + 1) * 100) // max(num_batches, 1)))
+                                progress(
+                                    pct,
+                                    t("engine.formulas.progress", name=target_col_name, pct=pct),
+                                )
+                                continue
+                            chosen_t = (
+                                static_arrow_type
+                                if static_arrow_type is not None
+                                else infer_arrow_type_from_series(batch_series)
+                            )
+                            _open_writer_with_deferred(chosen_t)
 
-                        assert schema is not None
+                        assert schema is not None and writer is not None
                         sidecar_path, schema, writer, target_arrow_type = (
                             safe_series_to_sidecar_batch(
                                 batch_series,
@@ -1956,13 +2575,22 @@ def apply_expression_column_op(
                     else:
                         assert vals is not None
                         if writer is None:
-                            target_arrow_type = to_sidecar_arrow_type(
-                                infer_arrow_type_from_sample(vals)
+                            if all(v is None for v in vals) and static_arrow_type is None:
+                                deferred_null_batches.append(expected)
+                                pct = min(99, int(((b_idx + 1) * 100) // max(num_batches, 1)))
+                                progress(
+                                    pct,
+                                    t("engine.formulas.progress", name=target_col_name, pct=pct),
+                                )
+                                continue
+                            chosen_t = (
+                                static_arrow_type
+                                if static_arrow_type is not None
+                                else to_sidecar_arrow_type(infer_arrow_type_from_sample(vals))
                             )
-                            schema = pa.schema([pa.field(physical_name, target_arrow_type)])
-                            writer = temp_store.create_writer(sidecar_path, schema)
+                            _open_writer_with_deferred(chosen_t)
 
-                        assert schema is not None
+                        assert schema is not None and writer is not None
                         sidecar_path, schema, writer, target_arrow_type = (
                             safe_values_to_sidecar_batch(
                                 vals,
@@ -1978,6 +2606,19 @@ def apply_expression_column_op(
 
                     pct = min(99, int(((b_idx + 1) * 100) // max(num_batches, 1)))
                     progress(pct, t("engine.formulas.progress", name=target_col_name, pct=pct))
+
+                # Flush deferred all-null batches if every batch was null (e.g. 100% errors/hidden)
+                if writer is None and deferred_null_batches:
+                    fallback_t = (
+                        static_arrow_type
+                        if static_arrow_type is not None
+                        else (
+                            to_sidecar_arrow_type(polars_to_arrow_type(overwrite_col.dtype))
+                            if overwrite_col is not None
+                            else pa.large_string()
+                        )
+                    )
+                    _open_writer_with_deferred(fallback_t)
             except BaseException:
                 if writer is not None:
                     writer.abort()
@@ -1995,6 +2636,7 @@ def apply_expression_column_op(
             entries: list[tuple[int, int]],
             eval_snap_inner: TableSnapshot,
         ) -> None:
+            nonlocal total_error_count, first_error_row, first_error_code, first_error_detail
             if not entries:
                 return
             for start_i in range(0, len(entries), BATCH_SIZE):
@@ -2002,6 +2644,7 @@ def apply_expression_column_op(
                     cancel.raise_if_cancelled()
                 sub = entries[start_i : start_i + BATCH_SIZE]
                 ins_pids = [pid_i for _, pid_i in sub]
+                ins_err_stats: dict[str, Any] = {}
                 if pl_expr is not None:
                     ins_vals = eval_batch_polars_expr(
                         pl_expr,
@@ -2010,12 +2653,14 @@ def apply_expression_column_op(
                         overlay,
                         temp_store,
                         err_expr=pl_err_expr,
-                        normalize_int=pl_normalize_int,
+                        normalize_int=eff_normalize_int,
                         precompute=pl_precompute,
                         date_precompute=pl_date_precompute,
                         cond_agg_lookups=pl_cond_agg_lookups,
                         date_format_hints=date_format_hints,
                         cancel=cancel,
+                        error_policy=error_policy,
+                        error_stats_out=ins_err_stats,
                     )
                 elif mode == "python":
                     col_data = (
@@ -2031,29 +2676,87 @@ def apply_expression_column_op(
                         col_data,
                         source_col_id=py_val_col_id,
                         row_count=len(ins_pids),
+                        error_value=None if error_policy == "null" else "#FEHLER",
                         letter_bindings=py_letter_bindings,
                         needs_row_dict=py_needs_row_dict,
                         row_escapes=py_row_escapes,
                         cancel=cancel,
+                        error_stats_out=ins_err_stats,
                     )
                 else:
                     assert eff_eval is not None
-                    ins_vals = [
-                        eff_eval(
-                            expr_text, eval_snap_inner, overlay, temp_store, row_shift=vrow_i
+                    ins_vals = []
+                    for base_r_i, _ in sub:
+                        val_r = eff_eval(
+                            expr_text,
+                            eval_snap_inner,
+                            overlay,
+                            temp_store,
+                            row_shift=base_r_i - rel_base_row,
                         )
-                        for vrow_i, _ in sub
-                    ]
+                        if is_calc_error_value(val_r):
+                            total_error_count += 1
+                            if first_error_row is None:
+                                first_error_row = base_r_i
+                                first_error_code = str(val_r)
+                            if error_policy == "null":
+                                val_r = None
+                        ins_vals.append(val_r)
+
+                if ins_err_stats:
+                    i_cnt = int(ins_err_stats.get("count", 0))
+                    total_error_count += i_cnt
+                    if first_error_row is None and i_cnt > 0:
+                        local_i = int(ins_err_stats["first_local_idx"])
+                        first_error_row = sub[local_i][0]
+                        first_error_code = str(ins_err_stats["first_code"])
+                        if "first_detail" in ins_err_stats:
+                            first_error_detail = ins_err_stats["first_detail"]
+
                 for (_, pid_i), val_i in zip(sub, ins_vals, strict=True):
                     inserted_updates[pid_i] = val_i
 
         _eval_inserted_group(inserted_vis_entries, eval_snap)
+
+        # Determine `first_error_detail` locally without a second 10M full scan
+        if total_error_count > 0 and first_error_detail is None and mode == "calc":
+            if first_error_row is not None and not formula_has_range_ref(expr_text):
+                _, first_error_detail = diagnose_calc_formula(
+                    expr_text,
+                    eval_snap,
+                    overlay,
+                    temp_store,
+                    row_shift=first_error_row - rel_base_row,
+                )
+            if not first_error_detail and first_error_code:
+                first_error_detail = error_detail_for_code(first_error_code)
     finally:
         if compiled_calc is not None:
             compiled_calc.close()
 
     if phys_count == 0 and inserted_updates:
-        target_arrow_type = infer_arrow_type_from_sample(list(inserted_updates.values()))
+        target_arrow_type = (
+            static_expr_arrow_type
+            if (static_expr_arrow_type is not None and error_policy == "null")
+            else infer_arrow_type_from_sample(list(inserted_updates.values()))
+        )
+
+    if stats_out is not None:
+        eval_row_count = (
+            snapshot.visible_rows
+            if (only_visible and snapshot.view_row_ids_path is not None)
+            else snapshot.total_rows
+        )
+        stats_out.append(
+            ExpressionRunStats(
+                row_count=eval_row_count,
+                error_count=total_error_count,
+                first_error_row=first_error_row,
+                first_error_code=first_error_code,
+                first_error_detail=first_error_detail,
+                vectorized=pl_expr is not None,
+            )
+        )
 
     cur_overlay = overlay
     if overwrite_col is not None:

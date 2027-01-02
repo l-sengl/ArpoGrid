@@ -766,9 +766,8 @@ def replace_in_selection_op(
     temp_store: TempStore,
     cancel: CancelToken | None = None,
     progress: ProgressCallback = noop_progress,
-    tracked_formula_pids: dict[str, set[int]] | None = None,
     promotion_threshold: int = OVERLAY_PROMOTION_THRESHOLD,
-) -> tuple[tuple[ColumnRef, ...], EditOverlay, int, dict[str, set[int]]]:
+) -> tuple[tuple[ColumnRef, ...], EditOverlay, int]:
     """Replace matches only inside selected cells with dual-path RAM protection.
 
     - Small selections (`<= promotion_threshold` selected rows per column): fast in-memory
@@ -780,11 +779,11 @@ def replace_in_selection_op(
     - No-op replacements (`new_text == text`) are neither counted as changes nor materialized,
       preventing empty Undo snapshots.
 
-    Returns `(updated_columns, new_overlay, total_changed_matches, cleared_formula_pids)`.
+    Returns `(updated_columns, new_overlay, total_changed_matches)`.
     """
     segments = _normalize_selection_blocks(snapshot, selection_blocks)
     if not query or not segments:
-        return snapshot.columns, overlay, 0, {}
+        return snapshot.columns, overlay, 0
 
     flags = 0 if case_sensitive else re.IGNORECASE
     use_py_regex = False
@@ -845,7 +844,6 @@ def replace_in_selection_op(
 
     updated_cols = list(snapshot.columns)
     cur_overlay = overlay
-    cleared_formulas: dict[str, set[int]] = {}
     total_matches = 0
 
     work_units = (
@@ -878,7 +876,6 @@ def replace_in_selection_op(
                 )
                 for ref in refs:
                     cid = ref.col_id
-                    f_pids = tracked_formula_pids.get(cid) if tracked_formula_pids else None
                     values = data[cid]
                     for local_r, val in enumerate(values):
                         if val is None:
@@ -891,8 +888,6 @@ def replace_in_selection_op(
                                 coerce_value_for_column_dtype(new_text, ref.dtype)
                             )
                             total_matches += cnt
-                            if f_pids and pid in f_pids:
-                                cleared_formulas.setdefault(cid, set()).add(pid)
                 pos += take
                 done_units += take * len(refs)
                 pct = min(99, int(done_units * 100 // max(work_units, 1)))
@@ -959,7 +954,6 @@ def replace_in_selection_op(
             col_edits = cur_overlay.get(cid) or {}
             eb: dict[int, list[tuple[int, Any]]] = {}
             ins_upd: dict[int, Any] = {}
-            f_pids = tracked_formula_pids.get(cid) if tracked_formula_pids else None
             for pid, val in col_edits.items():
                 if 0 <= pid < phys_count:
                     eb.setdefault(pid // BATCH_SIZE, []).append((pid % BATCH_SIZE, val))
@@ -969,8 +963,6 @@ def replace_in_selection_op(
                     if cnt > 0 and new_text != text:
                         total_matches += cnt
                         ins_upd[pid] = new_text
-                        if f_pids and pid in f_pids:
-                            cleared_formulas.setdefault(cid, set()).add(pid)
             edits_by_cid_batch[cid] = eb
             if ins_upd:
                 inserted_updates_by_cid[cid] = ins_upd
@@ -1024,7 +1016,6 @@ def replace_in_selection_op(
                         cid = col.col_id
                         pn = phys_names[g_i]
                         eb = edits_by_cid_batch[cid]
-                        f_pids = tracked_formula_pids.get(cid) if tracked_formula_pids else None
                         sub_mask = sel_mask_by_cid[cid][b_start : b_start + expected_rows]
                         has_sel = bool(sub_mask.any())
 
@@ -1050,10 +1041,6 @@ def replace_in_selection_op(
                                     if cnt > 0 and new_val != cell_val:
                                         out_vals[row_off] = new_val
                                         changed_here += cnt
-                                        if f_pids and (b_start + row_off) in f_pids:
-                                            cleared_formulas.setdefault(cid, set()).add(
-                                                b_start + row_off
-                                            )
                                 out_series = (
                                     pl.Series(pn, out_vals, dtype=pl.String)
                                     if changed_here > 0
@@ -1081,12 +1068,6 @@ def replace_in_selection_op(
                                             .then(replaced_all)
                                             .otherwise(str_series)
                                         ).to_series()
-                                        if f_pids:
-                                            changed_np = changed_mask.to_numpy()
-                                            for pid in f_pids:
-                                                off = pid - b_start
-                                                if 0 <= off < expected_rows and changed_np[off]:
-                                                    cleared_formulas.setdefault(cid, set()).add(pid)
                                     else:
                                         out_series = str_series
                                 else:
@@ -1170,4 +1151,4 @@ def replace_in_selection_op(
             raise
 
     progress(100, t("engine.operations.replace_done", count=total_matches))
-    return tuple(updated_cols), cur_overlay, total_matches, cleared_formulas
+    return tuple(updated_cols), cur_overlay, total_matches

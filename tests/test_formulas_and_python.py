@@ -42,7 +42,7 @@ def _write_calc_csv(path: Path) -> Path:
 # ---------------------------------------------------------------------------
 
 
-def test_single_cell_calc_formulas_german_and_english_and_ranges(
+def test_column_calc_formulas_german_and_english_and_ranges(
     tmp_csv_dir: Path, tmp_path: Path
 ) -> None:
     csv_path = _write_calc_csv(tmp_csv_dir / "calc.csv")
@@ -50,38 +50,51 @@ def test_single_cell_calc_formulas_german_and_english_and_ranges(
         snap0 = engine.load_csv(CsvImportConfig(path=csv_path, delimiter=";"))
         _c_name, _c_netto, _c_tax, c_out = (c.col_id for c in snap0.columns)
 
-        # German WENN + RUNDEN + German decimal comma (1,19) + semicolon arg separator
+        # set_cells stores "=..." strictly as literal text (no stored cell formulas)
         f1 = "=WENN(B1>100; RUNDEN(B1*1,19; 2); 0)"
         engine.set_cells([(0, c_out, f1)])
-        assert engine.fetch_page(0, 1, [c_out])[c_out] == [142.8]
-        assert engine.get_cell_formula(0, c_out) == f1
+        assert engine.fetch_page(0, 1, [c_out])[c_out] == [f1]
+        engine.undo()
+
+        # German WENN + RUNDEN + German decimal comma (1,19) + semicolon arg separator
+        engine.apply_expression_column("out", c_out, f1, mode="calc")
+        assert engine.fetch_page(0, 5, [c_out])[c_out] == pytest.approx(
+            [142.8, 0.0, 238.0, 0.0, 0.0]
+        )
 
         # German VERKETTEN + GLÄTTEN + GROSS + &
-        engine.set_cells([(1, c_out, '=VERKETTEN(GROSS(GLÄTTEN(A1)); "-"; B2)')])
-        assert engine.fetch_page(1, 1, [c_out])[c_out] == ["ALICE-40"]
+        snap_s = engine.apply_expression_column(
+            "lbl", None, '=VERKETTEN(GROSS(GLÄTTEN(A1)); "-"; B1)', mode="calc"
+        )
+        c_lbl = snap_s.columns[-1].col_id
+        assert engine.fetch_page(0, 2, [c_lbl])[c_lbl] == ["ALICE-120", "BOB-40"]
 
-        # String functions: LINKS / RECHTS / TEIL / LÄNGE / ERSETZEN & `&`
-        engine.set_cells([(2, c_out, '=LINKS(A3; 4) & "_" & LÄNGE(A3)')])
-        assert engine.fetch_page(2, 1, [c_out])[c_out] == ["char_7"]
+        # String functions: LINKS / LÄNGE & `&`
+        snap_l = engine.apply_expression_column(
+            "len_out", None, '=LINKS(A1; 4) & "_" & LÄNGE(A1)', mode="calc"
+        )
+        c_len = snap_l.columns[-1].col_id
+        assert engine.fetch_page(2, 1, [c_len])[c_len] == ["char_7"]
 
-        # Range aggregates: SUMME(B1:B5), MITTELWERT(B:B), ANZAHL(B:B)
-        engine.set_cells([(3, c_out, "=SUMME(B1:B5)")])
-        assert engine.fetch_page(3, 1, [c_out])[c_out] == [450]
+        # Whole-column range aggregates: SUMME($B:$B), MITTELWERT($B:$B)
+        snap_sum = engine.apply_expression_column("sum_b", None, "=SUMME($B:$B)", mode="calc")
+        c_sum = snap_sum.columns[-1].col_id
+        assert engine.fetch_page(0, 5, [c_sum])[c_sum] == [450] * 5
 
-        engine.set_cells([(4, c_out, "=MITTELWERT(B:B)")])
-        assert engine.fetch_page(4, 1, [c_out])[c_out] == [90]
+        snap_avg = engine.apply_expression_column("avg_b", None, "=MITTELWERT($B:$B)", mode="calc")
+        c_avg = snap_avg.columns[-1].col_id
+        assert engine.fetch_page(0, 5, [c_avg])[c_avg] == [90] * 5
 
-        # Undo restores previous value and clears cached formula
+        # Undo removes the added avg column
         engine.undo()
-        assert engine.get_cell_formula(4, c_out) is None
+        assert len(engine.current_snapshot.columns) == len(snap_sum.columns)
 
         # CSV export writes computed result values (never raw `=...` strings)
         exp_path = tmp_csv_dir / "calc_out.csv"
         engine.export_csv(CsvExportConfig(path=exp_path, delimiter=";", line_terminator="\n"))
         lines = exp_path.read_text(encoding="utf-8").splitlines()
-        assert lines[1].endswith(";142.8")
-        assert lines[2].endswith(";ALICE-40")
-        assert lines[4].endswith(";450")
+        assert ";142.8;ALICE-120;" in lines[1]
+        assert lines[1].endswith(";450")
 
 
 # ---------------------------------------------------------------------------
@@ -137,9 +150,8 @@ def test_one_million_rows_vectorized_formula_autofill_and_export(
         )
         engine._push_snapshot(snap0)
 
-        # Enter German Calc formula in row 0 of `gross` (col C)
+        # German Calc formula applied across all 1,000,000 rows via apply_expression_column!
         formula = "=WENN(B1>50; RUNDEN(B1*1.19; 2); 0)"
-        engine.set_cells([(0, "c2", formula)])
 
         # Verify FormulaCompiler compiles this into a native Polars expression
         compiler = FormulaCompiler(
@@ -151,12 +163,12 @@ def test_one_million_rows_vectorized_formula_autofill_and_export(
         assert compiled is not None
         assert compiled.referenced_col_ids == ("c1",)
 
-        # Auto-fill down across all 1,000,000 rows!
         t0 = time.perf_counter()
-        snap_filled = engine.auto_fill(
-            source_rows=slice(0, 1),
-            target_rows=slice(0, total_rows),
-            col_ids=["c2"],
+        snap_filled = engine.apply_expression_column(
+            target_col_name="gross",
+            overwrite_col_id="c2",
+            expr_text=formula,
+            mode="calc",
         )
         elapsed = time.perf_counter() - t0
         assert elapsed < 10.0  # typically ~0.3-1.0s
@@ -246,8 +258,12 @@ def test_polars_and_python_column_expressions_preview_apply_and_export(
         label_cid = snap_py.columns[-1].col_id
         assert engine.fetch_page(0, 2, [label_cid])[label_cid] == ["ALICE_120", "BOB_40"]
 
-        # Row error in Python expression -> "#FEHLER" instead of crash
-        err_prev = engine.preview_expression("1 / (B - 40)", mode="python")
+        # Row error in Python expression -> None (default) or "#FEHLER" (error_policy="error_code")
+        err_prev_null = engine.preview_expression("1 / (B - 40)", mode="python")
+        assert err_prev_null[1][1] is None
+        err_prev = engine.preview_expression(
+            "1 / (B - 40)", mode="python", error_policy="error_code"
+        )
         assert err_prev[1][1] == "#FEHLER"
 
         # 3. Overwrite column with only_visible=True while filtered
@@ -311,15 +327,14 @@ def test_formula_bar_python_calc_dialog_and_fill_handle_ui(
         win.show()
         qtbot.waitUntil(lambda: 0 in win.table_model.cached_page_indices, timeout=3000)
 
-        # Select cell (0, 3) = D1 and enter formula via FormulaBar
+        # Select cell (0, 3) = D1 and enter a value via FormulaBar
         win.table_view.setCurrentIndex(win.table_model.index(0, 3))
         assert win.formula_bar.address_label.text() == "D1"
-        win.formula_bar.input_edit.setText("=B1*2")
+        win.formula_bar.input_edit.setText("100")
         win.formula_bar.apply_btn.click()
 
-        assert engine.fetch_page(0, 1, [c_out])[c_out] == [240]
-        assert engine.get_cell_formula(0, c_out) == "=B1*2"
-        assert win.formula_bar.input_edit.text() == "=B1*2"
+        assert engine.fetch_page(0, 1, [c_out])[c_out] == ["100"]
+        assert win.formula_bar.input_edit.text() == "100"
 
         # Double-click fill handle on D1 -> auto-fills down to row 4 (adjacent column C is full)
         win.table_view.selectionModel().select(
@@ -327,7 +342,7 @@ def test_formula_bar_python_calc_dialog_and_fill_handle_ui(
             QItemSelectionModel.SelectionFlag.ClearAndSelect,
         )
         assert win.table_view.auto_fill_down_from_selection() is True
-        assert engine.fetch_page(0, 5, [c_out])[c_out] == [240, 80, 400, 20, 160]
+        assert engine.fetch_page(0, 5, [c_out])[c_out] == [100, 101, 102, 103, 104]
 
         win.close()
         QThreadPool.globalInstance().waitForDone(2000)
@@ -485,16 +500,13 @@ def test_phase30_calc_function_semantics_replace_substitute_round_errors(
         assert ev("=MITTELWERT(D1:D3)") == "#DIV/0!"
 
         # Error propagation across cells + COUNT ignores error cells
-        engine.set_cells([(0, c_out, "=10/0")])
-        assert engine.fetch_page(0, 1, [c_out])[c_out] == ["#DIV/0!"]
-        engine.set_cells([(1, c_out, "=D1+5")])
-        assert engine.fetch_page(1, 1, [c_out])[c_out] == ["#DIV/0!"]
-        engine.set_cells([(2, c_out, "=SUMME(D1:D2)")])
-        assert engine.fetch_page(2, 1, [c_out])[c_out] == ["#DIV/0!"]
-        engine.set_cells([(2, c_out, "=WENNFEHLER(D1; 99)")])
-        assert engine.fetch_page(2, 1, [c_out])[c_out] == [99]
-        engine.set_cells([(2, c_out, "=ANZAHL(D1:D2)")])
-        assert engine.fetch_page(2, 1, [c_out])[c_out] == [0]
+        engine.set_cells([(0, c_out, "#DIV/0!"), (1, c_out, "#DIV/0!")])
+        snap_err = engine.current_snapshot
+        ov_err = engine._get_overlay_for(snap_err)
+        assert evaluate_calc_formula("=D1+5", snap_err, ov_err, ts) == "#DIV/0!"
+        assert evaluate_calc_formula("=SUMME(D1:D2)", snap_err, ov_err, ts) == "#DIV/0!"
+        assert evaluate_calc_formula("=WENNFEHLER(D1; 99)", snap_err, ov_err, ts) == 99
+        assert evaluate_calc_formula("=ANZAHL(D1:D2)", snap_err, ov_err, ts) == 0
 
 
 # ---------------------------------------------------------------------------
@@ -616,15 +628,26 @@ def test_phase30_strict_parity_scalar_vs_vectorized_compiler(
                     else:
                         assert vv == sv, f"{f} row {idx_r}: {vv!r} != {sv!r}"
 
-            # Also verify end-to-end auto_fill parity
-            engine.set_cells([(0, c_out, f)])
-            engine.auto_fill(slice(0, 1), slice(0, snap.visible_rows), [c_out])
+            # Also verify end-to-end apply_expression_column parity (error_policy="error_code")
+            engine.apply_expression_column(
+                "out", c_out, f, mode="calc", error_policy="error_code"
+            )
             filled_vals = engine.fetch_page(0, snap.visible_rows, [c_out])[c_out]
             for idx_r, (sv, fv) in enumerate(zip(scalar_vals, filled_vals, strict=True)):
                 if isinstance(sv, float) and isinstance(fv, (int, float)):
-                    assert fv == pytest.approx(sv), f"auto_fill {f} row {idx_r}: {fv!r} != {sv!r}"
+                    assert fv == pytest.approx(sv), f"expr_col {f} row {idx_r}: {fv!r} != {sv!r}"
+                elif isinstance(fv, str) and isinstance(sv, bool):
+                    assert fv == str(sv), f"expr_col {f} row {idx_r}: {fv!r} != {sv!r}"
+                elif (
+                    isinstance(fv, str)
+                    and isinstance(sv, (int, float))
+                    and not isinstance(sv, bool)
+                ):
+                    assert float(fv) == pytest.approx(float(sv)), (
+                        f"expr_col {f} row {idx_r}: {fv!r} != {sv!r}"
+                    )
                 else:
-                    assert fv == sv, f"auto_fill {f} row {idx_r}: {fv!r} != {sv!r}"
+                    assert fv == sv, f"expr_col {f} row {idx_r}: {fv!r} != {sv!r}"
 
 
 # ---------------------------------------------------------------------------
@@ -632,14 +655,13 @@ def test_phase30_strict_parity_scalar_vs_vectorized_compiler(
 # ---------------------------------------------------------------------------
 
 
-def test_phase30_shifting_running_totals_filtered_sorted_and_undo_redo(
+def test_phase30_shifting_formula_strings_all_directions(
     tmp_csv_dir: Path, tmp_path: Path
 ) -> None:
-    """Test shift_calc_formula (all directions, AA+, #REF!), running totals, filter/sort & undo."""
+    """Test shift_calc_formula (all directions, AA+, ranges, strings, #REF!)."""
     from csv_editor.engine.formulas import shift_calc_formula
-    from csv_editor.engine.types import SortSpec
 
-    # 1. Lossless shifting in all 4 directions, AA+ columns, ranges, strings, and #REF!
+    # Lossless shifting in all 4 directions, AA+ columns, ranges, strings, and #REF!
     assert shift_calc_formula("=A1+$A1+A$1+$A$1", row_delta=2, col_delta=1) == "=B3+$A3+B$1+$A$1"
     assert shift_calc_formula("=Z1+AA2", row_delta=0, col_delta=1) == "=AA1+AB2"
     assert shift_calc_formula("=AA1+Z2", row_delta=0, col_delta=-1) == "=Z1+Y2"
@@ -655,52 +677,6 @@ def test_phase30_shifting_running_totals_filtered_sorted_and_undo_redo(
         shift_calc_formula('="a""b;C:\\tmp;A1" & A1', row_delta=1, col_delta=0)
         == '="a""b;C:\\tmp;A1" & A2'
     )
-
-    # 2. Running totals (=C1+A2 filled down), cross-row (=A1+B2), upward auto-fill
-    csv_path = tmp_csv_dir / "running.csv"
-    csv_path.write_text(
-        "a;b;run;cross\n"
-        "10;1;10;\n"
-        "20;2;;\n"
-        "30;3;;\n"
-        "40;4;;\n"
-        "50;5;;\n",
-        encoding="utf-8",
-    )
-    with CsvEngine(temp_root=tmp_path / "temp") as engine:
-        snap = engine.load_csv(CsvImportConfig(path=csv_path, delimiter=";"))
-        c_a, _c_b, c_run, c_cross = (c.col_id for c in snap.columns)
-
-        # Running total in C2: =C1+A2 -> auto-fill down to C5
-        engine.set_cells([(1, c_run, "=C1+A2")])
-        engine.auto_fill(slice(1, 2), slice(1, 5), [c_run])
-        assert engine.fetch_page(0, 5, [c_run])[c_run] == [10, 30, 60, 100, 150]
-        assert engine.get_cell_formula(4, c_run) == "=C4+A5"
-
-        # Upward auto-fill from row 4 (=A5*2) up to row 0
-        engine.set_cells([(4, c_cross, "=A5*2")])
-        engine.auto_fill(slice(4, 5), slice(0, 5), [c_cross])
-        assert engine.fetch_page(0, 5, [c_cross])[c_cross] == [20, 40, 60, 80, 100]
-        assert engine.get_cell_formula(0, c_cross) == "=A1*2"
-
-        # Filtered & sorted view + auto-fill + Undo/Redo preserves formulas
-        engine.apply_filters_and_sort(
-            [FilterCondition(col_id=c_a, op="gte", value="20")],
-            [SortSpec(col_id=c_a, descending=True)],
-        )
-        # Visible rows are a = [50, 40, 30, 20]
-        engine.set_cells([(0, c_cross, "=A1+$A$1")])
-        assert engine.fetch_page(0, 1, [c_cross])[c_cross] == [100]
-        engine.auto_fill(slice(0, 1), slice(0, 4), [c_cross])
-        assert engine.fetch_page(0, 4, [c_cross])[c_cross] == [100, 90, 80, 70]
-        assert engine.get_cell_formula(2, c_cross) == "=A3+$A$1"
-
-        # Undo & Redo preserve cached formula strings
-        engine.undo()
-        assert engine.get_cell_formula(2, c_cross) == "=A3*2"
-        engine.redo()
-        assert engine.get_cell_formula(2, c_cross) == "=A3+$A$1"
-        assert engine.fetch_page(0, 4, [c_cross])[c_cross] == [100, 90, 80, 70]
 
 
 # ---------------------------------------------------------------------------
@@ -744,33 +720,28 @@ def test_phase30_formula_bar_esc_tab_inline_sync_and_error_feedback_ui(
         # Select D1 and edit directly via model (simulating inline cell edit)
         d1 = win.table_model.index(0, 3)
         win.table_view.setCurrentIndex(d1)
-        win.table_model.setData(d1, "=B1*2", Qt.ItemDataRole.EditRole)
-        assert win.formula_bar.input_edit.text() == "=B1*2"
+        win.table_model.setData(d1, "240", Qt.ItemDataRole.EditRole)
+        assert win.formula_bar.input_edit.text() == "240"
 
-        # Esc inside FormulaBar discards unsaved edits and restores `=B1*2`
+        # Esc inside FormulaBar discards unsaved edits and restores "240"
         win.formula_bar.input_edit.setFocus()
-        win.formula_bar.input_edit.setText("=GARBAGE_UNSAVED")
+        win.formula_bar.input_edit.setText("GARBAGE_UNSAVED")
         qtbot.keyClick(win.formula_bar.input_edit, Qt.Key.Key_Escape)
-        assert win.formula_bar.input_edit.text() == "=B1*2"
-        assert engine.get_cell_formula(0, c_out) == "=B1*2"
+        assert win.formula_bar.input_edit.text() == "240"
+        assert engine.fetch_page(0, 1, [c_out])[c_out] == ["240"]
 
-        # Invalid formula shows clear status bar message & error tooltip on FormulaBar
-        win.formula_bar.input_edit.setText("=FOOBAR(B1)")
+        # Commit a new value via FormulaBar, then Undo restores "240" and syncs FormulaBar
+        win.formula_bar.input_edit.setText("999")
         win.formula_bar.apply_btn.click()
-        assert engine.fetch_page(0, 1, [c_out])[c_out] == ["#NAME?"]
-        assert "#NAME?" in win.statusBar().currentMessage()
-        assert "FOOBAR" in win.formula_bar.input_edit.toolTip()
-
-        # Undo restores `=B1*2` and syncs FormulaBar & clears error hint
+        assert engine.fetch_page(0, 1, [c_out])[c_out] == ["999"]
         win.perform_undo()
-        assert win.formula_bar.input_edit.text() == "=B1*2"
-        assert win.formula_bar.input_edit.toolTip() == ""
+        qtbot.waitUntil(lambda: win.formula_bar.input_edit.text() == "240", timeout=3000)
 
-        # Tab inside FormulaBar commits formula and advances to next column (col 4 = E1)
+        # Tab inside FormulaBar commits value and advances to next column (col 4 = E1)
         win.formula_bar.input_edit.setFocus()
-        win.formula_bar.input_edit.setText("=B1+10")
+        win.formula_bar.input_edit.setText("130")
         qtbot.keyClick(win.formula_bar.input_edit, Qt.Key.Key_Tab)
-        assert engine.fetch_page(0, 1, [c_out])[c_out] == [130]
+        assert engine.fetch_page(0, 1, [c_out])[c_out] == ["130"]
         assert win.table_view.currentIndex().column() == 4
 
         win.close()

@@ -81,15 +81,14 @@ def test_engine_materialize_phantom_columns_with_gaps_and_formula_single_undo(
 
         col_f_id = snap1.columns[5].col_id
         page = engine.fetch_page(0, 3, [col_f_id])
-        assert page[col_f_id] == [12, None, None]
-        assert engine.get_cell_formula(0, col_f_id) == "=A1+B1"
+        assert page[col_f_id] == ["=A1+B1", None, None]
 
         # Recipe recorded insert_column steps for Spalte_4..Spalte_6
         recipe = engine.get_active_recipe()
         inserted_names = [s.params["name"] for s in recipe.steps if s.kind == "insert_column"]
         assert inserted_names == ["Spalte_4", "Spalte_5", "Spalte_6"]
 
-        # ONE single Undo reverts ALL 3 columns, value, formula, and recipe steps
+        # ONE single Undo reverts ALL 3 columns, value, and recipe steps
         snap_undo = engine.undo()
         assert len(snap_undo.columns) == 3
         assert not engine.can_undo()
@@ -98,7 +97,7 @@ def test_engine_materialize_phantom_columns_with_gaps_and_formula_single_undo(
         # ONE Redo restores everything
         snap_redo = engine.redo()
         assert len(snap_redo.columns) == 6
-        assert engine.fetch_page(0, 1, [col_f_id])[col_f_id] == [12]
+        assert engine.fetch_page(0, 1, [col_f_id])[col_f_id] == ["=A1+B1"]
 
 
 def test_engine_materialize_bottom_right_corner_and_export_clean(
@@ -289,6 +288,8 @@ def test_model_phantom_dimensions_headers_fast_path_and_empty_noop(
         assert model.columnCount() == 16
         assert model.headerData(5, Qt.Orientation.Horizontal) == "F: Spalte_6"
         assert model.headerData(6, Qt.Orientation.Horizontal) == "G"
+        _ = model.data(model.index(0, 5), Qt.ItemDataRole.DisplayRole)
+        _wait_page0(qtbot, model)
         assert model.data(model.index(0, 5), Qt.ItemDataRole.EditRole) == "=A1+B1"
 
         # Disabling phantom mode (Read-Only) removes all phantom rows & columns
@@ -355,7 +356,7 @@ def test_ui_phantom_typing_esc_undo_ctrl_a_ctrl_end_and_menus(
         qtbot.keyClick(view, Qt.Key.Key_F2)
         QApplication.processEvents()
         ed = [w for w in view.viewport().findChildren(QLineEdit) if w.isVisible()][-1]
-        ed.setText("=A1*2")
+        ed.setText("phantom_e")
         qtbot.keyClick(ed, Qt.Key.Key_Return)
         QApplication.processEvents()
 
@@ -364,7 +365,7 @@ def test_ui_phantom_typing_esc_undo_ctrl_a_ctrl_end_and_menus(
         assert view.currentIndex() == model.index(1, 4)
         assert engine.fetch_page(0, 1, [engine.current_snapshot.columns[4].col_id])[
             engine.current_snapshot.columns[4].col_id
-        ] == [20]
+        ] == ["phantom_e"]
 
         # 6. Single Undo via MainWindow restores 3 data columns & 13 total columns
         win.perform_undo()

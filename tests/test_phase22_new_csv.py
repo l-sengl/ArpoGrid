@@ -99,7 +99,6 @@ def test_engine_new_document_resets_state_and_releases_temp_store(tmp_path: Path
         assert engine.get_active_recipe().steps == ()
         assert engine.get_active_recipe().import_config == {}
         assert engine.get_active_recipe().export_config == {}
-        assert engine.get_cell_formula(0, c2) is None
         st_after = engine.get_memory_status()
         assert (st_after.in_memory_files + st_after.spilled_files) == 0
         assert list(engine._temp_store.session_dir.glob("*.arrow")) == []  # noqa: SLF001
@@ -116,14 +115,13 @@ def test_engine_new_document_resets_state_and_releases_temp_store(tmp_path: Path
         assert s_undo.columns == ()
         assert s_undo.total_rows == 0
 
-        # Redo, add a Calc formula in phantom col C referencing B1, and export cleanly
+        # Redo, materialize a value in phantom col C, and export cleanly
         engine.redo()
-        s2 = engine.materialize_and_set_cells([(0, 2, "=B1*3")])
+        s2 = engine.materialize_and_set_cells([(0, 2, "30")])
         assert len(s2.columns) == 3
         assert [c.name for c in s2.columns] == ["Spalte_1", "Spalte_2", "Spalte_3"]
         page = engine.fetch_page(0, 1)
-        assert [page[c.col_id][0] for c in s2.columns] == ["Hallo", "10", 30]
-        assert engine.get_cell_formula(0, s2.columns[2].col_id) == "=B1*3"
+        assert [page[c.col_id][0] for c in s2.columns] == ["Hallo", "10", "30"]
 
         out_csv = tmp_path / "from_scratch.csv"
         engine.export_csv(CsvExportConfig(path=out_csv, delimiter=";", line_terminator="\n"))
@@ -246,7 +244,7 @@ def test_ui_file_menu_new_csv_action_and_phantom_grid_lifecycle(
         assert win.table_model.setData(
             win.table_model.index(0, 1), "=A1*2", Qt.ItemDataRole.EditRole
         )
-        assert win.table_model.data(win.table_model.index(0, 1)) == "84"
+        assert win.table_model.data(win.table_model.index(0, 1)) == "=A1*2"
         assert (
             win.table_model.data(win.table_model.index(0, 1), Qt.ItemDataRole.EditRole)
             == "=A1*2"

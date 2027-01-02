@@ -109,16 +109,14 @@ def test_leading_zero_strings_keep_width(tmp_path: Path) -> None:
         assert _col(engine, cid, 3) == ["00123", "00124", "00125"]
 
 
-def test_formula_still_shifts_when_copy_only_true(tmp_path: Path) -> None:
+def test_equals_string_copied_literally_when_copy_only_true(tmp_path: Path) -> None:
     engine, [c_a, c_b] = _engine_with(
         tmp_path, ["10;", "20;", "30;"], header="a;b", all_as_text=False
     )
     with engine:
         engine.set_cells([(0, c_b, "=A1*2")])
         engine.auto_fill(slice(0, 1), slice(0, 3), [c_b], copy_only=True)
-        assert _col(engine, c_b, 3) == [20, 40, 60]
-        assert engine.get_cell_formula(1, c_b) == "=A2*2"
-        assert engine.get_cell_formula(2, c_b) == "=A3*2"
+        assert _col(engine, c_b, 3) == ["=A1*2", "=A1*2", "=A1*2"]
 
 
 # ---------------------------------------------------------------------------

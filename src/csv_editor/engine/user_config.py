@@ -104,9 +104,11 @@ class UserConfig:
     # Last folder used by File -> Open (empty = unset; falls back to the home directory).
     last_open_dir: str = ""
 
-    # Phase 50f: one-time manual formula recalculation notice & experimental Python/Polars opt-in.
-    formula_manual_recalc_notice_shown: bool = False
+    # Experimental Python/Polars expression opt-in.
     enable_python_code_expressions: bool = False
+
+    # Friendly "Formula detected" prompt when manually typing "=..." into a grid cell.
+    prompt_formula_wizard_on_equals: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize configuration to a plain JSON-compatible dictionary."""
@@ -129,8 +131,8 @@ class UserConfig:
             "date_dialog_target_format": str(self.date_dialog_target_format),
             "date_dialog_locale": str(self.date_dialog_locale),
             "last_open_dir": str(self.last_open_dir),
-            "formula_manual_recalc_notice_shown": bool(self.formula_manual_recalc_notice_shown),
             "enable_python_code_expressions": bool(self.enable_python_code_expressions),
+            "prompt_formula_wizard_on_equals": bool(self.prompt_formula_wizard_on_equals),
         }
 
     @classmethod
@@ -244,15 +246,15 @@ class UserConfig:
                 if isinstance(data.get("last_open_dir"), str)
                 else defaults.last_open_dir
             ),
-            formula_manual_recalc_notice_shown=_read_bool(
-                data,
-                "formula_manual_recalc_notice_shown",
-                defaults.formula_manual_recalc_notice_shown,
-            ),
             enable_python_code_expressions=_read_bool(
                 data,
                 "enable_python_code_expressions",
                 defaults.enable_python_code_expressions,
+            ),
+            prompt_formula_wizard_on_equals=_read_bool(
+                data,
+                "prompt_formula_wizard_on_equals",
+                defaults.prompt_formula_wizard_on_equals,
             ),
         )
 

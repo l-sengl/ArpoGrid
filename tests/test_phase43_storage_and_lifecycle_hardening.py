@@ -899,7 +899,7 @@ def test_gui_generation_guard_and_fetcher_drain_on_close(
 
         fetch_entered = threading.Event()
         fetch_finished = threading.Event()
-        orig_fetch = win.engine.fetch_page_with_formulas
+        orig_fetch = win.engine.fetch_page
         order: list[str] = []
 
         def _slow_fetch(*args: Any, **kwargs: Any) -> Any:
@@ -916,7 +916,7 @@ def test_gui_generation_guard_and_fetcher_drain_on_close(
             order.append("engine_close")
             orig_close(*args, **kwargs)
 
-        monkeypatch.setattr(win.engine, "fetch_page_with_formulas", _slow_fetch)
+        monkeypatch.setattr(win.engine, "fetch_page", _slow_fetch)
         monkeypatch.setattr(win.engine, "close", _tracked_close)
 
         win._model._fetcher._debounce_ms = 0  # noqa: SLF001

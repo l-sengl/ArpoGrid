@@ -35,6 +35,9 @@ from csv_editor.engine._calc_compiler import (
 from csv_editor.engine._calc_compiler import (
     FormulaCompiler as _BaseFormulaCompiler,
 )
+from csv_editor.engine._calc_compiler import (
+    validate_column_formula_row_semantics as validate_column_formula_row_semantics,
+)
 from csv_editor.engine._expression_ops import (
     SAFE_DATETIME_NAMESPACE as SAFE_DATETIME_NAMESPACE,
 )
@@ -66,6 +69,9 @@ from csv_editor.engine._expression_ops import (
     apply_expression_column_op as _apply_expression_column_impl,
 )
 from csv_editor.engine._expression_ops import (
+    preview_expression_detailed_op as _preview_expression_detailed_impl,
+)
+from csv_editor.engine._expression_ops import (
     preview_expression_op as _preview_expression_impl,
 )
 from csv_editor.engine._formula_agg import (
@@ -79,7 +85,6 @@ from csv_editor.engine._formula_agg import (
 from csv_editor.engine._formula_dates import eval_date_func_scalar
 from csv_editor.engine.calc_parser import (
     CALC_ERROR_CODES,
-    ERR_CIRC,
     ERR_DIV0,
     ERR_NA,
     ERR_NAME,
@@ -99,6 +104,7 @@ from csv_editor.engine.calc_parser import (
     StringNode,
     UnaryOpNode,
     UnknownNameNode,
+    error_detail_for_code,
     is_calc_error_value,
     parse_calc_formula,
 )
@@ -121,7 +127,9 @@ from csv_editor.engine.types import (
     BATCH_SIZE,
     CancelToken,
     ColumnRef,
+    ExpressionErrorPolicy,
     ExpressionMode,
+    ExpressionRunStats,
     ProgressCallback,
     TableSnapshot,
     noop_progress,
@@ -271,22 +279,7 @@ class RangeRef:
     end_row: int | None
 
 
-def _error_detail_for_code(code: str) -> str:
-    if code == ERR_DIV0:
-        return t("engine.formulas.err_div_zero")
-    if code == ERR_REF:
-        return t("engine.formulas.err_invalid_ref")
-    if code == ERR_NAME:
-        return t("engine.formulas.err_unknown_name", name="?")
-    if code == ERR_NUM:
-        return t("engine.formulas.err_invalid_num")
-    if code == ERR_VALUE:
-        return t("engine.formulas.err_invalid_value")
-    if code == ERR_NA:
-        return t("engine.formulas.err_na")
-    if code == ERR_CIRC:
-        return t("engine.formulas.err_circular_ref")
-    return t("engine.formulas.err_empty_expr")
+_error_detail_for_code = error_detail_for_code
 
 
 def _check_error(val: Any) -> None:
@@ -421,7 +414,46 @@ def _calc_trim(text: str) -> str:
 _normalize_scalar = normalize_scalar
 
 
-def _compare_calc_values(op: str, left_val: Any, right_val: Any) -> bool:
+_EXPLICIT_STR_FUNCS: frozenset[str] = frozenset(
+    {
+        "LEFT",
+        "RIGHT",
+        "MID",
+        "TRIM",
+        "UPPER",
+        "LOWER",
+        "CONCAT",
+        "REPLACE",
+        "SUBSTITUTE",
+        "TEXTJOIN",
+        "DATE",
+        "TODAY",
+        "NOW",
+    }
+)
+
+
+def _is_explicit_str_node(node: CalcNode) -> bool:
+    """Return True for AST nodes guaranteed to produce explicit text (matching compiler `str`)."""
+    if isinstance(node, StringNode):
+        return True
+    if isinstance(node, BinOpNode) and node.op == "&":
+        return True
+    if isinstance(node, FuncCallNode):
+        canon = _FUNC_ALIASES.get(node.name.upper())
+        if canon in _EXPLICIT_STR_FUNCS:
+            return True
+    return False
+
+
+def _compare_calc_values(
+    op: str,
+    left_val: Any,
+    right_val: Any,
+    *,
+    left_is_str: bool = False,
+    right_is_str: bool = False,
+) -> bool:
     """LibreOffice Calc comparison semantics shared with `FormulaCompiler`."""
     _check_error(left_val)
     _check_error(right_val)
@@ -429,6 +461,27 @@ def _compare_calc_values(op: str, left_val: Any, right_val: Any) -> bool:
     if isinstance(left_val, bool) and isinstance(right_val, bool):
         a: Any = left_val
         b: Any = right_val
+    elif left_is_str and right_is_str:
+        a, b = _to_text(left_val), _to_text(right_val)
+    elif (
+        left_is_str
+        and isinstance(right_val, (int, float))
+        and not isinstance(right_val, bool)
+    ) or (
+        right_is_str
+        and isinstance(left_val, (int, float))
+        and not isinstance(left_val, bool)
+    ):
+        # Calc/Excel: explicit text values and numbers are never equal; ordering is number < text.
+        if op == "=":
+            return False
+        if op == "<>":
+            return True
+        if op in ("<", "<="):
+            return not left_is_str
+        if op in (">", ">="):
+            return left_is_str
+        raise CalcError(ERR_VALUE, t("engine.formulas.err_invalid_value"))
     else:
         l_blank = left_val is None or (isinstance(left_val, str) and left_val == "")
         r_blank = right_val is None or (isinstance(right_val, str) and right_val == "")
@@ -861,7 +914,13 @@ def diagnose_calc_formula(
             if node.op == "&":
                 return _to_text(left) + _to_text(right)
             if node.op in ("=", "<>", "<", "<=", ">", ">="):
-                return _compare_calc_values(node.op, left, right)
+                return _compare_calc_values(
+                    node.op,
+                    left,
+                    right,
+                    left_is_str=_is_explicit_str_node(node.left),
+                    right_is_str=_is_explicit_str_node(node.right),
+                )
             lnum = _to_number(left)
             rnum = _to_number(right)
             if node.op == "+":
@@ -1009,6 +1068,12 @@ def diagnose_calc_formula(
                 if isinstance(arg, OmittedArgNode):
                     raw_args.append(None)
                     is_literal_arg.append(False)
+                elif canon == "COUNTA":
+                    try:
+                        raw_args.append(_eval(arg))
+                    except CalcError as exc:
+                        raw_args.append(exc.code)
+                    is_literal_arg.append(isinstance(arg, (StringNode, NumberNode, BoolNode)))
                 else:
                     raw_args.append(_eval(arg))
                     is_literal_arg.append(isinstance(arg, (StringNode, NumberNode, BoolNode)))
@@ -1497,6 +1562,7 @@ def preview_expression_op(
     temp_store: TempStore,
     *,
     cancel: CancelToken | None = None,
+    error_policy: ExpressionErrorPolicy = "null",
 ) -> list[tuple[Any, Any]]:
     """Evaluate `expr_text` on the first `sample_rows` visible rows -> `[(before, after), ...]`."""
     return _preview_expression_impl(
@@ -1508,6 +1574,36 @@ def preview_expression_op(
         overlay,
         temp_store,
         cancel=cancel,
+        error_policy=error_policy,
+        compiler_cls=FormulaCompiler,
+        validate_syntax_fn=validate_calc_formula_syntax,
+        evaluate_calc_fn=evaluate_calc_formula,
+    )
+
+
+def preview_expression_detailed_op(
+    snapshot: TableSnapshot,
+    expr_text: str,
+    mode: ExpressionMode,
+    source_col_id: str | None,
+    sample_rows: int,
+    overlay: EditOverlay,
+    temp_store: TempStore,
+    *,
+    cancel: CancelToken | None = None,
+    error_policy: ExpressionErrorPolicy = "null",
+) -> Any:
+    """Evaluate first `sample_rows` visible rows with referenced input columns & row errors."""
+    return _preview_expression_detailed_impl(
+        snapshot,
+        expr_text,
+        mode,
+        source_col_id,
+        sample_rows,
+        overlay,
+        temp_store,
+        cancel=cancel,
+        error_policy=error_policy,
         compiler_cls=FormulaCompiler,
         validate_syntax_fn=validate_calc_formula_syntax,
         evaluate_calc_fn=evaluate_calc_formula,
@@ -1525,6 +1621,9 @@ def apply_expression_column_op(
     temp_store: TempStore,
     cancel: CancelToken | None = None,
     progress: ProgressCallback = noop_progress,
+    *,
+    error_policy: ExpressionErrorPolicy = "null",
+    stats_out: list[ExpressionRunStats] | None = None,
 ) -> tuple[tuple[ColumnRef, ...], EditOverlay]:
     """Compute a new or overwritten column in 65k-row batches into a new sidecar Arrow file."""
     return _apply_expression_column_impl(
@@ -1538,6 +1637,8 @@ def apply_expression_column_op(
         temp_store,
         cancel=cancel,
         progress=progress,
+        error_policy=error_policy,
+        stats_out=stats_out,
         compiler_cls=FormulaCompiler,
         evaluate_calc_fn=evaluate_calc_formula,
         read_single_cell_fn=read_single_cell,

@@ -19,7 +19,6 @@ import numpy as np
 from csv_editor.engine import _cell_shift
 from csv_editor.engine._arrow_utils import (
     active_row_ids_path,
-    drop_formulas_for_edits,
     insert_into_row_ids,
     insert_into_view_row_ids_with_base_idx,
     is_filtered_unsorted,
@@ -35,11 +34,6 @@ from csv_editor.engine._autofill import (
     fill_selection_on_snapshot,
 )
 from csv_editor.engine._columns import materialize_extra_columns
-from csv_editor.engine._formula_recalc import (
-    RecalcResult,
-    has_active_formulas,
-    recalculate_dependent_formulas,
-)
 from csv_editor.engine.exporter import (
     read_row_ids_and_base_indices_slice,
     read_row_ids_slice,
@@ -74,57 +68,25 @@ csv.field_size_limit(min(sys.maxsize, 2_147_483_647))
 # ---------------------------------------------------------------------------
 
 
-def _collect_cell_and_formula_updates(
+def _collect_cell_updates(
     items: Iterable[tuple[int, int, str, pl.DataType, int, Any]],
-    cur_formulas: dict[str, dict[int, str]],
     *,
-    formula_errors_out: dict[str, dict[int, str | None]] | None = None,
     cancel: CancelToken | None = None,
-) -> tuple[
-    dict[str, dict[int, Any]],
-    dict[str, dict[int, str]] | None,
-    list[tuple[int, int]],
-]:
-    """Split resolved cell updates into overlay edits, COW formula map, and visual coords."""
+) -> dict[str, dict[int, Any]]:
+    """Collect coerced cell updates into a `{col_id: {pid: value}}` dict."""
     edits_by_col: dict[str, dict[int, Any]] = {}
-    new_formulas: dict[str, dict[int, str]] | None = None
-    changed_coords: list[tuple[int, int]] = []
 
-    for vrow, col_idx, col_id, col_dtype, pid, raw_val in items:
+    for _vrow, _col_idx, col_id, col_dtype, pid, raw_val in items:
         if cancel is not None:
             cancel.raise_if_cancelled()
-        changed_coords.append((col_idx, vrow))
-        if isinstance(raw_val, str) and raw_val.startswith("="):
-            if new_formulas is None:
-                new_formulas = {k: dict(v) for k, v in cur_formulas.items()}
-            new_formulas.setdefault(col_id, {})[pid] = raw_val
-            continue
-
         val = coerce_value_for_column_dtype(raw_val, col_dtype)
-        if col_id in cur_formulas and pid in cur_formulas[col_id]:
-            if new_formulas is None:
-                new_formulas = {k: dict(v) for k, v in cur_formulas.items()}
-            fmap = new_formulas.get(col_id)
-            if fmap is not None:
-                fmap.pop(pid, None)
-                if not fmap:
-                    new_formulas.pop(col_id, None)
-        elif new_formulas is not None:
-            fmap = new_formulas.get(col_id)
-            if fmap is not None:
-                fmap.pop(pid, None)
-                if not fmap:
-                    new_formulas.pop(col_id, None)
-        if formula_errors_out is not None:
-            formula_errors_out.setdefault(col_id, {})[pid] = None
-
         col_map = edits_by_col.get(col_id)
         if col_map is None:
             edits_by_col[col_id] = {pid: val}
         else:
             col_map[pid] = val
 
-    return edits_by_col, new_formulas, changed_coords
+    return edits_by_col
 
 
 def _materialize_expanded_snapshot(
@@ -169,21 +131,17 @@ def _run_materialized_fill(
     needed_cols: int,
     extra_rows: int,
     cur_overlay: EditOverlay,
-    cur_formulas: dict[str, dict[int, str]],
     temp_store: TempStore,
     reserve_inserted_row_ids: Callable[[int], np.ndarray],
     fill_fn: Callable[
         [TableSnapshot],
-        tuple[tuple[ColumnRef, ...], EditOverlay, dict[str, dict[int, str]]] | None,
+        tuple[tuple[ColumnRef, ...], EditOverlay] | None,
     ],
     *,
     cancel: CancelToken | None = None,
     progress: ProgressCallback = noop_progress,
     return_none_if_empty: bool = True,
-) -> (
-    tuple[TableSnapshot, EditOverlay | None, dict[str, dict[int, str]], list[RecipeStep], bool]
-    | None
-):
+) -> tuple[TableSnapshot, EditOverlay | None, list[RecipeStep], bool] | None:
     """Materialize phantom workspace, run `fill_fn`, and clean up created row-ID files on error."""
     progress(0, t("engine.csv_engine.filling_selection"))
     expanded_snap, col_steps, created_row_paths, _appended_pids = _materialize_expanded_snapshot(
@@ -204,9 +162,8 @@ def _run_materialized_fill(
                 return None
             final_cols = expanded_snap.columns
             new_overlay = cur_overlay
-            new_formulas = cur_formulas
         else:
-            final_cols, new_overlay, new_formulas = fill_res
+            final_cols, new_overlay = fill_res
     except BaseException:
         for p in created_row_paths:
             temp_store.remove_file(p)
@@ -217,7 +174,7 @@ def _run_materialized_fill(
         description=t("engine.csv_engine.fill_selection"),
         columns=final_cols,
     )
-    return new_snap_template, new_overlay, new_formulas, col_steps, True
+    return new_snap_template, new_overlay, col_steps, True
 
 
 # ---------------------------------------------------------------------------
@@ -229,14 +186,10 @@ def set_cells_op(
     snapshot: TableSnapshot,
     edits: list[tuple[int, str, Any]],
     cur_overlay: EditOverlay,
-    cur_formulas: dict[str, dict[int, str]],
     temp_store: TempStore,
     description: str = "Zellen bearbeiten",
-    *,
-    formula_errors_out: dict[str, dict[int, str | None]] | None = None,
-    recalc_out: list[RecalcResult] | None = None,
-) -> tuple[tuple[ColumnRef, ...], EditOverlay, dict[str, dict[int, str]], str] | None:
-    """Apply cell edits given as `(visual_row, col_id, value_or_formula)` tuples."""
+) -> tuple[tuple[ColumnRef, ...], EditOverlay, str] | None:
+    """Apply cell edits given as `(visual_row, col_id, value)` tuples."""
     if not edits:
         return None
 
@@ -258,29 +211,8 @@ def set_cells_op(
         (vrow, col_idx_map[col_id], col_id, col_dtype_map[col_id], pid, raw_val)
         for (vrow, col_id, raw_val), pid in zip(edits, phys_ids, strict=True)
     )
-    edits_by_col, new_formulas, changed_coords = _collect_cell_and_formula_updates(
-        resolved_items,
-        cur_formulas,
-        formula_errors_out=formula_errors_out,
-    )
-
-    effective_formulas = new_formulas if new_formulas is not None else cur_formulas
+    edits_by_col = _collect_cell_updates(resolved_items)
     new_overlay = cur_overlay.with_edits(edits_by_col) if edits_by_col else cur_overlay
-
-    # Zero-overhead O(1) guard: skip dependency graph entirely when no cell formulas exist
-    if has_active_formulas(effective_formulas):
-        recalc = recalculate_dependent_formulas(
-            snapshot=snapshot,
-            overlay=new_overlay,
-            cur_formulas=effective_formulas,
-            temp_store=temp_store,
-            changed_cells=changed_coords,
-            include_changed_formulas=True,
-            formula_errors_out=formula_errors_out,
-        )
-        new_overlay = recalc.overlay
-        if recalc_out is not None:
-            recalc_out.append(recalc)
 
     new_cols, new_overlay = promote_oversized_columns(
         columns=snapshot.columns,
@@ -293,19 +225,13 @@ def set_cells_op(
     effective_desc = (
         t("engine.csv_engine.edit_cells") if description == "Zellen bearbeiten" else description
     )
-    return (
-        new_cols,
-        new_overlay,
-        effective_formulas,
-        effective_desc,
-    )
+    return new_cols, new_overlay, effective_desc
 
 
 def materialize_and_set_cells_op(
     snapshot: TableSnapshot,
     edits: Sequence[tuple[int, int, Any]],
     cur_overlay: EditOverlay,
-    cur_formulas: dict[str, dict[int, str]],
     temp_store: TempStore,
     reserve_inserted_row_ids: Callable[[int], np.ndarray],
     *,
@@ -314,12 +240,7 @@ def materialize_and_set_cells_op(
     description: str = "Zellen bearbeiten",
     cancel: CancelToken | None = None,
     progress: ProgressCallback = noop_progress,
-    formula_errors_out: dict[str, dict[int, str | None]] | None = None,
-    recalc_out: list[RecalcResult] | None = None,
-) -> (
-    tuple[TableSnapshot, EditOverlay | None, dict[str, dict[int, str]], list[RecipeStep], bool]
-    | None
-):
+) -> tuple[TableSnapshot, EditOverlay | None, list[RecipeStep], bool] | None:
     """Atomically materialize phantom columns/rows and write `(row, col_idx, value)` edits."""
     if cancel is not None:
         cancel.raise_if_cancelled()
@@ -378,31 +299,8 @@ def materialize_and_set_cells_op(
                 col_ref = cols[col_idx]
                 yield vrow, col_idx, col_ref.col_id, col_ref.dtype, pid, raw_val
 
-        edits_by_col, new_formulas, changed_coords = _collect_cell_and_formula_updates(
-            _iter_resolved(),
-            cur_formulas,
-            formula_errors_out=formula_errors_out,
-            cancel=cancel,
-        )
-
-        effective_formulas = new_formulas if new_formulas is not None else cur_formulas
+        edits_by_col = _collect_cell_updates(_iter_resolved(), cancel=cancel)
         new_overlay = cur_overlay.with_edits(edits_by_col) if edits_by_col else cur_overlay
-        recalc_res: RecalcResult | None = None
-        if changed_coords and has_active_formulas(effective_formulas):
-            recalc_res = recalculate_dependent_formulas(
-                snapshot=expanded_snap,
-                overlay=new_overlay,
-                cur_formulas=effective_formulas,
-                temp_store=temp_store,
-                changed_cells=changed_coords,
-                include_changed_formulas=True,
-                formula_errors_out=formula_errors_out,
-                cancel=cancel,
-                progress=progress,
-            )
-            new_overlay = recalc_res.overlay
-            if recalc_out is not None:
-                recalc_out.append(recalc_res)
 
         pre_promo_paths = {c.ipc_path for c in cols if c.ipc_path is not None}
         final_cols, new_overlay = promote_oversized_columns(
@@ -422,11 +320,7 @@ def materialize_and_set_cells_op(
             t("engine.csv_engine.edit_cells") if description == "Zellen bearbeiten" else description
         )
         progress(100, t("engine.csv_engine.cells_updated"))
-        needs_new_overlay_ver = bool(
-            edits_by_col
-            or new_formulas is not None
-            or (recalc_res is not None and recalc_res.recalculated_count > 0)
-        )
+        needs_new_overlay_ver = bool(edits_by_col)
         new_snap_template = replace(
             expanded_snap,
             description=effective_desc,
@@ -435,7 +329,6 @@ def materialize_and_set_cells_op(
         return (
             new_snap_template,
             new_overlay if needs_new_overlay_ver else None,
-            effective_formulas,
             col_steps,
             needs_new_overlay_ver,
         )
@@ -451,18 +344,11 @@ def materialize_and_fill_selection_op(
     col_indices: Sequence[int],
     value_or_formula: str,
     cur_overlay: EditOverlay,
-    cur_formulas: dict[str, dict[int, str]],
     temp_store: TempStore,
     reserve_inserted_row_ids: Callable[[int], np.ndarray],
     cancel: CancelToken | None = None,
     progress: ProgressCallback = noop_progress,
-    *,
-    formula_errors_out: dict[str, dict[int, str | None]] | None = None,
-    recalc_out: list[RecalcResult] | None = None,
-) -> (
-    tuple[TableSnapshot, EditOverlay | None, dict[str, dict[int, str]], list[RecipeStep], bool]
-    | None
-):
+) -> tuple[TableSnapshot, EditOverlay | None, list[RecipeStep], bool] | None:
     """Atomically materialize phantom columns/rows and fill a rectangular selection."""
     unique_col_indices = sorted({c for c in col_indices if c >= 0})
     if not unique_col_indices:
@@ -490,22 +376,19 @@ def materialize_and_fill_selection_op(
             col_ids=real_col_ids,
             value_or_formula="",
             cur_overlay=cur_overlay,
-            cur_formulas=cur_formulas,
             temp_store=temp_store,
             cancel=cancel,
             progress=progress,
-            formula_errors_out=formula_errors_out,
-            recalc_out=recalc_out,
         )
         if fill_res is None:
             return None
-        final_cols, new_overlay, new_formulas = fill_res
+        final_cols, new_overlay = fill_res
         new_snap_template = replace(
             snapshot,
             description=t("engine.csv_engine.fill_selection"),
             columns=final_cols,
         )
-        return new_snap_template, new_overlay, new_formulas, [], True
+        return new_snap_template, new_overlay, [], True
 
     needed_cols = max(len(snapshot.columns), unique_col_indices[-1] + 1)
     needed_rows = max(snapshot.visible_rows, raw_stop)
@@ -520,28 +403,23 @@ def materialize_and_fill_selection_op(
             col_ids=col_ids,
             value_or_formula=value_or_formula,
             cur_overlay=cur_overlay,
-            cur_formulas=cur_formulas,
             temp_store=temp_store,
             cancel=cancel,
             progress=progress,
-            formula_errors_out=formula_errors_out,
-            recalc_out=recalc_out,
         )
         if fill_res is None:
             return None
-        final_cols, new_overlay, new_formulas = fill_res
+        final_cols, new_overlay = fill_res
         new_snap_template = replace(
             snapshot,
             description=t("engine.csv_engine.fill_selection"),
             columns=final_cols,
         )
-        return new_snap_template, new_overlay, new_formulas, [], True
+        return new_snap_template, new_overlay, [], True
 
     # Fast atomic path via materialize_and_set_cells_op for moderate cell counts
     row_count = len(range(raw_start, raw_stop, raw_step))
-    if row_count * len(unique_col_indices) <= 50_000 and not (
-        isinstance(value_or_formula, str) and value_or_formula.startswith("=")
-    ):
+    if row_count * len(unique_col_indices) <= 50_000:
         edits = [
             (r, c, value_or_formula)
             for r in range(raw_start, raw_stop, raw_step)
@@ -551,7 +429,6 @@ def materialize_and_fill_selection_op(
             snapshot=snapshot,
             edits=edits,
             cur_overlay=cur_overlay,
-            cur_formulas=cur_formulas,
             temp_store=temp_store,
             reserve_inserted_row_ids=reserve_inserted_row_ids,
             target_min_rows=needed_rows,
@@ -559,17 +436,14 @@ def materialize_and_fill_selection_op(
             description=t("engine.csv_engine.fill_selection"),
             cancel=cancel,
             progress=progress,
-            formula_errors_out=formula_errors_out,
-            recalc_out=recalc_out,
         )
 
-    # Large / formula rectangular fill extending into phantom cols/rows in 1 Undo step
+    # Large rectangular fill extending into phantom cols/rows in 1 Undo step
     return _run_materialized_fill(
         snapshot,
         needed_cols,
         extra_rows,
         cur_overlay,
-        cur_formulas,
         temp_store,
         reserve_inserted_row_ids,
         lambda expanded_snap: fill_selection_on_snapshot(
@@ -578,12 +452,9 @@ def materialize_and_fill_selection_op(
             col_ids=[expanded_snap.columns[c].col_id for c in unique_col_indices],
             value_or_formula=value_or_formula,
             cur_overlay=cur_overlay,
-            cur_formulas=cur_formulas,
             temp_store=temp_store,
             cancel=cancel,
             progress=progress,
-            formula_errors_out=formula_errors_out,
-            recalc_out=recalc_out,
         ),
         cancel=cancel,
         progress=progress,
@@ -596,18 +467,11 @@ def materialize_and_fill_selection_blocks_op(
     blocks: Sequence[tuple[slice, Sequence[int]]],
     value_or_formula: str,
     cur_overlay: EditOverlay,
-    cur_formulas: dict[str, dict[int, str]],
     temp_store: TempStore,
     reserve_inserted_row_ids: Callable[[int], np.ndarray],
     cancel: CancelToken | None = None,
     progress: ProgressCallback = noop_progress,
-    *,
-    formula_errors_out: dict[str, dict[int, str | None]] | None = None,
-    recalc_out: list[RecalcResult] | None = None,
-) -> (
-    tuple[TableSnapshot, EditOverlay | None, dict[str, dict[int, str]], list[RecipeStep], bool]
-    | None
-):
+) -> tuple[TableSnapshot, EditOverlay | None, list[RecipeStep], bool] | None:
     """Atomically materialize phantom cells (if non-empty) and stream-fill disjoint blocks."""
     norm_blocks: list[tuple[int, int, int, list[int]]] = []
     for row_slice, col_indices in blocks:
@@ -638,22 +502,19 @@ def materialize_and_fill_selection_blocks_op(
             blocks=real_blocks,
             value_or_formula="",
             cur_overlay=cur_overlay,
-            cur_formulas=cur_formulas,
             temp_store=temp_store,
             cancel=cancel,
             progress=progress,
-            formula_errors_out=formula_errors_out,
-            recalc_out=recalc_out,
         )
         if fill_res is None:
             return None
-        final_cols, new_overlay, new_formulas = fill_res
+        final_cols, new_overlay = fill_res
         tpl = replace(
             snapshot,
             description=t("engine.csv_engine.fill_selection"),
             columns=final_cols,
         )
-        return tpl, new_overlay, new_formulas, [], True
+        return tpl, new_overlay, [], True
 
     needed_cols = max(len(snapshot.columns), max(u_cols[-1] for _, _, _, u_cols in norm_blocks) + 1)
     needed_rows = max(snapshot.visible_rows, max(re_ for _, re_, _, _ in norm_blocks))
@@ -670,29 +531,25 @@ def materialize_and_fill_selection_blocks_op(
             blocks=real_blocks,
             value_or_formula=value_or_formula,
             cur_overlay=cur_overlay,
-            cur_formulas=cur_formulas,
             temp_store=temp_store,
             cancel=cancel,
             progress=progress,
-            formula_errors_out=formula_errors_out,
-            recalc_out=recalc_out,
         )
         if fill_res is None:
             return None
-        final_cols, new_overlay, new_formulas = fill_res
+        final_cols, new_overlay = fill_res
         tpl = replace(
             snapshot,
             description=t("engine.csv_engine.fill_selection"),
             columns=final_cols,
         )
-        return tpl, new_overlay, new_formulas, [], True
+        return tpl, new_overlay, [], True
 
     return _run_materialized_fill(
         snapshot,
         needed_cols,
         extra_rows,
         cur_overlay,
-        cur_formulas,
         temp_store,
         reserve_inserted_row_ids,
         lambda expanded_snap: fill_selection_blocks_on_snapshot(
@@ -703,12 +560,9 @@ def materialize_and_fill_selection_blocks_op(
             ],
             value_or_formula=value_or_formula,
             cur_overlay=cur_overlay,
-            cur_formulas=cur_formulas,
             temp_store=temp_store,
             cancel=cancel,
             progress=progress,
-            formula_errors_out=formula_errors_out,
-            recalc_out=recalc_out,
         ),
         cancel=cancel,
         progress=progress,
@@ -727,7 +581,6 @@ def paste_tsv_block_op(
     start_col_idx: int,
     tsv_text: str,
     cur_overlay: EditOverlay,
-    cur_formulas: dict[str, dict[int, str]],
     temp_store: TempStore,
     reserve_inserted_row_ids: Callable[[int], np.ndarray],
     cancel: CancelToken | None = None,
@@ -735,9 +588,7 @@ def paste_tsv_block_op(
     *,
     target_col_indices: Sequence[int] | None = None,
     header_renames: Mapping[int, str] | None = None,
-    formula_errors_out: dict[str, dict[int, str | None]] | None = None,
-    recalc_out: list[RecalcResult] | None = None,
-) -> tuple[TableSnapshot, EditOverlay, dict[str, dict[int, str]], list[RecipeStep]] | None:
+) -> tuple[TableSnapshot, EditOverlay, list[RecipeStep]] | None:
     """Parse RFC-4180 TSV clipboard data (Calc/Excel compatible) and write into the grid."""
     if not tsv_text:
         return None
@@ -873,37 +724,7 @@ def paste_tsv_block_op(
                 else:
                     col_dict[pid] = coerced_v
 
-        cleaned_formulas = drop_formulas_for_edits(cur_formulas, edits_by_col)
-        effective_formulas = cleaned_formulas if cleaned_formulas is not None else cur_formulas
         new_overlay = cur_overlay.with_edits(edits_by_col)
-
-        if has_active_formulas(effective_formulas) and total_paste_rows > 0:
-            paste_snap = replace(
-                snapshot,
-                columns=tuple(cols),
-                base_row_ids_path=new_base_path,
-                total_rows=new_total_rows,
-                view_row_ids_path=new_view_path,
-                visible_rows=new_visible_rows,
-            )
-            touched_cols = sorted({c for c in mapped_cols[:max_width] if 0 <= c < num_cols})
-            changed_ranges = [
-                (c, start_r, start_r + total_paste_rows - 1) for c in touched_cols
-            ]
-            recalc = recalculate_dependent_formulas(
-                snapshot=paste_snap,
-                overlay=new_overlay,
-                cur_formulas=effective_formulas,
-                temp_store=temp_store,
-                changed_ranges=changed_ranges,
-                include_changed_formulas=False,
-                formula_errors_out=formula_errors_out,
-                cancel=cancel,
-                progress=progress,
-            )
-            new_overlay = recalc.overlay
-            if recalc_out is not None:
-                recalc_out.append(recalc)
 
         pre_promo_paths = {c.ipc_path for c in cols if c.ipc_path is not None}
         new_cols, new_overlay = promote_oversized_columns(
@@ -932,7 +753,6 @@ def paste_tsv_block_op(
         return (
             new_snap_template,
             new_overlay,
-            effective_formulas,
             col_steps,
         )
     except BaseException:
@@ -1305,19 +1125,17 @@ def delete_visual_rows_op(
 def delete_cells_shift_op(
     snapshot: TableSnapshot,
     cur_overlay: EditOverlay,
-    cur_formulas: dict[str, dict[int, str]],
     row_slice: slice,
     col_ids: Sequence[str],
     direction: Literal["up", "down", "left", "right"],
     temp_store: TempStore,
     cancel: CancelToken | None = None,
     progress: ProgressCallback = noop_progress,
-) -> tuple[tuple[ColumnRef, ...], EditOverlay, dict[str, dict[int, str]], str] | None:
+) -> tuple[tuple[ColumnRef, ...], EditOverlay, str] | None:
     """Delete cells in `(row_slice, col_ids)` and shift neighboring cells in `direction`."""
     return _cell_shift.delete_cells_shift_op(
         snapshot=snapshot,
         cur_overlay=cur_overlay,
-        cur_formulas=cur_formulas,
         row_slice=row_slice,
         col_ids=col_ids,
         direction=direction,

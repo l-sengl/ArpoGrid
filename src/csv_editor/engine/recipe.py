@@ -32,6 +32,7 @@ from csv_editor.engine.types import (
     DateConversionConfig,
     DateOrderMode,
     DecimalSeparatorMode,
+    ExpressionErrorPolicy,
     ExpressionMode,
     FilterCondition,
     FilterOperator,
@@ -93,6 +94,7 @@ VALID_COLUMN_TARGET_TYPES: frozenset[str] = frozenset(get_args(ColumnTargetType)
 VALID_DECIMAL_SEPARATORS: frozenset[str] = frozenset(get_args(DecimalSeparatorMode))
 VALID_UNPARSABLE_POLICIES: frozenset[str] = frozenset(get_args(UnparsableNumberPolicy))
 VALID_EXPRESSION_MODES: frozenset[str] = frozenset((*get_args(ExpressionMode), "formula"))
+VALID_EXPRESSION_ERROR_POLICIES: frozenset[str] = frozenset(get_args(ExpressionErrorPolicy))
 VALID_SPLIT_QUOTE_CHARS: frozenset[str] = frozenset(("", '"', "'"))
 
 
@@ -1099,6 +1101,12 @@ def _validate_recipe_step(step: RecipeStep, idx: int) -> None:
             _strict_opt_str(p["overwrite_col"], f"{prefix}.params.overwrite_col")
         if "only_visible" in p:
             _strict_bool(p["only_visible"], f"{prefix}.params.only_visible")
+        if "error_policy" in p:
+            _strict_choice(
+                p["error_policy"],
+                VALID_EXPRESSION_ERROR_POLICIES,
+                f"{prefix}.params.error_policy",
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1589,27 +1597,80 @@ class RecipeRunner:
                     snap.visible_rows,
                 )
             )
-            src_formulas = p.get("source_formulas") or {}
-            if src_formulas and s_start < snap.visible_rows:
-                seed_edits = [
-                    (s_start, _resolve_col_id(cols, cname), str(f_str))
-                    for cname, f_str in src_formulas.items()
-                    if f_str
-                ]
-                if seed_edits:
-                    engine.set_cells(seed_edits)
-            engine.auto_fill(
-                source_rows=slice(s_start, s_stop, s_step),
-                target_rows=slice(t_start, t_stop, t_step),
-                col_ids=col_ids,
-                cancel=cancel,
-                progress=progress,
-                copy_only=_strict_bool(p.get("copy_only", False), "params.copy_only"),
-            )
+            raw_src_formulas = p.get("source_formulas") or {}
+            active_src_formulas: dict[str, str] = {}
+            has_multi_formula_pattern = False
+            for cname, raw_f in raw_src_formulas.items():
+                if not raw_f:
+                    continue
+                if isinstance(raw_f, str):
+                    active_src_formulas[str(cname)] = raw_f
+                elif isinstance(raw_f, list):
+                    non_empty = [str(item) for item in raw_f if item]
+                    if len(non_empty) == 1:
+                        active_src_formulas[str(cname)] = non_empty[0]
+                    elif len(non_empty) > 1:
+                        active_src_formulas[str(cname)] = non_empty[0]
+                        has_multi_formula_pattern = True
+            if active_src_formulas:
+                is_full_col_from_row0 = (
+                    not has_multi_formula_pattern
+                    and s_start == 0
+                    and s_stop == 1
+                    and s_step == 1
+                    and t_step == 1
+                    and t_start in (0, 1)
+                    and (fill_to_end or t_stop >= snap.visible_rows)
+                )
+                if not is_full_col_from_row0:
+                    raise ValueError(
+                        t(
+                            "engine.recipe.err_legacy_autofill_formula",
+                            cols=", ".join(active_src_formulas.keys()),
+                        )
+                    )
+                migrated_cids: set[str] = set()
+                for cname, f_str in active_src_formulas.items():
+                    cur_cols = engine.current_snapshot.columns
+                    target_cid = _resolve_col_id(cur_cols, cname)
+                    target_col = next(c for c in cur_cols if c.col_id == target_cid)
+                    engine.apply_expression_column(
+                        target_col_name=target_col.name,
+                        overwrite_col_id=target_cid,
+                        expr_text=f_str,
+                        mode="calc",
+                        only_visible=bool(engine.current_snapshot.active_filters),
+                        cancel=cancel,
+                        progress=progress,
+                    )
+                    migrated_cids.add(target_cid)
+                remaining_cids = [cid for cid in col_ids if cid not in migrated_cids]
+                if remaining_cids:
+                    engine.auto_fill(
+                        source_rows=slice(s_start, s_stop, s_step),
+                        target_rows=slice(t_start, t_stop, t_step),
+                        col_ids=remaining_cids,
+                        cancel=cancel,
+                        progress=progress,
+                        copy_only=_strict_bool(p.get("copy_only", False), "params.copy_only"),
+                    )
+            else:
+                engine.auto_fill(
+                    source_rows=slice(s_start, s_stop, s_step),
+                    target_rows=slice(t_start, t_stop, t_step),
+                    col_ids=col_ids,
+                    cancel=cancel,
+                    progress=progress,
+                    copy_only=_strict_bool(p.get("copy_only", False), "params.copy_only"),
+                )
 
         elif kind in ("formula_column", "expression_column"):
             raw_mode = p.get("mode", "calc")
             mode: ExpressionMode = "calc" if raw_mode == "formula" else raw_mode
+            raw_err_policy = p.get("error_policy", "null")
+            error_policy: ExpressionErrorPolicy = _strict_choice(
+                raw_err_policy, VALID_EXPRESSION_ERROR_POLICIES, "params.error_policy"
+            )  # type: ignore[assignment]
             target_col_name = str(p["target_col_name"])
             overwrite_name = p.get("overwrite_col")
             overwrite_cid = (
@@ -1623,6 +1684,7 @@ class RecipeRunner:
                 only_visible=_strict_bool(p.get("only_visible", False), "params.only_visible"),
                 cancel=cancel,
                 progress=progress,
+                error_policy=error_policy,
             )
 
         else:

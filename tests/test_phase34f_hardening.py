@@ -274,7 +274,7 @@ def test_page_fetch_failure_signals_active_generation_and_ignores_stale(
         model.page_fetch_failed.connect(lambda p, err: model_errors.append((p, err)))
 
         with patch.object(
-            engine, "fetch_page_with_formulas", side_effect=OSError("disk read failed")
+            engine, "fetch_page", side_effect=OSError("disk read failed")
         ):
             model.set_snapshot(snap)
             qtbot.waitUntil(lambda: len(model_errors) == 1, timeout=3000)

@@ -234,7 +234,7 @@ def test_combined_undo_redo_filter_sort_delete_overlay_nulls_and_mixed_types(
         c_id, c_cat, c_amt, c_lbl = (c.col_id for c in s0.columns)
         _record_checkpoint(engine)
 
-        # 1. Mixed-type overlay edits (string + None in numeric column) + Calc formula
+        # 1. Mixed-type overlay edits (string + None in numeric column) + literal '=' text
         engine.set_cells(
             [
                 (0, c_amt, "not_a_number"),
@@ -243,7 +243,7 @@ def test_combined_undo_redo_filter_sort_delete_overlay_nulls_and_mixed_types(
             ]
         )
         assert engine.fetch_page(0, 4, [c_amt, c_lbl])[c_amt][:3] == ["not_a_number", None, None]
-        assert engine.get_cell_formula(3, c_lbl) == "=A4*10"
+        assert engine.fetch_page(3, 1, [c_lbl])[c_lbl] == ["=A4*10"]
         _record_checkpoint(engine)
 
         # 2. Insert synthetic rows and edit them

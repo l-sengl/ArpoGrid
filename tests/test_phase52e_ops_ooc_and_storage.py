@@ -103,53 +103,6 @@ def _make_arrow_table_engine(
 # ---------------------------------------------------------------------------
 
 
-def test_multi_column_autofill_refreshes_compiler_and_sidecar_between_columns(
-    tmp_path: Path,
-) -> None:
-    """Multi-column formula fill refreshes col_map/FormulaCompiler after every column write."""
-    n = 10_050  # triggers streaming compiled sidecar (> 10_000)
-    with _make_arrow_table_engine(
-        tmp_path,
-        [
-            ("c0", "A", pa.int64(), list(range(1, n + 1))),
-            ("c1", "B", pa.int64(), [0] * n),
-            ("c2", "C", pa.int64(), [0] * n),
-        ],
-    ) as engine:
-        # Filling B and C with `=A1+1`: B gets `=A1+1`, C shifts to `=B1+1` and MUST read
-        # B's newly written sidecar values (not the old zeros!).
-        engine.fill_selection(slice(0, n), ["c1", "c2"], "=A1+1")
-        page = engine.fetch_page(0, 5)
-        assert page["c1"] == [2, 3, 4, 5, 6]
-        assert page["c2"] == [3, 4, 5, 6, 7]
-        tail = engine.fetch_page(n - 2, 2)
-        assert tail["c1"] == [n, n + 1]
-        assert tail["c2"] == [n + 1, n + 2]
-
-
-def test_fill_selection_drops_stale_formulas_above_10k_fallback(tmp_path: Path) -> None:
-    """Non-compiled formula fill over >10k rows drops stale formulas instead of leaving them."""
-    n = 10_005
-    with _make_arrow_table_engine(
-        tmp_path,
-        [
-            ("c0", "A", pa.int64(), list(range(1, n + 1))),
-            ("c1", "B", pa.int64(), [0] * n),
-        ],
-    ) as engine:
-        engine.set_cells([(0, "c1", "=A1*10")])
-        assert engine.get_cell_formula(0, "c1") == "=A1*10"
-        # Force non-compiled via monkeypatch on try_compile to exercise the >10k fallback branch.
-        orig_try_compile = _autofill.FormulaCompiler.try_compile
-        _autofill.FormulaCompiler.try_compile = lambda *a, **kw: None  # type: ignore[assignment]
-        try:
-            engine.fill_selection(slice(0, n), ["c1"], "=A1+5")
-        finally:
-            _autofill.FormulaCompiler.try_compile = orig_try_compile  # type: ignore[method-assign]
-        assert engine.get_cell_formula(0, "c1") is None
-        assert engine.fetch_page(0, 3)["c1"] == [6, 7, 8]
-
-
 def test_stream_fill_column_to_sidecar_guards_int64_over_53bit(tmp_path: Path) -> None:
     """stream_fill_column_to_sidecar promotes Int64->LargeString when |v|>2^53 + float fill."""
     big = (1 << 53) + 1  # 9007199254740993
@@ -176,10 +129,10 @@ def test_stream_fill_column_to_sidecar_guards_int64_over_53bit(tmp_path: Path) -
         assert vals[2] == "1.5"
 
 
-def test_fill_right_columns_src_in_dst_and_recalc(
+def test_fill_right_columns_src_in_dst(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """fill_right_columns refreshes src_col_ref when src in dst and triggers formula recalc."""
+    """fill_right_columns refreshes src_col_ref when src is inside dst_col_ids."""
     with _make_arrow_table_engine(
         tmp_path,
         [
@@ -188,9 +141,8 @@ def test_fill_right_columns_src_in_dst_and_recalc(
             ("c2", "C", pa.int64(), [0, 0, 0, 0]),
         ],
     ) as engine:
-        # Put a physical overlay edit on c0 and a dependent formula in c2 referencing c1 (=B1*2)
-        engine.set_cells([(0, "c0", 99), (0, "c2", "=B1*2"), (1, "c2", "=B2*2")])
-        assert engine.fetch_page(0, 2)["c2"] == [2, 4]
+        # Put a physical overlay edit on c0
+        engine.set_cells([(0, "c0", 99)])
 
         # Force streaming path in fill_right_columns_op AND pass src_col_id inside dst_col_ids
         monkeypatch.setattr(_autofill, "OVERLAY_PROMOTION_THRESHOLD", 1)
@@ -199,19 +151,17 @@ def test_fill_right_columns_src_in_dst_and_recalc(
         # c1 MUST see c0's edited value 99 (not stale pre-edit 10!)
         assert page["c0"][:2] == [99, 20]
         assert page["c1"][:2] == [99, 20]
-        # Dependent formulas in c2 MUST be recalculated automatically!
-        assert page["c2"][:2] == [198, 40]
 
 
 # ---------------------------------------------------------------------------
-# 2. Cell-Shift Formula Preservation & Slice Step Guard
+# 2. Cell-Shift Slice Step Guard & Streaming Paths
 # ---------------------------------------------------------------------------
 
 
-def test_delete_cells_shift_preserves_untouched_formulas_and_rejects_step(
+def test_delete_cells_shift_streaming_paths_and_rejects_step(
     tmp_path: Path,
 ) -> None:
-    """Streaming & filtered shift paths drop only shifted-cell formulas and reject step != 1."""
+    """Streaming & filtered shift paths work cleanly and reject step != 1."""
     with _make_arrow_table_engine(
         tmp_path,
         [
@@ -226,44 +176,32 @@ def test_delete_cells_shift_preserves_untouched_formulas_and_rejects_step(
         with pytest.raises(ValueError, match="step"):
             engine.delete_cells_shift(slice(4, 1, -1), ["c0"], "left")
 
-        # Set formulas on row 0 (untouched by shift-up at row 3..5) and row 4 (shifted)
-        engine.set_cells([(0, "c1", "=A1+1"), (4, "c1", "=A5+1"), (5, "c0", "=B6+1")])
         snap = engine.current_snapshot
         ov = engine._get_overlay_for(snap)
-        cur_f = engine._get_formulas_for(snap)
 
         # 1. Force vertical identity streaming path (threshold=1)
         res_v = _cell_shift.delete_cells_shift_op(
-            snap, ov, cur_f, slice(3, 5), ["c1"], "up",
+            snap, ov, slice(3, 5), ["c1"], "up",
             engine._temp_store, overlay_promotion_threshold=1,
         )
         assert res_v is not None
-        assert res_v[2].get("c1", {}).get(0) == "=A1+1"
-        assert 4 not in res_v[2].get("c1", {})
 
         # 2. Force horizontal streaming path (threshold=1): shift left at rows 3..5
         res_h = _cell_shift.delete_cells_shift_op(
-            snap, ov, cur_f, slice(3, 5), ["c0"], "left",
+            snap, ov, slice(3, 5), ["c0"], "left",
             engine._temp_store, overlay_promotion_threshold=1,
         )
         assert res_h is not None
-        # Row 0 in c1 and row 5 in c0 are OUTSIDE slice(3, 5) -> MUST keep their formulas!
-        assert res_h[2].get("c1", {}).get(0) == "=A1+1"
-        assert res_h[2].get("c0", {}).get(5) == "=B6+1"
-        assert 4 not in res_h[2].get("c1", {})
 
         # 3. Filtered streaming vertical path
         engine.apply_filters_and_sort([FilterCondition("c0", "gte", "20")], [])
         f_snap = engine.current_snapshot
         f_ov = engine._get_overlay_for(f_snap)
-        f_cur_f = engine._get_formulas_for(f_snap)
         res_fv = _cell_shift.delete_cells_shift_op(
-            f_snap, f_ov, f_cur_f, slice(2, 4), ["c1"], "up",
+            f_snap, f_ov, slice(2, 4), ["c1"], "up",
             engine._temp_store, overlay_promotion_threshold=1,
         )
         assert res_fv is not None
-        # Row 0 (filtered out!) MUST keep its formula!
-        assert res_fv[2].get("c1", {}).get(0) == "=A1+1"
 
 
 # ---------------------------------------------------------------------------
@@ -630,79 +568,6 @@ def test_split_text_to_columns_validation_and_name_collision(tmp_path: Path) -> 
 # ---------------------------------------------------------------------------
 # 7. Lifecycle, Locks, Storage & Polars Bootstrap
 # ---------------------------------------------------------------------------
-
-
-def test_formula_errors_isolated_across_doc_reset_and_undo(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Document reset during diagnose and filtered recalc never pollute unrelated/Undo caches."""
-    with _make_arrow_table_engine(
-        tmp_path,
-        [
-            ("c0", "A", pa.int64(), [0, 1]),
-            ("c1", "B", pa.int64(), [0, 0]),
-        ],
-    ) as engine:
-        engine.set_cells([(0, "c1", "=1/A1")])
-        snap1 = engine.current_snapshot
-        ver1 = snap1.overlay_version
-        # Capture formula error on snap1
-        err1 = engine.get_cell_formula_error(0, "c1")
-        assert err1 is not None
-
-        # Simulate a document reset happening mid-diagnose -> new doc's error cache stays clean
-        from csv_editor.engine import formulas as formulas_mod
-
-        orig_diag = formulas_mod.diagnose_calc_formula
-        called = False
-
-        def _resetting_diag(*args: Any, **kwargs: Any) -> tuple[Any, str | None]:
-            nonlocal called
-            res = orig_diag(*args, **kwargs)
-            if not called:
-                called = True
-                engine.new_document(["X"], initial_rows=1)
-            return res
-
-        # Clear cache on ver1 to force diagnose call
-        with engine._lock:
-            engine._formula_errors[ver1] = {}
-        monkeypatch.setattr(formulas_mod, "diagnose_calc_formula", _resetting_diag)
-        _lifecycle.resolve_cell_formula_error(
-            snap1,
-            engine._get_overlay_for(snap1),
-            engine._get_formulas_for(snap1),
-            engine._temp_store,
-            engine._lock,
-            engine._formulas,
-            engine._formula_errors,
-            0,
-            "c1",
-            get_doc_generation_locked=lambda: engine._doc_generation,
-            is_version_shared_locked=engine._is_version_shared_locked,
-        )
-        # New doc has overlay_version 0 in _formulas; it must NOT contain stale error for c1!
-        assert engine._formula_errors.get(0, {}).get("c1") is None
-
-    # Undo snapshot isolation when filtered recalc produces errors with final_cols is None
-    with _make_arrow_table_engine(
-        tmp_path / "undo_iso",
-        [
-            ("c0", "A", pa.int64(), [0, 2]),
-            ("c1", "B", pa.int64(), [0, 0]),
-        ],
-    ) as engine2:
-        engine2.set_cells([(0, "c1", "=1/A1")])
-        ver_before = engine2.current_snapshot.overlay_version
-        with engine2._lock:
-            engine2._formula_errors[ver_before] = {"c1": {0: "ORIGINAL_ERR"}}
-        # Apply filter -> pushes new snapshot sharing/not mutating Undo snapshot's error dict
-        engine2.apply_filters_and_sort([FilterCondition("c0", "equals", "0")], [])
-        # Run F9 recalculate_formulas (values unchanged -> final_cols is None)
-        engine2.recalculate_formulas()
-        # Undo back to pre-filter snapshot -> ORIGINAL_ERR must still be intact!
-        engine2.undo()
-        assert engine2._formula_errors[ver_before]["c1"][0] == "ORIGINAL_ERR"
 
 
 def test_gc_temp_store_does_not_hold_engine_lock_during_release_unreferenced(

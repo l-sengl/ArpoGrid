@@ -63,6 +63,25 @@ def is_calc_error_value(val: object) -> bool:
     return isinstance(val, str) and val in CALC_ERROR_CODES
 
 
+def error_detail_for_code(code: str) -> str:
+    """Return a localized human-readable error detail for a standard Calc error code."""
+    if code == ERR_DIV0:
+        return t("engine.formulas.err_div_zero")
+    if code == ERR_REF:
+        return t("engine.formulas.err_invalid_ref")
+    if code == ERR_NAME:
+        return t("engine.formulas.err_unknown_name", name="?")
+    if code == ERR_NUM:
+        return t("engine.formulas.err_invalid_num")
+    if code == ERR_VALUE:
+        return t("engine.formulas.err_invalid_value")
+    if code == ERR_NA:
+        return t("engine.formulas.err_na")
+    if code == ERR_CIRC:
+        return t("engine.formulas.err_circular_ref")
+    return t("engine.formulas.err_empty_expr")
+
+
 class CalcError(Exception):
     """Structured Calc evaluation or syntax error carrying code and localized detail."""
 

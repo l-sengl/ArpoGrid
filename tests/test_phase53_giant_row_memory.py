@@ -647,7 +647,7 @@ def test_giant_cell_ui_main_thread_blocking(qtbot: Any, tmp_path: Path) -> None:
         with PeakRssSampler(interval_s=0.025) as s_fbar:
             t0 = time.perf_counter()
             view.setCurrentIndex(idx)
-            win._on_current_cell_changed(giant_row, giant_col, report_error=False)
+            win._on_current_cell_changed(giant_row, giant_col)
             QApplication.processEvents()
             dt_fbar_ms = (time.perf_counter() - t0) * 1000.0
 

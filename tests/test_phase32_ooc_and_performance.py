@@ -747,20 +747,20 @@ def test_table_model_edit_role_never_blocks_main_thread_and_loads_formulas_async
 
         # Instrument engine methods to flag ANY synchronous call from the Qt main thread
         orig_fetch_page = eng.fetch_page
-        orig_get_formula = eng.get_cell_formula
+        orig_fetch_bundle = eng.fetch_page_bundle
 
         def _checked_fetch(*args: Any, **kwargs: Any) -> Any:
             if threading.get_ident() == main_tid:
                 main_thread_engine_calls.append("fetch_page")
             return orig_fetch_page(*args, **kwargs)
 
-        def _checked_formula(*args: Any, **kwargs: Any) -> Any:
+        def _checked_bundle(*args: Any, **kwargs: Any) -> Any:
             if threading.get_ident() == main_tid:
-                main_thread_engine_calls.append("get_cell_formula")
-            return orig_get_formula(*args, **kwargs)
+                main_thread_engine_calls.append("fetch_page_bundle")
+            return orig_fetch_bundle(*args, **kwargs)
 
         monkeypatch.setattr(eng, "fetch_page", _checked_fetch)
-        monkeypatch.setattr(eng, "get_cell_formula", _checked_formula)
+        monkeypatch.setattr(eng, "fetch_page_bundle", _checked_bundle)
 
         # Query uncached row 2500 (page 2) for DisplayRole & EditRole -> must NOT block main thread
         idx_2500_out = model.index(2500, 2)
@@ -772,10 +772,10 @@ def test_table_model_edit_role_never_blocks_main_thread_and_loads_formulas_async
             f"Main-thread blocking calls detected in data(): {main_thread_engine_calls}"
         )
 
-        # Once background page 2 finishes loading, EditRole serves both formula & value from cache
+        # Once background page 2 finishes loading, EditRole & DisplayRole serve literal values
         qtbot.waitUntil(lambda: 2 in model.cached_page_indices, timeout=3000)
         assert model.data(idx_2500_out, Qt.ItemDataRole.EditRole) == "=A2501+B2501"
-        assert model.data(idx_2500_out, Qt.ItemDataRole.DisplayRole) == str(2500 + 2500 * 10)
+        assert model.data(idx_2500_out, Qt.ItemDataRole.DisplayRole) == "=A2501+B2501"
         assert model.data(idx_2500_a, Qt.ItemDataRole.EditRole) == "2500"
         assert main_thread_engine_calls == []
 
@@ -848,6 +848,7 @@ def test_vectorized_formula_sidecar_zero_copy_widening_and_errors(tmp_path: Path
             overwrite_col_id=None,
             expr_text="=A1/B1",
             mode="calc",
+            error_policy="error_code",
         )
         c_ratio = snap.columns[-1].col_id
         first = eng.fetch_page(0, 3, [c_ratio])[c_ratio]

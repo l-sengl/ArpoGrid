@@ -299,7 +299,7 @@ def test_mainwindow_and_dialogs_render_in_english(qtbot, tmp_path: Path) -> None
         # Window title, top-level menus, toolbar actions, status bar
         assert win.windowTitle() == "CSV Editor (10M+ Rows)"
         menu_texts = [a.text() for a in win.menuBar().actions()]
-        assert menu_texts == ["&File", "&Edit", "&Data", "&View"]
+        assert menu_texts == ["&File", "&Edit", "&Data", "&Formulas", "&View"]
         assert win.action_new.text() == "New CSV"
         assert win.action_open.text() == "Open..."
         assert win.action_save.text() == "Save"
@@ -337,6 +337,7 @@ def test_mainwindow_and_dialogs_render_in_english(qtbot, tmp_path: Path) -> None
         assert "Delete Selected Rows" in row_texts
 
         # Formula bar
+        assert win.formula_bar.formula_wizard_btn.text() == "fx Formula Assistant..."
         assert win.formula_bar.calc_dialog_btn.text() == "Calculate Column..."
 
         # Instantiate every dialog in English and verify titles / key controls
@@ -389,7 +390,7 @@ def test_mainwindow_and_dialogs_render_in_english(qtbot, tmp_path: Path) -> None
 
         calc_dlg = PythonCalcDialog(engine, snap.columns)
         qtbot.addWidget(calc_dlg)
-        assert calc_dlg.windowTitle() == "Calculated Column & Python Transformation"
+        assert calc_dlg.windowTitle() == "Formula Assistant & Expressions"
         assert calc_dlg.new_col_name_edit.text().startswith("Calculated_")
 
         moji_dlg = MojibakeRepairDialog(engine, snap.columns, initial_samples=[])

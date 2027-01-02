@@ -71,7 +71,6 @@ def test_fetch_page_eof_and_pure_python_types(tmp_csv_dir: Path, tmp_path: Path)
         snap = engine.load_csv(CsvImportConfig(path=csv_path, delimiter=";"))
         assert snap.total_rows == 150
         assert snap.visible_rows == 150
-        assert engine.get_cell_formula(0, snap.columns[0].col_id) is None
 
         # Normal page
         page = engine.fetch_page(0, 10)

@@ -151,18 +151,7 @@ def test_formula_compiler_precompute_and_if_iferror_ifs_semantics(tmp_path: Path
         )
         assert vec_ifs == ["10", "fallback", "", "fallback"]
 
-        # 5. Small overlay auto_fill preserves exact mixed Python types (int/float + "")
-        eng.insert_column(3, "small_out")
-        c_small = eng.current_snapshot.columns[3].col_id
-        eng.set_cells([(0, c_small, f_iferr)])
-        eng.auto_fill(slice(0, 1), slice(1, 4), [c_small])
-        page = eng.fetch_page(0, 4)[c_small]
-        assert page[0] == 5 and isinstance(page[0], int)
-        assert page[1] == ""
-        assert page[2] == 0 and isinstance(page[2], int)
-        assert page[3] == 2.5 and isinstance(page[3], float)
-
-        # 6. Bulk apply_expression_column compiles & produces exact string values
+        # 5. Bulk apply_expression_column compiles & produces exact string values
         snap2 = eng.apply_expression_column("bulk_out", None, f_iferr, mode="calc")
         c_bulk = snap2.columns[-1].col_id
         assert eng.fetch_page(0, 4)[c_bulk] == ["5", "", "0", "2.5"]
@@ -272,17 +261,15 @@ def test_only_visible_polars_mix_fallback_cancel_and_python_projection(tmp_path:
         # Even rows ("keep") were overwritten with a*2; odd rows ("hide") stayed unchanged
         assert vals_a == [0, 1, 4, 3, 8, 5]
 
-        # Row-by-row fallback (4-arg SUBSTITUTE & multi-row range SUM(B1:B2)) + CancelToken
+        # Row-by-row fallback (4-arg SUBSTITUTE) & strict rejection of cross-row range SUM(B1:B2)
         snap_fb = eng.apply_expression_column(
             "sub_fb", None, '=SUBSTITUTE(A1; "e"; "E"; 2)', mode="calc"
         )
         c_fb = snap_fb.columns[-1].col_id
         assert eng.fetch_page(0, 4)[c_fb] == ["keEp", "hide", "keEp", "hide"]
 
-        snap_fb2 = eng.apply_expression_column("sum_2r", None, "=SUM(B1:B2)", mode="calc")
-        c_fb2 = snap_fb2.columns[-1].col_id
-        # vals_a = [0, 1, 4, 3, 8, 5] -> rolling 2-row sum: [1, 5, 7, 11]
-        assert eng.fetch_page(0, 4)[c_fb2] == [1, 5, 7, 11]
+        with pytest.raises(ValueError):
+            eng.apply_expression_column("sum_2r", None, "=SUM(B1:B2)", mode="calc")
 
         tok = CancelToken()
         tok.cancel()
@@ -364,7 +351,9 @@ def test_dates_adaptive_short_circuit_speed_and_parity(tmp_path: Path) -> None:
             comp = compiler.try_compile(f, source_row=0)
             assert comp is not None
             assert len(comp.date_precompute) >= 1
-            snap_out = eng.apply_expression_column("res", None, f, mode="calc")
+            snap_out = eng.apply_expression_column(
+                "res", None, f, mode="calc", error_policy="error_code"
+            )
             got = eng.fetch_page(0, 4)[snap_out.columns[-1].col_id]
             exp = [
                 evaluate_calc_formula(f, snap, ov, ts, row_shift=r)

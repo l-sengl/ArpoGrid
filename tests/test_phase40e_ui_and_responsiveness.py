@@ -67,7 +67,7 @@ def test_page_cache_horizontal_projection_and_merge(qtbot, tmp_path: Path) -> No
         model = VirtualCsvTableModel(engine, page_size=16, debounce_ms=5)
 
         requested_col_counts: list[int] = []
-        orig_fetch = engine.fetch_page_with_formulas
+        orig_fetch = engine.fetch_page_bundle
 
         def _spy_fetch(
             start_row: int, count: int, col_ids: list[str] | None = None, **kwargs: object
@@ -75,7 +75,7 @@ def test_page_cache_horizontal_projection_and_merge(qtbot, tmp_path: Path) -> No
             requested_col_counts.append(len(col_ids) if col_ids is not None else len(snap.columns))
             return orig_fetch(start_row, count, col_ids=col_ids, **kwargs)
 
-        with patch.object(engine, "fetch_page_with_formulas", side_effect=_spy_fetch):
+        with patch.object(engine, "fetch_page_bundle", side_effect=_spy_fetch):
             # Set horizontal viewport window to columns 0..5 with 2 frozen columns
             model.set_visible_columns(0, 5, frozen_cols=2)
             model.set_snapshot(snap)
@@ -141,7 +141,7 @@ def test_debounced_fetcher_boundary_pages_no_blank_half_screen(qtbot, tmp_path: 
 
 
 def test_page_fetch_runnable_staleness_guard_skips_engine(tmp_path: Path) -> None:
-    """Stale _PageFetchRunnable skips fetch_page_with_formulas immediately at run() entry."""
+    """Stale _PageFetchRunnable skips fetch_page_bundle immediately at run() entry."""
     csv_path = _make_simple_csv(tmp_path, rows=20)
     with CsvEngine() as engine:
         engine.load_csv(CsvImportConfig(path=csv_path, delimiter=";"))
@@ -149,7 +149,7 @@ def test_page_fetch_runnable_staleness_guard_skips_engine(tmp_path: Path) -> Non
         done_called: list[int] = []
         signals.done.connect(lambda _g, p, _c, _s: done_called.append(p))
 
-        with patch.object(engine, "fetch_page_with_formulas") as spy_fetch:
+        with patch.object(engine, "fetch_page_bundle") as spy_fetch:
             runnable = _PageFetchRunnable(
                 engine=engine,
                 generation=1,
@@ -233,25 +233,6 @@ def test_disjoint_multi_range_clear_and_fill_uses_async_blocks(qtbot, tmp_path: 
         assert page[c1][0] == 0
         assert page[c2][5] == "" and page[c2][6] == ""
         assert page[c2][4] == "k4"
-
-
-def test_formula_error_cache_is_o1_no_re_evaluation(tmp_path: Path) -> None:
-    """get_cell_formula_error() answers in O(1) from cache without re-running diagnosis."""
-    csv_path = _make_simple_csv(tmp_path, rows=20)
-    with CsvEngine() as engine:
-        snap = engine.load_csv(CsvImportConfig(path=csv_path, delimiter=";"))
-        c_val = snap.columns[1].col_id
-        engine.set_cells([(0, c_val, "=1/0")])
-
-        with patch.object(
-            formulas, "diagnose_calc_formula", wraps=formulas.diagnose_calc_formula
-        ) as spy_diag:
-            err1 = engine.get_cell_formula_error(0, c_val)
-            err2 = engine.get_cell_formula_error(0, c_val)
-            err3 = engine.get_cell_formula_error(0, c_val)
-            assert err1 is not None and err1 == err2 == err3
-            # Already populated during set_cells -> ZERO re-evaluations on click!
-            assert spy_diag.call_count == 0
 
 
 def test_apply_memory_mode_eco_async_and_lock_heartbeat_async(qtbot, tmp_path: Path) -> None:

@@ -68,6 +68,7 @@ FilterOperator = Literal[
 ]
 TextTransformMode = Literal["trim", "upper", "lower", "title"]
 ExpressionMode = Literal["calc", "polars", "python"]
+ExpressionErrorPolicy = Literal["null", "error_code"]
 DateOrderMode = Literal["auto_dmy", "dmy", "mdy", "ymd", "excel_serial", "unix_ts", "custom"]
 ImportColumnType = Literal[
     "auto",
@@ -378,6 +379,18 @@ class ImportDiagnostics:
     @property
     def has_integrity_warnings(self) -> bool:
         return self.has_decoding_errors or self.has_nul_bytes or self.has_quote_anomalies
+
+
+@dataclass(frozen=True, slots=True)
+class ExpressionRunStats:
+    """Telemetry captured during `apply_expression_column` execution."""
+
+    row_count: int = 0
+    error_count: int = 0
+    first_error_row: int | None = None
+    first_error_code: str | None = None
+    first_error_detail: str | None = None
+    vectorized: bool = True
 
 
 @dataclass(frozen=True, slots=True)

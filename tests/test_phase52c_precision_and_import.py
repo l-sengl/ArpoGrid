@@ -159,7 +159,6 @@ def test_collapse_cells_and_shift_left_preserves_over_53bit_int64_with_float64(
         res = jagged_repair.collapse_cells_and_shift_left_op(
             snap,
             EditOverlay(),
-            {},
             store,
             mode="to_target_width",
             start_col_idx=0,
@@ -168,7 +167,7 @@ def test_collapse_cells_and_shift_left_preserves_over_53bit_int64_with_float64(
             joiner=";",
         )
         assert res is not None
-        new_snap, new_ov, _, modified, _ = res
+        new_snap, new_ov, modified, _ = res
         assert modified == 1
         # Column c1 receives shifted values from c2 (Int64 with big_id) & c3 (Float64) -> String
         assert new_snap.columns[1].dtype == pl.String()

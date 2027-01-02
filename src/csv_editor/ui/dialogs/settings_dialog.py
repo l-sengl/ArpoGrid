@@ -84,8 +84,8 @@ class SettingsDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self._config_path = config_path if config_path is not None else default_config_path()
-        self._formula_manual_recalc_notice_shown: bool = False
         self._last_open_dir: str = ""
+        self._prompt_formula_wizard_on_equals: bool = True
 
         self.setWindowTitle(t("dialogs.settings.title"))
         self.resize(820, 520)
@@ -236,6 +236,12 @@ class SettingsDialog(QDialog):
         )
         tools_form.addRow("", self.enable_python_code_check)
 
+        self.reset_hints_button = QPushButton(
+            t("dialogs.settings.reset_hints_btn"), tools_group
+        )
+        self.reset_hints_button.clicked.connect(self.reset_dismissed_hints)
+        tools_form.addRow("", self.reset_hints_button)
+
         grid.addWidget(tools_group, 1, 1)
 
         grid.setColumnStretch(0, 1)
@@ -371,8 +377,13 @@ class SettingsDialog(QDialog):
         if loc_idx >= 0:
             self.date_locale_combo.setCurrentIndex(loc_idx)
         self.enable_python_code_check.setChecked(cfg.enable_python_code_expressions)
-        self._formula_manual_recalc_notice_shown = bool(cfg.formula_manual_recalc_notice_shown)
+        self._prompt_formula_wizard_on_equals = bool(cfg.prompt_formula_wizard_on_equals)
         self._last_open_dir = str(cfg.last_open_dir or "")
+
+    def reset_dismissed_hints(self) -> None:
+        """Re-enable all previously dismissed one-time UI hint dialogs."""
+        self._prompt_formula_wizard_on_equals = True
+        self.status_label.setText(t("dialogs.settings.reset_hints_status"))
 
     def reset_to_defaults(self) -> UserConfig:
         """Reset all controls in the dialog to factory `UserConfig` defaults."""
@@ -512,7 +523,7 @@ class SettingsDialog(QDialog):
             text_to_cols_trim_whitespace=self.text_to_cols_trim_check.isChecked(),
             date_dialog_target_format=date_target,
             date_dialog_locale=date_locale,
-            formula_manual_recalc_notice_shown=self._formula_manual_recalc_notice_shown,
             enable_python_code_expressions=self.enable_python_code_check.isChecked(),
+            prompt_formula_wizard_on_equals=self._prompt_formula_wizard_on_equals,
             last_open_dir=self._last_open_dir,
         )

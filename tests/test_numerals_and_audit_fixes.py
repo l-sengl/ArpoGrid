@@ -392,6 +392,7 @@ def test_sidecar_widening_across_65k_batches_and_shift_past_1024_edits(tmp_path:
             overwrite_col_id=None,
             expr_text="int(A) // int(B)",
             mode="python",
+            error_policy="error_code",
         )
         quot_cid = snap_expr.columns[2].col_id
         assert snap_expr.columns[2].dtype == pl.String
@@ -432,10 +433,10 @@ def test_pin_snapshot_protects_concurrent_reader_from_undo_gc(tmp_path: Path) ->
 # ---------------------------------------------------------------------------
 
 
-def test_formulas_german_decimal_range_autofill_inserted_rows_and_cache_clear(
+def test_formulas_german_decimal_range_and_inserted_rows(
     tmp_path: Path,
 ) -> None:
-    """Verify '=A1*1,19', FormulaCompiler, SUM(A1:B1) auto-fill, inserted rows & cache clear."""
+    """Verify '=A1*1,19', FormulaCompiler, SUM(A1:B1), and inserted rows with filter."""
     csv_file = tmp_path / "calc.csv"
     csv_file.write_text("a;b;out\n10;5;\n12,50;;\n20;3;\n", encoding="utf-8")
 
@@ -444,31 +445,18 @@ def test_formulas_german_decimal_range_autofill_inserted_rows_and_cache_clear(
         out_cid = snap.columns[2].col_id
 
         # 1. '=A1*1,19' without semicolon evaluates as 10 * 1.19 = 11.9 (not tuple '#WERT!')
-        engine.set_cells([(0, out_cid, "=A1*1,19")])
+        engine.apply_expression_column("out", out_cid, "=A1*1,19", mode="calc")
         assert engine.fetch_page(0, 1, [out_cid])[out_cid][0] == pytest.approx(11.9)
 
         # 2. Vectorized FormulaCompiler handles German decimal '12,50' and blank cell '' -> 0.0
-        engine.set_cells([(0, out_cid, "=A1+B1")])
-        engine.auto_fill(slice(0, 1), slice(1, 3), [out_cid])
-        assert engine.fetch_page(0, 3, [out_cid])[out_cid] == [15, 12.5, 23]
-        assert engine.get_cell_formula(1, out_cid) == "=A2+B2"
-
-        # 3. Overwriting with fill_selection or paste_tsv_block clears stale _formulas
-        engine.fill_selection(slice(1, 2), [out_cid], "999")
-        assert engine.get_cell_formula(1, out_cid) is None
-        engine.paste_tsv_block(2, 2, "888\n")
-        assert engine.get_cell_formula(2, out_cid) is None
-
-        # 4. fill_selection with a formula evaluates and caches shifted formulas
-        engine.fill_selection(slice(0, 3), [out_cid], "=SUM(A1:B1)")
+        engine.apply_expression_column("out", out_cid, "=A1+B1", mode="calc")
         assert engine.fetch_page(0, 3, [out_cid])[out_cid] == [15, 12.5, 23]
 
-        # 5. Auto-fill of range formula '=SUM(A1:B1)' shifts row bounds per row
-        engine.set_cells([(0, out_cid, "=SUM(A1:B1)")])
-        engine.auto_fill(slice(0, 1), slice(1, 3), [out_cid])
+        # 3. Single-row horizontal range '=SUM(A1:B1)' evaluates per row
+        engine.apply_expression_column("out", out_cid, "=SUM(A1:B1)", mode="calc")
         assert engine.fetch_page(0, 3, [out_cid])[out_cid] == [15, 12.5, 23]
 
-        # 6. Inserted row + filtered non-compiled Calc column expression
+        # 4. Inserted row + filtered Calc column expression
         engine.insert_rows(3, 1)
         engine.set_cells([(3, snap.columns[0].col_id, "7"), (3, snap.columns[1].col_id, "8")])
         engine.apply_filters_and_sort(

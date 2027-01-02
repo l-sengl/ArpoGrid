@@ -569,18 +569,14 @@ def run_benchmark_suite(
             operations.append(m_split)
             engine.undo()
 
-            # 7. Formula Auto-Fill (vectorized Calc formula across all rows)
-            snap_with_col = engine.insert_column(
-                len(engine.current_snapshot.columns), "brutto_calc"
-            )
-            brutto_cid = snap_with_col.columns[-1].col_id
-            engine.set_cells([(0, brutto_cid, "=WENN(E1>50; RUNDEN(E1*1.19; 2); 0)")])
-            _, m_formula = _measure(
+            # 7. Formula Column (vectorized Calc formula across all rows)
+            snap_with_col, m_formula = _measure(
                 "formula_autofill",
-                lambda: engine.auto_fill(
-                    source_rows=slice(0, 1),
-                    target_rows=slice(0, snap_with_col.visible_rows),
-                    col_ids=[brutto_cid],
+                lambda: engine.apply_expression_column(
+                    target_col_name="brutto_calc",
+                    overwrite_col_id=None,
+                    expr_text="=WENN(E1>50; RUNDEN(E1*1.19; 2); 0)",
+                    mode="calc",
                 ),
             )
             m_formula.details = {

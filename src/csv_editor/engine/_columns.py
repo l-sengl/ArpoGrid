@@ -7,7 +7,7 @@ No PySide6 / Qt imports are permitted in this module.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any, Protocol
 
@@ -16,7 +16,6 @@ import polars as pl
 
 from csv_editor.engine._arrow_utils import (
     build_pid_membership,
-    drop_formulas_for_columns,
     fetch_page_from_snapshot,
     next_default_column_name,
 )
@@ -36,6 +35,7 @@ from csv_editor.engine.types import (
     CsvExportConfig,
     CsvImportConfig,
     DateConversionConfig,
+    ExpressionErrorPolicy,
     ExpressionMode,
     FilterCondition,
     ProgressCallback,
@@ -335,20 +335,10 @@ def delete_columns_op(
     snapshot: TableSnapshot,
     col_ids: list[str],
     cur_overlay: EditOverlay,
-    cur_formulas: dict[str, dict[int, str]],
     temp_store: TempStore,
     cancel: CancelToken | None = None,
     progress: ProgressCallback = noop_progress,
-) -> (
-    tuple[
-        TableSnapshot,
-        EditOverlay | None,
-        dict[str, dict[int, str]] | None,
-        RecipeStep,
-        bool,
-    ]
-    | None
-):
+) -> tuple[TableSnapshot, EditOverlay | None, RecipeStep, bool] | None:
     """Remove columns from the snapshot metadata and reconcile active filters/sorts."""
     remove_set = set(col_ids)
     if not remove_set:
@@ -366,8 +356,7 @@ def delete_columns_op(
         label=t("engine.csv_engine.delete_cols_label", names=", ".join(removed_names)),
     )
     new_overlay = cur_overlay.without_columns(remove_set)
-    cleaned_formulas = drop_formulas_for_columns(cur_formulas, remove_set)
-    needs_new_ver = (new_overlay is not cur_overlay) or (cleaned_formulas is not None)
+    needs_new_ver = new_overlay is not cur_overlay
 
     candidate_snap = replace(
         snapshot,
@@ -382,12 +371,11 @@ def delete_columns_op(
         progress=progress,
     )
     if not needs_new_ver:
-        return reconciled_snap, None, None, step, False
+        return reconciled_snap, None, step, False
 
     return (
         reconciled_snap,
         new_overlay,
-        cleaned_formulas if cleaned_formulas is not None else cur_formulas,
         step,
         True,
     )
@@ -436,11 +424,10 @@ def duplicate_column_op(
     snapshot: TableSnapshot,
     col_id: str,
     cur_overlay: EditOverlay,
-    cur_formulas: dict[str, dict[int, str]],
     alloc_overlay_version: Callable[[], int],
     target_idx: int | None = None,
     new_name: str | None = None,
-) -> tuple[TableSnapshot, EditOverlay | None, dict[str, dict[int, str]] | None, RecipeStep]:
+) -> tuple[TableSnapshot, EditOverlay | None, RecipeStep]:
     """Duplicate a column in O(1) via Copy-on-Write Arrow metadata sharing."""
     src_idx = -1
     src_col: ColumnRef | None = None
@@ -483,22 +470,13 @@ def duplicate_column_op(
     cols.insert(insert_at, new_col)
 
     src_edits = cur_overlay.get(col_id)
-    src_formulas = cur_formulas.get(col_id)
 
     new_overlay: EditOverlay | None = None
-    new_formulas: dict[str, dict[int, str]] | None = None
     new_ver = snapshot.overlay_version
 
-    if src_edits or src_formulas:
+    if src_edits:
         new_ver = alloc_overlay_version()
-        new_overlay = (
-            cur_overlay.with_edits({new_col_id: dict(src_edits)})
-            if src_edits
-            else cur_overlay
-        )
-        if src_formulas:
-            new_formulas = {cid: dict(fmap) for cid, fmap in cur_formulas.items()}
-            new_formulas[new_col_id] = dict(src_formulas)
+        new_overlay = cur_overlay.with_edits({new_col_id: dict(src_edits)})
 
     step = RecipeStep(
         kind="duplicate_column",
@@ -519,7 +497,7 @@ def duplicate_column_op(
         columns=tuple(cols),
         overlay_version=new_ver,
     )
-    return new_snap, new_overlay, new_formulas, step
+    return new_snap, new_overlay, step
 
 
 # ---------------------------------------------------------------------------
@@ -756,6 +734,7 @@ def build_expression_column_recipe_step(
     expr_text: str,
     mode: ExpressionMode,
     only_visible: bool,
+    error_policy: ExpressionErrorPolicy = "null",
 ) -> RecipeStep:
     """Build a `formula_column` / `expression_column` recipe step."""
     col_name_map = {c.col_id: c.name for c in snapshot.columns}
@@ -783,6 +762,7 @@ def build_expression_column_recipe_step(
             "expr_text": expr_text,
             "mode": mode,
             "only_visible": only_visible,
+            "error_policy": error_policy,
             "col_names": [c.name for c in snapshot.columns],
         },
         label=step_label,
@@ -876,27 +856,6 @@ def build_column_type_recipe_step(
             type=t_lbl,
         ),
     )
-
-
-def drop_cleared_formulas(
-    cur_formulas: dict[str, dict[int, str]],
-    cleared_formulas: Mapping[str, Iterable[int]],
-) -> dict[str, dict[int, str]] | None:
-    """Return a copy of `cur_formulas` with `cleared_formulas` entries removed, or None."""
-    new_formulas: dict[str, dict[int, str]] | None = None
-    for cid, pids in cleared_formulas.items():
-        col_f = cur_formulas.get(cid)
-        if not col_f:
-            continue
-        hit = [pid for pid in pids if pid in col_f]
-        if hit:
-            if new_formulas is None:
-                new_formulas = {k: dict(v) for k, v in cur_formulas.items()}
-            for pid in hit:
-                new_formulas[cid].pop(pid, None)
-            if not new_formulas[cid]:
-                new_formulas.pop(cid, None)
-    return new_formulas
 
 
 def build_delete_filtered_recipe_step(keep_instead_of_delete: bool) -> RecipeStep:

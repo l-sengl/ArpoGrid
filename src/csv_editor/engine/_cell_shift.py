@@ -24,7 +24,6 @@ from csv_editor.engine._arrow_utils import (
     arrow_to_polars_type,
     cast_arrow_array_lossless,
     coerce_for_arrow,
-    drop_formulas_for_edits,
     guard_int64_to_float64_precision,
     polars_to_arrow_type,
     resolve_target_arrow_type,
@@ -61,7 +60,7 @@ from csv_editor.engine.types import (
 from csv_editor.i18n import t
 
 PromoteColumnsFn = Callable[..., tuple[tuple[ColumnRef, ...], EditOverlay]]
-ShiftResult = tuple[tuple[ColumnRef, ...], EditOverlay, dict[str, dict[int, str]], str]
+ShiftResult = tuple[tuple[ColumnRef, ...], EditOverlay, str]
 
 
 # ---------------------------------------------------------------------------
@@ -72,7 +71,6 @@ ShiftResult = tuple[tuple[ColumnRef, ...], EditOverlay, dict[str, dict[int, str]
 def _shift_vertical_small_overlay(
     snapshot: TableSnapshot,
     cur_overlay: EditOverlay,
-    cur_formulas: dict[str, dict[int, str]],
     target_cols: list[ColumnRef],
     start_row: int,
     stop_row: int,
@@ -158,19 +156,12 @@ def _shift_vertical_small_overlay(
         for c in new_cols:
             if c.ipc_path is not None and c.ipc_path not in orig_col_paths:
                 created_sidecars.append(c.ipc_path)
-    cleaned_formulas = drop_formulas_for_edits(cur_formulas, edits_by_col)
-    return (
-        new_cols,
-        new_overlay,
-        cleaned_formulas if cleaned_formulas is not None else cur_formulas,
-        desc,
-    )
+    return new_cols, new_overlay, desc
 
 
 def _shift_vertical_identity_streaming(
     snapshot: TableSnapshot,
     cur_overlay: EditOverlay,
-    cur_formulas: dict[str, dict[int, str]],
     sel_col_indices: list[int],
     target_cols: list[ColumnRef],
     start_row: int,
@@ -291,35 +282,12 @@ def _shift_vertical_identity_streaming(
             col_ref.col_id, snapshot.physical_row_count
         )
 
-    affected_formula_edits: dict[str, dict[int, Any]] = {}
-    for c in target_cols:
-        fmap = cur_formulas.get(c.col_id)
-        if not fmap:
-            continue
-        hit_pids = {
-            pid: None
-            for pid in fmap
-            if (pid >= start_row if direction == "up" else pid < stop_row)
-        }
-        if hit_pids:
-            affected_formula_edits[c.col_id] = hit_pids
-    cleaned_formulas = (
-        drop_formulas_for_edits(cur_formulas, affected_formula_edits)
-        if affected_formula_edits
-        else None
-    )
-    return (
-        tuple(new_cols_list),
-        working_overlay,
-        cleaned_formulas if cleaned_formulas is not None else cur_formulas,
-        desc,
-    )
+    return tuple(new_cols_list), working_overlay, desc
 
 
 def _shift_vertical_filtered_streaming(
     snapshot: TableSnapshot,
     cur_overlay: EditOverlay,
-    cur_formulas: dict[str, dict[int, str]],
     sel_col_indices: list[int],
     target_cols: list[ColumnRef],
     start_row: int,
@@ -611,36 +579,12 @@ def _shift_vertical_filtered_streaming(
                 s_cursor += 1
         working_overlay = working_overlay.with_edits(ins_edits)
 
-    ins_dst_set = {d_pid for d_pid, _s_pid in ins_dst_pairs}
-    affected_formula_edits: dict[str, dict[int, Any]] = {}
-    for c in target_cols:
-        fmap = cur_formulas.get(c.col_id)
-        if not fmap:
-            continue
-        hit_pids = {
-            pid: None
-            for pid in fmap
-            if (0 <= pid < phys_count and int(dst_kind[pid]) != 0) or (pid in ins_dst_set)
-        }
-        if hit_pids:
-            affected_formula_edits[c.col_id] = hit_pids
-    cleaned_formulas = (
-        drop_formulas_for_edits(cur_formulas, affected_formula_edits)
-        if affected_formula_edits
-        else None
-    )
-    return (
-        tuple(new_cols_list),
-        working_overlay,
-        cleaned_formulas if cleaned_formulas is not None else cur_formulas,
-        desc,
-    )
+    return tuple(new_cols_list), working_overlay, desc
 
 
 def _shift_vertical_filtered_small_overlay(
     snapshot: TableSnapshot,
     cur_overlay: EditOverlay,
-    cur_formulas: dict[str, dict[int, str]],
     target_cols: list[ColumnRef],
     start_row: int,
     stop_row: int,
@@ -665,7 +609,6 @@ def _shift_vertical_filtered_small_overlay(
 
     working_overlay = cur_overlay
     new_cols_tuple = snapshot.columns
-    affected_formula_edits: dict[str, dict[int, Any]] = {}
     pos = span_start
     while pos < span_end:
         if cancel is not None:
@@ -686,11 +629,8 @@ def _shift_vertical_filtered_small_overlay(
                 src_data = {c.col_id: [] for c in target_cols}
             for col in target_cols:
                 vals = src_data[col.col_id]
-                fmap = cur_formulas.get(col.col_id)
                 for i, pid in enumerate(dst_pids):
                     chunk_edits[col.col_id][pid] = vals[i] if i < valid_src else None
-                    if fmap and pid in fmap:
-                        affected_formula_edits.setdefault(col.col_id, {})[pid] = None
         else:
             null_prefix = max(0, min(chunk_len, row_span - pos))
             src_len = chunk_len - null_prefix
@@ -708,13 +648,10 @@ def _shift_vertical_filtered_small_overlay(
                 src_data = {c.col_id: [] for c in target_cols}
             for col in target_cols:
                 vals = src_data[col.col_id]
-                fmap = cur_formulas.get(col.col_id)
                 for i, pid in enumerate(dst_pids):
                     chunk_edits[col.col_id][pid] = (
                         None if i < null_prefix else vals[i - null_prefix]
                     )
-                    if fmap and pid in fmap:
-                        affected_formula_edits.setdefault(col.col_id, {})[pid] = None
 
         working_overlay = working_overlay.with_edits(chunk_edits)
         pos += chunk_len
@@ -739,17 +676,7 @@ def _shift_vertical_filtered_small_overlay(
             if c.ipc_path is not None and c.ipc_path not in pre_p:
                 created_sidecars.append(c.ipc_path)
 
-    cleaned_formulas = (
-        drop_formulas_for_edits(cur_formulas, affected_formula_edits)
-        if affected_formula_edits
-        else None
-    )
-    return (
-        new_cols_tuple,
-        working_overlay,
-        cleaned_formulas if cleaned_formulas is not None else cur_formulas,
-        desc,
-    )
+    return new_cols_tuple, working_overlay, desc
 
 
 # ---------------------------------------------------------------------------
@@ -760,7 +687,6 @@ def _shift_vertical_filtered_small_overlay(
 def _shift_horizontal_streaming(
     snapshot: TableSnapshot,
     cur_overlay: EditOverlay,
-    cur_formulas: dict[str, dict[int, str]],
     start_row: int,
     stop_row: int,
     affected_col_indices: list[int],
@@ -988,42 +914,12 @@ def _shift_horizontal_streaming(
                 ins_edits_h[dst_cid] = dict(zip(ins_pids, s_vals, strict=True))
         working_overlay = working_overlay.with_edits(ins_edits_h)
 
-    ins_pid_set = set(ins_pids)
-    affected_formula_edits: dict[str, dict[int, Any]] = {}
-    for dst_idx in affected_col_indices:
-        dst_cid = snapshot.columns[dst_idx].col_id
-        fmap = cur_formulas.get(dst_cid)
-        if not fmap:
-            continue
-        hit_pids: dict[int, Any] = {}
-        for pid in fmap:
-            if pid in ins_pid_set:
-                hit_pids[pid] = None
-            elif 0 <= pid < phys_count:
-                if contig is not None:
-                    if contig[0] <= pid < contig[1]:
-                        hit_pids[pid] = None
-                elif pmask is not None and bool(pmask[pid]):
-                    hit_pids[pid] = None
-        if hit_pids:
-            affected_formula_edits[dst_cid] = hit_pids
-    cleaned_formulas = (
-        drop_formulas_for_edits(cur_formulas, affected_formula_edits)
-        if affected_formula_edits
-        else None
-    )
-    return (
-        tuple(new_cols_list),
-        working_overlay,
-        cleaned_formulas if cleaned_formulas is not None else cur_formulas,
-        desc,
-    )
+    return tuple(new_cols_list), working_overlay, desc
 
 
 def _shift_horizontal_small_overlay(
     snapshot: TableSnapshot,
     cur_overlay: EditOverlay,
-    cur_formulas: dict[str, dict[int, str]],
     start_row: int,
     stop_row: int,
     affected_col_indices: list[int],
@@ -1044,7 +940,6 @@ def _shift_horizontal_small_overlay(
     row_span = stop_row - start_row
     working_overlay = cur_overlay
     new_cols_tuple = snapshot.columns
-    affected_formula_edits: dict[str, dict[int, Any]] = {}
     pos = start_row
     while pos < stop_row:
         if cancel is not None:
@@ -1069,11 +964,6 @@ def _shift_horizontal_small_overlay(
             else:
                 src_vals = src_data[snapshot.columns[src_idx].col_id]
                 chunk_edits[dst_cid] = {pid: src_vals[i] for i, pid in enumerate(chunk_pids)}
-            fmap = cur_formulas.get(dst_cid)
-            if fmap:
-                for pid in chunk_pids:
-                    if pid in fmap:
-                        affected_formula_edits.setdefault(dst_cid, {})[pid] = None
 
         working_overlay = working_overlay.with_edits(chunk_edits)
         pos += chunk_len
@@ -1098,17 +988,7 @@ def _shift_horizontal_small_overlay(
             if c.ipc_path is not None and c.ipc_path not in pre_p:
                 created_sidecars.append(c.ipc_path)
 
-    cleaned_formulas = (
-        drop_formulas_for_edits(cur_formulas, affected_formula_edits)
-        if affected_formula_edits
-        else None
-    )
-    return (
-        new_cols_tuple,
-        working_overlay,
-        cleaned_formulas if cleaned_formulas is not None else cur_formulas,
-        desc,
-    )
+    return new_cols_tuple, working_overlay, desc
 
 
 # ---------------------------------------------------------------------------
@@ -1119,7 +999,6 @@ def _shift_horizontal_small_overlay(
 def delete_cells_shift_op(
     snapshot: TableSnapshot,
     cur_overlay: EditOverlay,
-    cur_formulas: dict[str, dict[int, str]],
     row_slice: slice,
     col_ids: Sequence[str],
     direction: Literal["up", "down", "left", "right"],
@@ -1176,7 +1055,6 @@ def delete_cells_shift_op(
                 return _shift_vertical_small_overlay(
                     snapshot,
                     cur_overlay,
-                    cur_formulas,
                     target_cols,
                     start_row,
                     stop_row,
@@ -1196,7 +1074,6 @@ def delete_cells_shift_op(
                 return _shift_vertical_identity_streaming(
                     snapshot,
                     cur_overlay,
-                    cur_formulas,
                     sel_col_indices,
                     target_cols,
                     start_row,
@@ -1224,7 +1101,6 @@ def delete_cells_shift_op(
                 return _shift_vertical_filtered_streaming(
                     snapshot,
                     cur_overlay,
-                    cur_formulas,
                     sel_col_indices,
                     target_cols,
                     start_row,
@@ -1241,7 +1117,6 @@ def delete_cells_shift_op(
             return _shift_vertical_filtered_small_overlay(
                 snapshot,
                 cur_overlay,
-                cur_formulas,
                 target_cols,
                 start_row,
                 stop_row,
@@ -1297,7 +1172,6 @@ def delete_cells_shift_op(
             return _shift_horizontal_streaming(
                 snapshot,
                 cur_overlay,
-                cur_formulas,
                 start_row,
                 stop_row,
                 affected_col_indices,
@@ -1313,7 +1187,6 @@ def delete_cells_shift_op(
         return _shift_horizontal_small_overlay(
             snapshot,
             cur_overlay,
-            cur_formulas,
             start_row,
             stop_row,
             affected_col_indices,

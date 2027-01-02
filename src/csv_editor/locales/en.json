@@ -168,13 +168,18 @@
       "enable_python_code_tooltip": "Enable experimental Python/Polars expressions for calculated columns",
       "python_calc": "Calculated Columns",
       "python_calc_tooltip": "Calculated Columns & Python/Polars Transformation (Ctrl+E)",
-      "recalculate_formulas": "Recalculate Formulas",
-      "recalculate_formulas_tooltip": "Recalculate all cell formulas (F9)",
       "recipe_panel": "Recipe && Automation...",
       "settings": "Default Configuration...",
       "settings_tooltip": "Manage persistent user defaults for import, export, view, and tools",
-      "about": "About ArpoGrid..."
-    }
+      "about": "About ArpoGrid...",
+      "formula_wizard": "Formula Assistant...",
+      "formula_wizard_tooltip": "Open Formula Assistant — calculate a new column or transform an existing column (Ctrl+E)",
+      "formula_count_freq": "Count Frequency...",
+      "formula_count_freq_tooltip": "Counts per row how often the current column's value appears in the entire table",
+      "formula_lookup_col": "Match Against Another Column...",
+      "formula_lookup_col_tooltip": "Checks per row whether a value from one column exists in another column"
+    },
+    "formulas": "&Formulas"
   },
   "toolbar": {
     "main": "Main Toolbar",
@@ -223,11 +228,6 @@
     "column_split_done": "Column split successfully.",
     "column_calculated": "Column '{name}' calculated.",
     "mojibake_noop": "No character errors to repair.",
-    "formula_error": "Formula error in {cell} ({code}): {detail}",
-    "recalc_done": "Recalculated {count:,} cell formula(s).",
-    "recalc_done_cycles": "Recalculated {count:,} cell formula(s) ({cycles:,} circular reference(s)).",
-    "recalc_none": "No active cell formulas to recalculate.",
-    "recalc_limit_hint": "Many dependent cell formulas detected — press F9 to run full recalculation.",
     "page_fetch_failed": "Error loading viewport page {page}: {error}",
     "template_done": "Template finished → {name}",
     "computing_stats": "Computing statistics ({pct} %)...",
@@ -236,13 +236,13 @@
     "stats_sum": "Sum: {val}",
     "stats_avg": "Average: {val}",
     "stats_min": "Min: {val}",
-    "stats_max": "Max: {val}"
+    "stats_max": "Max: {val}",
+    "column_calculated_with_null_errors": "Column '{name}' calculated — {errors} rows had a calculation error and were left empty (first error at row {row}: {detail}).",
+    "column_calculated_with_code_errors": "Column '{name}' calculated — {errors} rows written with error codes (first error at row {row}: {detail})."
   },
   "tasks": {
     "truncate_title": "Truncate Oversized Cells",
     "truncate_init": "Truncating oversized cells to {limit:,} characters...",
-    "recalc_formulas_title": "Recalculate Formulas",
-    "recalc_formulas_init": "Recalculating cell formulas...",
     "import_title": "Import CSV",
     "import_init": "Importing {name}...",
     "jagged_import_title": "Advanced Import (Structure Repair)",
@@ -298,14 +298,15 @@
     "mode_fx": "fx Formula",
     "mode_py": "py Python",
     "apply_tooltip": "Apply (Enter)",
-    "recalc_btn": "Recalculate Formulas",
     "calc_column_btn": "Calculate Column...",
     "calc_column_tooltip": "Calculated Column / Python Transformation (Ctrl+E)",
     "placeholder_py": "Python column expression (e.g. f\"{row['A']}_{row['B']}\" or Ctrl+E)...",
     "placeholder_fx": "Enter value or Calc formula (e.g. =IF(B1>100; ROUND(B1*1.19; 2); 0))...",
     "filtered_address_tooltip": "Original row {original_row} (visible position {visible_row} in filter; formula cell references use visible row numbers)",
     "header_address": "{col} [Hdr]",
-    "header_address_tooltip": "Column header for column {col} (pinned & editable)"
+    "header_address_tooltip": "Column header for column {col} (pinned & editable)",
+    "formula_wizard_btn": "fx Formula Assistant...",
+    "formula_wizard_tooltip": "Open Formula Assistant — calculate columns with Excel/LibreOffice formulas (Ctrl+E)"
   },
   "table": {
     "header_row_badge": "H",
@@ -466,17 +467,13 @@
       "title": "About ArpoGrid",
       "msg": "ArpoGrid {version}\n\nHigh-performance CSV & tabular data editor for 1M–10M+ rows (Python, PySide6, Polars, PyArrow)."
     },
-    "formula_recalc_notice": {
-      "title": "Formula Recalculation Notice",
-      "msg": "ArpoGrid does not automatically recalculate formulas. Recalculate formulas with F9 or via the 'Recalculate Formulas' button."
-    },
     "import_wizard": {
       "title": "CSV Import Wizard — {name}",
       "file_label": "<b>File:</b> {path}",
       "title_spreadsheet": "Spreadsheet Import Wizard — {name}",
       "group_sheet": "Worksheet",
       "sheet_label": "Table / Sheet:",
-      "title_json": "JSON Import Wizard \u2014 {name}",
+      "title_json": "JSON Import Wizard — {name}",
       "group_json": "JSON structure",
       "json_path_label": "Record array path:",
       "json_path_tooltip": "Path of the array holding the records, e.g. data.items. Empty = top-level array. '$' = the whole top-level object is one record.",
@@ -512,7 +509,7 @@
       "advanced_repair_btn": "Advanced Import (Structure Repair)...",
       "advanced_repair_tooltip": "Structural repair for malformed CSVs with unquoted delimiters or line breaks (free-text columns & regex anchors).",
       "col_type_tooltip": "Column type for {col_letter}: {name}",
-      "encoding_warning": "Note: Invalid byte sequences were replaced with '\ufffd' (U+FFFD) using the selected encoding. Consider trying a different encoding (e.g. cp1252).",
+      "encoding_warning": "Note: Invalid byte sequences were replaced with '�' (U+FFFD) using the selected encoding. Consider trying a different encoding (e.g. cp1252).",
       "badge_text": " [Text]",
       "badge_number": " [Number]",
       "badge_integer": " [Int]",
@@ -668,7 +665,6 @@
       "split_btn": "Split"
     },
     "python_calc": {
-      "title": "Calculated Column & Python Transformation",
       "mode_label": "Mode:",
       "mode_polars": "Polars Expression (fast, e.g. c(\"Price\") * 1.19)",
       "mode_calc": "Calc Formula (e.g. =IF(B1>100; ROUND(B1*1.19; 2); 0))",
@@ -695,7 +691,7 @@
       "col_numeric_tooltip": "Numeric and boolean columns cannot have text encoding errors and stay unchanged.",
       "no_text_columns_info": "This table contains no text columns. Number and date columns are left unchanged by character error repair.",
       "clicked_non_text_info": "Column \"{col}\" is a numeric/boolean column and stays unchanged. Choose a text column or \"All text columns\".",
-      "fffd_banner": "Note: The sample contains the replacement character \"\ufffd\". These characters were already lost while reading the file and cannot be recovered here. Instead, re-open the file via \"File → Open…\" (Import Wizard) using a different character encoding.",
+      "fffd_banner": "Note: The sample contains the replacement character \"�\". These characters were already lost while reading the file and cannot be recovered here. Instead, re-open the file via \"File → Open…\" (Import Wizard) using a different character encoding.",
       "expected_language": "Expected Language:",
       "preset_custom": "Custom",
       "group_candidates": "Detected Suggestions (click to apply)",
@@ -870,7 +866,9 @@
       "import_dialog_title": "Import Configuration",
       "export_dialog_title": "Export Configuration",
       "invalid_encoding_title": "Invalid Character Set",
-      "invalid_encoding_msg": "The character set '{encoding}' is not supported."
+      "invalid_encoding_msg": "The character set '{encoding}' is not supported.",
+      "reset_hints_btn": "Reset all dismissed hints",
+      "reset_hints_status": "Dismissed hints reset — click 'Save' to apply."
     },
     "jagged_warning": {
       "title": "Inconsistent Column Count Detected",
@@ -881,10 +879,11 @@
     },
     "import_integrity_warning": {
       "title": "Import Data Integrity Notice",
-      "decoding_errors": "• Decoding errors: {count:,} invalid byte sequence(s) could not be decoded with encoding '{encoding}' and were replaced with the replacement character \"\ufffd\".\n  Note: Saving (Ctrl+S) would permanently write these replacement characters to the file. Replacement characters (\"\ufffd\") cannot be recovered via \"Data → Repair Character Errors…\" — instead, re-open the file via \"File → Open…\" (Import Wizard) using the matching character encoding.",
-      "nul_bytes": "• NUL bytes: {count:,} embedded NUL byte(s) (\\x00) were replaced with \"\ufffd\".",
+      "decoding_errors": "• Decoding errors: {count:,} invalid byte sequence(s) could not be decoded with encoding '{encoding}' and were replaced with the replacement character \"�\".\n  Note: Saving (Ctrl+S) would permanently write these replacement characters to the file. Replacement characters (\"�\") cannot be recovered via \"Data → Repair Character Errors…\" — instead, re-open the file via \"File → Open…\" (Import Wizard) using the matching character encoding.",
+      "nul_bytes": "• NUL bytes: {count:,} embedded NUL byte(s) (\\x00) were replaced with \"�\".",
       "unclosed_quote": "• Unclosed quote at end of file: A quotation mark ({quote_char}) was not closed before EOF; trailing lines may have been merged into a single cell.",
       "suspicious_multiline": "• Suspiciously large multiline cell(s): {count:,} cell(s) contain more than {threshold:,} line breaks — this may indicate a missing or unescaped quote in the source file.",
+      "formula_errors": "• Spreadsheet formulas: {count:,} cell(s) contained formula error values (#DIV/0!, #VALUE!, #REF!, …) or missing cached results. XLSX/ODS import loads only the saved (cached) values, not the formulas themselves.",
       "ok_btn": "OK"
     },
     "oversized_cells_warning": {
@@ -1005,6 +1004,52 @@
       "raw_inspector_truncated": " (truncated at 64 KB cap)",
       "raw_inspector_error": "Could not read raw text: {error}",
       "raw_inspector_out_of_window": "Line {line} is outside the 25,000-row preview cache. A direct raw-text snippet is not available for this line."
+    },
+    "formula_wizard": {
+      "title": "Formula Assistant",
+      "title_with_code": "Formula Assistant & Expressions",
+      "columns_label": "Insert column reference (click to insert):",
+      "templates_label": "Quick templates:",
+      "tpl_concat": "Concatenate columns",
+      "tpl_concat_tip": "Joins two columns with a space",
+      "tpl_date": "Weekday / Week",
+      "tpl_date_tip": "Calculates the ISO week number of a date",
+      "tpl_if": "IF condition",
+      "tpl_if_tip": "Evaluates a condition and returns 'Yes' or 'No'",
+      "tpl_freq": "Count ID frequency",
+      "tpl_freq_tip": "Counts how often this value appears in the entire column",
+      "tpl_lookup": "Match another column",
+      "tpl_lookup_tip": "Checks whether the value exists in another column",
+      "lookup_source_label": "Value from column:",
+      "lookup_target_label": "Search in column:",
+      "error_policy_label": "On calculation errors in individual rows:",
+      "error_policy_null": "Leave empty (default — preserve numeric type)",
+      "error_policy_code": "Write error code (#DIV/0!, ...)",
+      "preview_btn": "Calculate Preview",
+      "large_table_preview_hint": "Whole-column lookup on a large table ({rows} rows): 'Apply' is ready immediately — click 'Calculate Preview' (or press Enter) for a 20-row preview.",
+      "filter_unfiltered_hint": "Note: Whole-column references ($A:$A) always count across all rows of the entire (unfiltered) table — identical in preview and execution.",
+      "constant_agg_card": "Total value: {value}  — Note: This formula does not depend on the current row; every row of the new column will receive the same value.",
+      "preview_col_result": "Result",
+      "preview_row_null_err": "(empty) — {reason}",
+      "preview_loading": "Calculating preview...",
+      "err_div_zero_tip": "Division by zero — tip: IFERROR(..., 0)",
+      "err_lookup_func_tip": "Unknown function '{name}' — for existence checks use the 'Match another column' template (COUNTIF)",
+      "err_unknown_func": "Unknown function '{name}'",
+      "err_unknown_name_tip": "Unknown name '{name}' — wrap text literals in quotes (e.g. \"{name}\")",
+      "err_col_out_of_range": "Column reference '{ref}' is outside the table (available: A–{max_col})",
+      "err_text_not_number": "Text '{value}' is not a number",
+      "err_value_tip": "Invalid value for this calculation (e.g. text instead of number or invalid date)",
+      "err_ref_tip": "Invalid cell or column reference",
+      "err_num_tip": "Invalid numeric result (e.g. overflow or invalid date)",
+      "err_na_tip": "Value not found (#N/A)",
+      "err_python_row": "Error in Python expression for this row"
+    },
+    "formula_detected": {
+      "title": "Formula Detected",
+      "msg": "It looks like you are typing a formula ({formula}).\n\nGrid cells store plain CSV values. Would you like to open the Formula Assistant to calculate an entire column?",
+      "dont_show_again": "Do not show again",
+      "open_wizard_btn": "Open Formula Assistant",
+      "save_as_text_btn": "Save as Text"
     }
   },
   "engine": {
@@ -1175,11 +1220,9 @@
       "err_invalid_num": "Numeric overflow or invalid result.",
       "err_na": "No matching value found (#N/A).",
       "err_circular_ref": "Circular reference detected (#CIRC!).",
-      "recalc_desc": "Recalculate formulas",
-      "recalc_start": "Recalculating {count:,} cell formula(s)...",
-      "recalc_progress": "Recalculating formulas ({done:,} / {total:,})...",
-      "recalc_done": "Recalculated {count:,} cell formula(s).",
-      "recalc_none": "No active cell formulas.",
+      "err_cross_row_ref": "Cross-row references ({ref_a} vs. {ref_b}) are not supported — formulas always apply per row.",
+      "err_cross_row_range": "Cross-row range reference ({ref}) is not supported — formulas always apply per row (for entire columns use e.g. $A:$A).",
+      "err_scalar_fallback_too_large": "This formula cannot be vectorized on {rows} rows (scalar limit: {limit} rows). Please use per-row functions or whole-column references such as $A:$A.",
       "blocked_python_symbol": "For security reasons, '{symbol}' is not permitted in Python/Polars expressions."
     },
     "operations": {
@@ -1254,7 +1297,8 @@
       "err_invalid_bool": "Invalid boolean value for recipe field '{field}': expected bool, got {actual_type}.",
       "err_invalid_int": "Invalid integer value for recipe field '{field}': expected int, got {actual_type}.",
       "err_invalid_field": "Invalid value for recipe field '{field}': {reason}",
-      "err_missing_field": "Required field '{field}' is missing in recipe."
+      "err_missing_field": "Required field '{field}' is missing in recipe.",
+      "err_legacy_autofill_formula": "Legacy auto_fill formula step for '{cols}' does not cover the entire column starting from row 1 and cannot be migrated automatically. Please replace it with a 'formula_column' step."
     },
     "csv_engine": {
       "new_csv": "New CSV",
@@ -1268,7 +1312,6 @@
       "fill_selection": "Fill selection",
       "filling_selection": "Filling selection...",
       "selection_filled": "Selection filled.",
-      "autofill_col_progress": "Auto-Fill '{col}' ({pct} %)...",
       "autofill_running": "Auto-Fill running...",
       "autofill_label": "Auto-Fill ({cols})",
       "autofill_done": "Auto-Fill finished.",

@@ -461,8 +461,6 @@ def test_53d_leading_equals_text_cell_async_full_load(qtbot: Any, tmp_path: Path
 
     with CsvEngine(temp_root=tmp_path / "tmp", memory_mode="eco") as eng:
         snap = eng.load_csv(cfg)
-        # Put a real active cell formula in row 1 whose display output exceeds 4,096 chars
-        snap = eng.set_cells([(1, snap.columns[1].col_id, '=REPT("Z", 5000)')])
         win = MainWindow(engine=eng, confirm_unsaved_on_close=False)
         qtbot.addWidget(win)
         win.resize(900, 400)
@@ -472,17 +470,13 @@ def test_53d_leading_equals_text_cell_async_full_load(qtbot: Any, tmp_path: Path
         view = win._table_view
         model.set_snapshot(snap)
         idx_eq = model.index(0, 1)
-        idx_formula = model.index(1, 1)
         qtbot.waitUntil(
             lambda: str(model.data(idx_eq, Qt.ItemDataRole.DisplayRole) or "").endswith("…"),
             timeout=5000,
         )
 
-        # Row 0 is plain text starting with '=' -> NOT an active formula!
+        # Row 0 is plain text starting with '=' -> truncated in display cache
         assert model.is_cell_truncated(0, 1) is True
-        assert model.has_formula_at(0, 1) is False
-        # Row 1 IS an active formula!
-        assert model.has_formula_at(1, 1) is True
 
         # FormulaBar must async-load the FULL 10,000-char text (not stay at 4,097 chars)
         view.setCurrentIndex(idx_eq)
@@ -506,11 +500,6 @@ def test_53d_leading_equals_text_cell_async_full_load(qtbot: Any, tmp_path: Path
         ed.setText("UPDATED_" + ed.text())
         view.commit_active_editor()
         assert eng.get_cell_value(0, snap.columns[1].col_id) == "UPDATED_" + eq_text
-
-        # Real formula cell keeps its formula string in FormulaBar without async overwrite
-        view.setCurrentIndex(idx_formula)
-        win._on_current_cell_changed(1, 1)
-        assert win.formula_bar.input_edit.text() == '=REPT("Z", 5000)'
 
         win.close()
         QThreadPool.globalInstance().waitForDone(5000)
@@ -779,9 +768,7 @@ def test_53d_formula_bar_and_editor_race_guards_shutdown_and_typing(
 def test_53d_preflight_sum_wide_table_and_recalc_cache_truncation(
     qtbot: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Medium 53d.6: Sum-based pre-flight for wide multi-IPC tables & recalc cache truncation."""
-    from PySide6.QtCore import Qt, QThreadPool
-
+    """Medium 53d.6: Sum-based pre-flight for wide multi-IPC tables."""
     import csv_editor.engine._giant_cell_guards as guards_mod
 
     # 6a: 40 string columns -> spans multiple column-group IPC files; verify sum triggers preflight
@@ -823,32 +810,6 @@ def test_53d_preflight_sum_wide_table_and_recalc_cache_truncation(
                 sorts=[SortSpec(col_id=col_first), SortSpec(col_id=col_last)],
             )
         assert exc_sort.value.operation == "sort"
-
-    # 6b: Reactive formula recalculation truncates >4,096-char result in PageCache
-    csv_f = _write_csv(tmp_path / "recalc_trunc.csv", ["src;dst", f"{'a' * 3000};"])
-    with CsvEngine(temp_root=tmp_path / "tmp_f", memory_mode="eco") as eng:
-        snap = eng.load_csv(CsvImportConfig(path=csv_f, delimiter=";", all_as_text=True))
-        snap = eng.set_cells([(0, snap.columns[1].col_id, "=CONCAT(A1, A1)")])
-        win = MainWindow(engine=eng, confirm_unsaved_on_close=False)
-        qtbot.addWidget(win)
-        win.show()
-        model = win._model
-        model.set_snapshot(snap)
-        idx_src = model.index(0, 0)
-        idx_dst = model.index(0, 1)
-        qtbot.waitUntil(
-            lambda: str(model.data(idx_dst, Qt.ItemDataRole.DisplayRole) or "").startswith("aaaa"),
-            timeout=5000,
-        )
-        # Edit A1 -> triggers reactive recalc of B1 -> _apply_recalc_updates_to_cache()
-        assert model.setData(idx_src, "b" * 3000, Qt.ItemDataRole.EditRole) is True
-        disp = str(model.data(idx_dst, Qt.ItemDataRole.DisplayRole))
-        assert len(disp) == DISPLAY_TRUNCATION_CHARS + 1
-        assert disp.startswith("bbbb") and disp.endswith("…")
-        assert model.is_cell_truncated(0, 1) is True
-
-        win.close()
-        QThreadPool.globalInstance().waitForDone(5000)
 
 
 def test_53d_utf8_char_stats_overhang_row_bytes_and_truncate_edge_cases(
@@ -914,8 +875,8 @@ def test_53d_utf8_char_stats_overhang_row_bytes_and_truncate_edge_cases(
         )
     assert diags_oh and diags_oh[0].max_row_bytes >= 350
 
-    # 7b: truncate_oversized_cells() recalculates dependent formulas, ignores deleted rows,
-    # and skips rewriting columns whose oversized base cells are already overridden short.
+    # 7b: truncate_oversized_cells() ignores deleted rows and skips rewriting columns
+    # whose oversized base cells are already overridden short.
     p_tr = _write_csv(
         tmp_path / "tr_edge.csv",
         [
@@ -926,10 +887,7 @@ def test_53d_utf8_char_stats_overhang_row_bytes_and_truncate_edge_cases(
     )
     with CsvEngine(temp_root=tmp_path / "tmp_tr", memory_mode="eco") as eng:
         snap = eng.load_csv(CsvImportConfig(path=p_tr, delimiter=";", all_as_text=True))
-        c_txt, c_len, c_other = [c.col_id for c in snap.columns]
-        # Formula depending on c_txt
-        snap = eng.set_cells([(0, c_len, "=LEN(A1)")])
-        assert eng.get_cell_value(0, c_len) == 200
+        c_txt, _c_len, c_other = [c.col_id for c in snap.columns]
         # Override c_other row 0 with short string -> c_other has NO live oversized cells now
         snap = eng.set_cells([(0, c_other, "tiny")])
         other_ipc_before = snap.columns[2].ipc_path
@@ -941,8 +899,6 @@ def test_53d_utf8_char_stats_overhang_row_bytes_and_truncate_edge_cases(
         # Only row 0 c_txt was live & oversized (deleted row 1 & overridden c_other excluded)
         assert count == 1
         assert eng.get_cell_value(0, c_txt) == "A" * 50
-        # Dependent formula recalculated immediately!
-        assert eng.get_cell_value(0, c_len) == 50
         # c_other IPC file was NOT needlessly rewritten!
         assert snap2.columns[2].ipc_path == other_ipc_before
 
@@ -1238,3 +1194,40 @@ def test_53_preflight_catches_63mib_and_64mib_batches_at_768mib_ram() -> None:
     _giant_cell_guards.check_operation_memory_preflight(
         "export", 500 * 1024, available_bytes=512 * mib
     )
+
+
+def test_53d_polars_headroom_threshold_switches_to_pyarrow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """53d: Polars max-file threshold uses 30% (typed) / 22% (all_as_text) of RAM headroom."""
+    mib = 1024 * 1024
+    p = _write_csv(tmp_path / "headroom_routing.csv", ["id;txt", "1;ok"])
+
+    # 2.5 GiB available -> 2.0 GiB headroom above 512 MiB OS reserve:
+    # - typed (`all_as_text=False`): 30% = 614.4 MiB -> 500 MiB uses Polars, 700 MiB uses PyArrow
+    # - text  (`all_as_text=True`):  22% = 450.5 MiB -> 400 MiB uses Polars, 500 MiB uses PyArrow
+    class _FakeVM25:
+        available = int(2.5 * 1024 * mib)
+
+    monkeypatch.setattr(importer.psutil, "virtual_memory", lambda: _FakeVM25())
+    monkeypatch.setattr(
+        importer,
+        "prescan_utf8_quote_safety",
+        lambda *_a, **_kw: (True, None),
+    )
+
+    cfg_typed = CsvImportConfig(path=p, delimiter=";", encoding="utf-8", all_as_text=False)
+    cfg_text = CsvImportConfig(path=p, delimiter=";", encoding="utf-8", all_as_text=True)
+
+    assert importer._choose_fast_import_backend(cfg_typed, p, 500 * mib, "auto")[0] == "polars"
+    assert importer._choose_fast_import_backend(cfg_typed, p, 700 * mib, "auto")[0] == "pyarrow"
+    assert importer._choose_fast_import_backend(cfg_text, p, 400 * mib, "auto")[0] == "polars"
+    assert importer._choose_fast_import_backend(cfg_text, p, 500 * mib, "auto")[0] == "pyarrow"
+
+    # Tight RAM (512 MiB avail -> 0 headroom): <= 16 MiB uses Polars, > 16 MiB PyArrow
+    class _FakeVM512:
+        available = 512 * mib
+
+    monkeypatch.setattr(importer.psutil, "virtual_memory", lambda: _FakeVM512())
+    assert importer._choose_fast_import_backend(cfg_text, p, 16 * mib, "auto")[0] == "polars"
+    assert importer._choose_fast_import_backend(cfg_text, p, 32 * mib, "auto")[0] == "pyarrow"

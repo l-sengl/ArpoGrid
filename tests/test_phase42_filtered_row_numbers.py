@@ -61,7 +61,7 @@ def test_filter_only_unfiltered_row_numbers_without_base_row_ids(tmp_path: Path)
         assert len(reader.schema) == 1
         assert reader.schema.field(0).name == "row_id"
 
-        data, _forms, row_nums = engine.fetch_page_bundle(0, 20, [c_id])
+        data, row_nums = engine.fetch_page_bundle(0, 20, [c_id])
         assert data[c_id] == [1, 5, 11, 20, 42]
         assert row_nums == [1, 5, 11, 20, 42]
 
@@ -71,12 +71,12 @@ def test_filter_only_unfiltered_row_numbers_without_base_row_ids(tmp_path: Path)
             [SortSpec(col_id=c_id, descending=True)],
         )
         assert snap_fs.visible_rows == 5
-        _d_s, _f_s, row_nums_sorted = engine.fetch_page_bundle(0, 20, [c_id])
+        _d_s, row_nums_sorted = engine.fetch_page_bundle(0, 20, [c_id])
         assert row_nums_sorted is None
 
         # Unfiltered -> row_nums is None
         engine.apply_filters_and_sort([], [])
-        _d_u, _f_u, row_nums_unfilt = engine.fetch_page_bundle(0, 20, [c_id])
+        _d_u, row_nums_unfilt = engine.fetch_page_bundle(0, 20, [c_id])
         assert row_nums_unfilt is None
 
 
@@ -111,14 +111,14 @@ def test_filter_only_with_deletes_and_inserted_rows_never_exposes_inserted_bit(
         assert reader.schema == ROW_ID_WITH_BASE_IDX_SCHEMA
         assert reader.schema.get_field_index(BASE_ROW_IDX_COL) == 1
 
-        data, _forms, row_nums = engine.fetch_page_bundle(0, 20, [c_id])
+        data, row_nums = engine.fetch_page_bundle(0, 20, [c_id])
         assert data[c_id] == [1, 901, 5, 11, 20]
         assert row_nums == [1, 2, 4, 10, 19]
         assert all(n < INSERTED_ROW_BIT for n in row_nums)
 
         # Now delete a visible row WHILE filtered (delete visual row 1 -> unfiltered row 2)
         engine.delete_visual_rows([slice(1, 2)])
-        data2, _f2, row_nums2 = engine.fetch_page_bundle(0, 20, [c_id])
+        data2, row_nums2 = engine.fetch_page_bundle(0, 20, [c_id])
         assert data2[c_id] == [1, 5, 11, 20]
         assert row_nums2 == [1, 3, 9, 18]
 
@@ -126,7 +126,7 @@ def test_filter_only_with_deletes_and_inserted_rows_never_exposes_inserted_bit(
         cur_total = engine.current_snapshot.total_rows
         cur_vis = engine.current_snapshot.visible_rows
         engine.materialize_and_set_cells([(cur_vis, 0, 999)])
-        data3, _f3, row_nums3 = engine.fetch_page_bundle(0, 20, [c_id])
+        data3, row_nums3 = engine.fetch_page_bundle(0, 20, [c_id])
         assert data3[c_id] == [1, 5, 11, 20, 999]
         assert row_nums3 == [1, 3, 9, 18, cur_total + 1]
         assert all(n < INSERTED_ROW_BIT for n in row_nums3)
@@ -135,7 +135,7 @@ def test_filter_only_with_deletes_and_inserted_rows_never_exposes_inserted_bit(
         # and never exposes INSERTED_ROW_BIT: inserted at visual row 1 (unfiltered row 3), shifting
         # subsequent unfiltered row numbers by +1.
         engine.insert_rows(1, count=1)
-        _d4, _f4, row_nums4 = engine.fetch_page_bundle(0, 20, [c_id])
+        _d4, row_nums4 = engine.fetch_page_bundle(0, 20, [c_id])
         assert row_nums4 == [1, 3, 4, 10, 19, cur_total + 2]
         assert all(n < INSERTED_ROW_BIT for n in row_nums4)
 
@@ -156,24 +156,24 @@ def test_filter_only_row_numbers_stay_synced_after_nth_delete_and_dedup(tmp_path
         c_k, c_tag = snap0.columns[0].col_id, snap0.columns[1].col_id
 
         engine.apply_filters_and_sort([FilterCondition(col_id=c_tag, op="equals", value="yes")], [])
-        assert engine.fetch_page_bundle(0, 20)[2] == [2, 4, 6, 8, 10, 12]
+        assert engine.fetch_page_bundle(0, 20)[1] == [2, 4, 6, 8, 10, 12]
 
         # Delete every 2nd visible row starting at offset 0 (removes original rows 2, 6, 10)
         engine.delete_every_nth_row(n=2, offset=0, on_visible_only=True)
         # Remaining unfiltered: [1, 3, 4, 5, 7, 8, 9, 11, 12] -> 4 is #3, 8 is #6, 12 is #9
-        assert engine.fetch_page_bundle(0, 20)[2] == [3, 6, 9]
+        assert engine.fetch_page_bundle(0, 20)[1] == [3, 6, 9]
 
         # Undo & test on_visible_only=False (deletes base 0,2,4,6,8,10 -> 1-based odd rows!)
         engine.undo()
         engine.delete_every_nth_row(n=2, offset=0, on_visible_only=False)
         # Remaining unfiltered rows are original even rows [2, 4, 6, 8, 10, 12] -> now 1..6!
-        assert engine.fetch_page_bundle(0, 20)[2] == [1, 2, 3, 4, 5, 6]
+        assert engine.fetch_page_bundle(0, 20)[1] == [1, 2, 3, 4, 5, 6]
 
         # Undo and test deduplicate while filtered (keeps first 6 rows -> visible are 2, 4, 6)
         engine.undo()
         _snap_d, removed = engine.deduplicate([c_k], keep="first")
         assert removed == 6
-        assert engine.fetch_page_bundle(0, 20)[2] == [2, 4, 6]
+        assert engine.fetch_page_bundle(0, 20)[1] == [2, 4, 6]
 
 
 def test_find_visual_row_for_unfiltered_row_ologn_multibatch(tmp_path: Path) -> None:

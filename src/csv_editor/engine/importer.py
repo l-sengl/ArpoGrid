@@ -27,8 +27,10 @@ import pyarrow.compute as pc
 import pyarrow.csv as pa_csv
 
 from csv_editor.engine._giant_cell_guards import (
+    POLARS_SMALL_FILE_FLOOR_BYTES,
     build_row_memory_limit_error,
     compute_gang2_record_char_limit,
+    compute_polars_max_file_bytes,
     iter_csv_rows_streaming_truncated,
     measure_string_series_cell_stats,
     prescan_utf8_quote_safety,
@@ -738,7 +740,7 @@ def _rows_to_columns(
 
 _FAST_IMPORT_MIN_FREE_RAM: int = 512 * 1024 * 1024
 _FAST_IMPORT_ECO_MIN_FREE_RAM: int = 256 * 1024 * 1024
-_FAST_IMPORT_POLARS_SMALL_FILE_BYTES: int = 128 * 1024 * 1024
+_FAST_IMPORT_POLARS_SMALL_FILE_BYTES: int = POLARS_SMALL_FILE_FLOOR_BYTES
 _FAST_IMPORT_PREFIX_BYTES: int = 65_536
 _FAST_IMPORT_FIRST_ROW_MAX_BYTES: int = 4 * 1024 * 1024
 _FAST_IMPORT_ENCODINGS = frozenset({"utf-8", "utf8", "utf-8-sig", "utf8-sig"})
@@ -1337,11 +1339,16 @@ def _choose_fast_import_backend(
         if in_quotes_eof:
             return None, False
 
+    polars_max_bytes = compute_polars_max_file_bytes(
+        all_as_text=cfg.all_as_text,
+        available_bytes=avail,
+        small_file_floor=_FAST_IMPORT_POLARS_SMALL_FILE_BYTES,
+    )
     can_use_polars = (
         is_utf8
         and memory_mode != "eco"
         and avail >= effective_min_ram
-        and total_bytes <= max(_FAST_IMPORT_POLARS_SMALL_FILE_BYTES, int(avail * 0.45))
+        and total_bytes <= polars_max_bytes
     )
     if can_use_polars:
         # Phase 53c (Option D): for large files (> max(64 MiB, headroom / 12)), run O(1)-RAM

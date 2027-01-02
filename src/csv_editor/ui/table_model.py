@@ -168,7 +168,6 @@ class VirtualCsvTableModel(QAbstractTableModel):
 
     snapshot_changed = Signal(object)
     page_fetch_failed = Signal(int, str)
-    formula_cell_entered = Signal(int, int, str)
 
     def __init__(
         self,
@@ -233,12 +232,7 @@ class VirtualCsvTableModel(QAbstractTableModel):
         self._page_row_numbers: dict[int, list[int]] = {}
         self._page_row_num_bytes: dict[int, int] = {}
         self._cached_bytes: int = 0
-        self._page_formulas: dict[int, dict[tuple[int, str], str]] = {}
         self._page_truncated: dict[int, set[tuple[int, str]]] = {}
-        self._known_formulas: dict[tuple[int, str], str] = {}
-        self._formulas_by_snapshot_key: OrderedDict[
-            tuple[int, object, object], dict[tuple[int, str], str]
-        ] = OrderedDict()
 
         self._fetcher = DebouncedPageFetcher(
             engine=engine,
@@ -520,17 +514,6 @@ class VirtualCsvTableModel(QAbstractTableModel):
             return False
         return (row, self._col_ids[col]) in trunc
 
-    def has_formula_at(self, row: int, col: int) -> bool:
-        """O(1) Main-Thread check whether ``(row, col)`` holds an active cell formula."""
-        if not (0 <= row < self._row_count and 0 <= col < self._col_count):
-            return False
-        col_id = self._col_ids[col]
-        if (row, col_id) in self._known_formulas:
-            return True
-        page_idx = row // self._page_size
-        pf = self._page_formulas.get(page_idx)
-        return bool(pf is not None and (row, col_id) in pf)
-
     def has_truncated_in_ranges(
         self, ranges: Sequence[tuple[int, int, int, int]]
     ) -> bool:
@@ -576,7 +559,6 @@ class VirtualCsvTableModel(QAbstractTableModel):
 
     def _evict_page(self, page_idx: int) -> None:
         self._page_cache.pop(page_idx, None)
-        self._page_formulas.pop(page_idx, None)
         self._page_truncated.pop(page_idx, None)
         self._page_row_numbers.pop(page_idx, None)
         col_bytes = self._page_col_bytes.pop(page_idx, None)
@@ -625,10 +607,6 @@ class VirtualCsvTableModel(QAbstractTableModel):
                         page.pop(cid, None)
                         removed_b = col_bytes.pop(cid, 0)
                         self._cached_bytes = max(0, self._cached_bytes - removed_b)
-                        pf = self._page_formulas.get(p_idx)
-                        if pf:
-                            for fk in [k for k in pf if k[1] == cid]:
-                                pf.pop(fk, None)
 
     @staticmethod
     def _build_header_labels(snapshot: TableSnapshot) -> tuple[str, ...]:
@@ -746,23 +724,6 @@ class VirtualCsvTableModel(QAbstractTableModel):
         self.apply_snapshot(new_snap)
         return True
 
-    @staticmethod
-    def _formula_cache_key(snapshot: TableSnapshot) -> tuple[int, object, object]:
-        return (
-            snapshot.overlay_version,
-            snapshot.base_row_ids_path,
-            snapshot.view_row_ids_path,
-        )
-
-    def _remember_known_formulas(self, snapshot: TableSnapshot | None) -> None:
-        if snapshot is None:
-            return
-        key = self._formula_cache_key(snapshot)
-        self._formulas_by_snapshot_key[key] = dict(self._known_formulas)
-        self._formulas_by_snapshot_key.move_to_end(key)
-        while len(self._formulas_by_snapshot_key) > 32:
-            self._formulas_by_snapshot_key.popitem(last=False)
-
     def set_snapshot(self, snapshot: TableSnapshot | None) -> None:
         """Reset the model to display `snapshot` and clear the LRU page cache."""
         self.beginResetModel()
@@ -780,14 +741,7 @@ class VirtualCsvTableModel(QAbstractTableModel):
         self._page_row_numbers.clear()
         self._page_row_num_bytes.clear()
         self._cached_bytes = 0
-        self._page_formulas.clear()
         self._page_truncated.clear()
-        if snapshot is None or snapshot.overlay_version == 0:
-            self._formulas_by_snapshot_key.clear()
-            self._known_formulas.clear()
-        else:
-            cached_f = self._formulas_by_snapshot_key.get(self._formula_cache_key(snapshot))
-            self._known_formulas = dict(cached_f) if cached_f is not None else {}
         self._snapshot = snapshot
         self._filtered_unsorted = new_filtered_unsorted
 
@@ -900,9 +854,6 @@ class VirtualCsvTableModel(QAbstractTableModel):
             )
 
         self.invalidate_cache()
-        cached_f = self._formulas_by_snapshot_key.get(self._formula_cache_key(snapshot))
-        if cached_f is not None:
-            self._known_formulas = dict(cached_f)
         self.snapshot_changed.emit(snapshot)
 
     def apply_snapshot_with_fill_patch(
@@ -916,8 +867,6 @@ class VirtualCsvTableModel(QAbstractTableModel):
         old_snap = self._snapshot
         if (
             old_snap is None
-            or value.startswith("=")
-            or self._known_formulas
             or snapshot.active_filters
             or snapshot.active_sorts
             or old_snap.active_filters
@@ -1001,9 +950,7 @@ class VirtualCsvTableModel(QAbstractTableModel):
         self._page_row_numbers.clear()
         self._page_row_num_bytes.clear()
         self._cached_bytes = 0
-        self._page_formulas.clear()
         self._page_truncated.clear()
-        self._known_formulas.clear()
         if self._row_count > 0 and self._col_count > 0:
             self.dataChanged.emit(
                 self.index(0, 0),
@@ -1200,16 +1147,6 @@ class VirtualCsvTableModel(QAbstractTableModel):
             )
 
         page_idx = row // self._page_size
-        if role == Qt.ItemDataRole.EditRole:
-            known_formula = self._known_formulas.get((row, col_id))
-            if known_formula is not None:
-                return known_formula
-            page_formulas = self._page_formulas.get(page_idx)
-            if page_formulas is not None:
-                cached_formula = page_formulas.get((row, col_id))
-                if cached_formula is not None:
-                    return cached_formula
-
         page = self._page_cache.get(page_idx)
         if page is not None:
             self._page_cache.move_to_end(page_idx)
@@ -1369,11 +1306,9 @@ class VirtualCsvTableModel(QAbstractTableModel):
         )
         self._sort_directions = {s.col_id: s.descending for s in new_snap.active_sorts}
 
-        # Resolve display value (for formulas or numeric columns, read evaluated/coerced value)
+        # Resolve display value (for numeric columns, read coerced value)
         target_col_id = new_col_ids[edit_col]
-        if (isinstance(raw_value, str) and raw_value.startswith("=")) or self._col_is_numeric[
-            edit_col
-        ]:
+        if self._col_is_numeric[edit_col]:
             fetched = self._engine.fetch_page(edit_row, 1, [target_col_id]).get(target_col_id)
             display_val = fetched[0] if fetched else raw_value
         else:
@@ -1453,21 +1388,8 @@ class VirtualCsvTableModel(QAbstractTableModel):
                             self._cached_bytes = max(0, self._cached_bytes - old_rb + new_rb)
 
         edit_page_idx = edit_row // self._page_size
-        if isinstance(raw_value, str) and raw_value.startswith("="):
-            self._known_formulas[(edit_row, target_col_id)] = raw_value
-            if edit_page_idx in self._page_formulas:
-                self._page_formulas[edit_page_idx][(edit_row, target_col_id)] = raw_value
-        else:
-            self._known_formulas.pop((edit_row, target_col_id), None)
-            if edit_page_idx in self._page_formulas:
-                self._page_formulas[edit_page_idx].pop((edit_row, target_col_id), None)
-        self._remember_known_formulas(new_snap)
-
         self._patch_cached_cell(edit_page_idx, edit_row, target_col_id, display_val)
 
-        dep_bounds = self._apply_recalc_updates_to_cache(
-            new_snap, skip_coord=(edit_row, edit_col)
-        )
         self._evict_if_needed(keep_page=edit_page_idx)
         self._requeue_in_flight_pages(prior_in_flight)
 
@@ -1494,19 +1416,7 @@ class VirtualCsvTableModel(QAbstractTableModel):
                 Qt.ItemDataRole.TextAlignmentRole,
             ],
         )
-        if dep_bounds is not None:
-            r_min, c_min, r_max, c_max = dep_bounds
-            self.dataChanged.emit(
-                self.index(r_min, c_min),
-                self.index(r_max, c_max),
-                [
-                    Qt.ItemDataRole.DisplayRole,
-                    Qt.ItemDataRole.TextAlignmentRole,
-                ],
-            )
         self.snapshot_changed.emit(new_snap)
-        if isinstance(raw_value, str) and raw_value.startswith("="):
-            self.formula_cell_entered.emit(edit_row, edit_col, raw_value)
 
     def _patch_cached_cell(
         self,
@@ -1534,39 +1444,6 @@ class VirtualCsvTableModel(QAbstractTableModel):
                 pt.discard((row, col_id))
         col_vals[local_row] = cached_disp
         self._update_cached_cell_bytes(page_idx, col_id, old_val, cached_disp)
-
-    def _apply_recalc_updates_to_cache(
-        self,
-        snapshot: TableSnapshot,
-        *,
-        skip_coord: tuple[int, int] | None = None,
-    ) -> tuple[int, int, int, int] | None:
-        """Patch cached viewport pages with reactive formula recalc updates (O(1) when none)."""
-        updates = self._engine.get_recalc_updates_for_snapshot(snapshot)
-        if not updates:
-            return None
-        r_min = r_max = c_min = c_max = -1
-        for u_col_id, u_row, u_val in updates:
-            u_col = self._col_id_to_idx.get(u_col_id)
-            if u_col is None or u_row < 0 or u_row >= self._row_count:
-                continue
-            p_idx = u_row // self._page_size
-            self._patch_cached_cell(p_idx, u_row, u_col_id, u_val)
-            if skip_coord is not None and (u_row, u_col) == skip_coord:
-                continue
-            if r_min < 0:
-                r_min = r_max = u_row
-                c_min = c_max = u_col
-            else:
-                if u_row < r_min:
-                    r_min = u_row
-                if u_row > r_max:
-                    r_max = u_row
-                if u_col < c_min:
-                    c_min = u_col
-                if u_col > c_max:
-                    c_max = u_col
-        return (r_min, c_min, r_max, c_max) if r_min >= 0 else None
 
     def setData(
         self,
@@ -1628,29 +1505,15 @@ class VirtualCsvTableModel(QAbstractTableModel):
         )
         self._requeue_in_flight_pages(prior_in_flight)
 
-        if (isinstance(value, str) and value.startswith("=")) or self._col_is_numeric[col]:
+        if self._col_is_numeric[col]:
             fetched = self._engine.fetch_page(row, 1, [col_id]).get(col_id)
             display_val = fetched[0] if fetched else value
         else:
             display_val = value
 
-        # Patch the cached page & formula cache in-place so the edited cell updates immediately
+        # Patch the cached page in-place so the edited cell updates immediately
         page_idx = row // self._page_size
-        if isinstance(value, str) and value.startswith("="):
-            self._known_formulas[(row, col_id)] = value
-            if page_idx in self._page_formulas:
-                self._page_formulas[page_idx][(row, col_id)] = value
-        else:
-            self._known_formulas.pop((row, col_id), None)
-            if page_idx in self._page_formulas:
-                self._page_formulas[page_idx].pop((row, col_id), None)
-        self._remember_known_formulas(new_snap)
-
         self._patch_cached_cell(page_idx, row, col_id, display_val)
-
-        dep_bounds = self._apply_recalc_updates_to_cache(
-            new_snap, skip_coord=(row, col)
-        )
         self._evict_if_needed(keep_page=page_idx)
 
         self.dataChanged.emit(
@@ -1662,26 +1525,13 @@ class VirtualCsvTableModel(QAbstractTableModel):
                 Qt.ItemDataRole.TextAlignmentRole,
             ],
         )
-        if dep_bounds is not None:
-            r_min, c_min, r_max, c_max = dep_bounds
-            self.dataChanged.emit(
-                self.index(r_min, c_min),
-                self.index(r_max, c_max),
-                [
-                    Qt.ItemDataRole.DisplayRole,
-                    Qt.ItemDataRole.TextAlignmentRole,
-                ],
-            )
         self.snapshot_changed.emit(new_snap)
-        if isinstance(value, str) and value.startswith("="):
-            self.formula_cell_entered.emit(row, col, value)
         return True
 
     def _store_page(
         self,
         page_idx: int,
         page_data: dict[str, list[Any]],
-        page_formulas: dict[tuple[int, str], str] | None = None,
         page_row_numbers: list[int] | None = None,
         *,
         col_byte_estimates: Mapping[str, int] | None = None,
@@ -1731,15 +1581,6 @@ class VirtualCsvTableModel(QAbstractTableModel):
             if old_rb:
                 self._cached_bytes = max(0, self._cached_bytes - old_rb)
 
-        if page_formulas:
-            existing_f = self._page_formulas.get(page_idx)
-            if existing_f is None:
-                self._page_formulas[page_idx] = dict(page_formulas)
-            else:
-                existing_f.update(page_formulas)
-        elif existing is None:
-            self._page_formulas.pop(page_idx, None)
-
         fetched_cols = set(page_data.keys())
         existing_trunc = self._page_truncated.get(page_idx)
         if existing_trunc is not None:
@@ -1766,28 +1607,20 @@ class VirtualCsvTableModel(QAbstractTableModel):
     def _on_page_loaded(self, generation: int, page_idx: int, payload: object) -> None:
         if generation != self._generation:
             return
-        page_formulas: dict[tuple[int, str], str] | None = None
         page_row_numbers: list[int] | None = None
         col_byte_estimates: Mapping[str, int] | None = None
         row_numbers_bytes: int | None = None
         truncated_cells: frozenset[tuple[int, str]] | None = None
         if isinstance(payload, PreparedPagePayload):
             page_data = payload.page_data
-            page_formulas = payload.page_formulas
             page_row_numbers = payload.page_row_numbers
             col_byte_estimates = payload.col_byte_estimates
             row_numbers_bytes = payload.row_numbers_bytes
             truncated_cells = payload.truncated_cells
-        elif isinstance(payload, tuple) and len(payload) == 3 and isinstance(payload[0], dict):
-            page_data = payload[0]
-            if isinstance(payload[1], dict):
-                page_formulas = payload[1]
-            if isinstance(payload[2], list):
-                page_row_numbers = payload[2]
         elif isinstance(payload, tuple) and len(payload) == 2 and isinstance(payload[0], dict):
             page_data = payload[0]
-            if isinstance(payload[1], dict):
-                page_formulas = payload[1]
+            if isinstance(payload[1], list):
+                page_row_numbers = payload[1]
         elif isinstance(payload, dict):
             page_data = payload
         else:
@@ -1795,7 +1628,6 @@ class VirtualCsvTableModel(QAbstractTableModel):
         self._store_page(
             page_idx,
             page_data,
-            page_formulas,
             page_row_numbers,
             col_byte_estimates=col_byte_estimates,
             row_numbers_bytes=row_numbers_bytes,

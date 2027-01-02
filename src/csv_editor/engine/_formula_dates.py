@@ -14,6 +14,7 @@ from __future__ import annotations
 import datetime
 import math
 import re
+from collections.abc import Callable
 from typing import Any
 
 import polars as pl
@@ -208,15 +209,23 @@ def _require_calc_date(val: Any) -> datetime.date:
     return d
 
 
-def build_parse_calc_date_expr(val_expr: pl.Expr, kind: str) -> pl.Expr:
+def build_parse_calc_date_expr(
+    val_expr: pl.Expr,
+    kind: str,
+    *,
+    stage_fn: Callable[[pl.Expr], pl.Expr] | None = None,
+) -> pl.Expr:
     """Build a vectorized Polars `pl.Date` expression matching `parse_calc_date_scalar`."""
     if kind == "bool":
         return pl.lit(None, dtype=pl.Date)
 
+    def _s(e: pl.Expr) -> pl.Expr:
+        return stage_fn(e) if stage_fn is not None else e
+
     if kind == "num":
-        f = val_expr.cast(pl.Float64, strict=False)
+        f = _s(val_expr.cast(pl.Float64, strict=False))
         in_range = f.is_finite() & (f >= 0.0) & (f <= 2_958_465.0)
-        days = pl.when(in_range).then(f.floor()).otherwise(None).cast(pl.Int32, strict=False)
+        days = _s(pl.when(in_range).then(f.floor()).otherwise(None).cast(pl.Int32, strict=False))
         adj_days = (
             pl.when((days >= 1) & (days < 60))
             .then(days + 1)
@@ -228,21 +237,24 @@ def build_parse_calc_date_expr(val_expr: pl.Expr, kind: str) -> pl.Expr:
 
     # String or mixed column: reuse dates.py vectorized UTC-offset normalization, plus Excel serial
     # fallback for arbitrary expressions (including literals or nested string formulas).
-    raw_str = val_expr.cast(pl.String, strict=False).str.strip_chars()
-    cleaned = raw_str.str.replace(r"(\d{2}:\d{2}:\d{2})\.\d+", "$1")
-    cleaned = cleaned.str.replace(r"(\d{2}:\d{2}(?::\d{2})?)(?:[Zz]|[+-]\d{2}:?\d{2})$", "$1")
-    cleaned = pl.when(cleaned.str.len_chars() == 0).then(None).otherwise(cleaned)
+    raw_str = _s(val_expr.cast(pl.String, strict=False).str.strip_chars())
+    cleaned = _s(
+        raw_str.str.replace(r"(\d{2}:\d{2}:\d{2})\.\d+", "$1").str.replace(
+            r"(\d{2}:\d{2}(?::\d{2})?)(?:[Zz]|[+-]\d{2}:?\d{2})$", "$1"
+        )
+    )
+    cleaned = _s(pl.when(cleaned.str.len_chars() == 0).then(None).otherwise(cleaned))
 
-    dt_parsed = coalesce_datetime_formats_expr(cleaned, _SCALAR_DATE_FORMATS)
+    dt_parsed = _s(coalesce_datetime_formats_expr(cleaned, _SCALAR_DATE_FORMATS))
     dt_candidates: list[pl.Expr] = [
         apply_tz_utc_normalization(dt_parsed, raw_str).cast(pl.Date),
         pl.when(cleaned.str.contains(r"^\d{8}$"))
         .then(cleaned.str.to_date("%Y%m%d", strict=False))
         .otherwise(None),
     ]
-    serial_num = cleaned.str.replace(",", ".", literal=True).cast(pl.Float64, strict=False)
+    serial_num = _s(cleaned.str.replace(",", ".", literal=True).cast(pl.Float64, strict=False))
     s_in_range = serial_num.is_finite() & (serial_num >= 0.0) & (serial_num <= 2_958_465.0)
-    s_days = (
+    s_days = _s(
         pl.when(s_in_range)
         .then(serial_num.floor())
         .otherwise(None)
@@ -418,12 +430,18 @@ def build_date_from_ymd_expr(
     y_expr: pl.Expr,
     m_expr: pl.Expr,
     d_expr: pl.Expr,
+    *,
+    stage_fn: Callable[[pl.Expr], pl.Expr] | None = None,
 ) -> tuple[pl.Expr, pl.Expr]:
     """Vectorized Polars `DATE(year; month; day)` -> `(iso_str_expr, num_err_expr)`."""
-    y_f = y_expr.cast(pl.Float64, strict=False)
-    m_f = m_expr.cast(pl.Float64, strict=False)
-    d_f = d_expr.cast(pl.Float64, strict=False)
-    in_bounds = (
+
+    def _s(e: pl.Expr) -> pl.Expr:
+        return stage_fn(e) if stage_fn is not None else e
+
+    y_f = _s(y_expr.cast(pl.Float64, strict=False))
+    m_f = _s(m_expr.cast(pl.Float64, strict=False))
+    d_f = _s(d_expr.cast(pl.Float64, strict=False))
+    in_bounds = _s(
         y_f.is_finite()
         & m_f.is_finite()
         & d_f.is_finite()
@@ -432,24 +450,24 @@ def build_date_from_ymd_expr(
         & (m_f.abs() <= 1e7)
         & (d_f.abs() <= 1e7)
     )
-    y_i = pl.when(in_bounds).then(y_f).otherwise(2000.0).cast(pl.Int64, strict=False)
-    m_i = pl.when(in_bounds).then(m_f).otherwise(1.0).cast(pl.Int64, strict=False)
-    d_i = pl.when(in_bounds).then(d_f).otherwise(1.0).cast(pl.Int64, strict=False)
+    y_i = _s(pl.when(in_bounds).then(y_f).otherwise(2000.0).cast(pl.Int64, strict=False))
+    m_i = _s(pl.when(in_bounds).then(m_f).otherwise(1.0).cast(pl.Int64, strict=False))
+    d_i = _s(pl.when(in_bounds).then(d_f).otherwise(1.0).cast(pl.Int64, strict=False))
 
     # Euclidean floor division for month overflow/underflow
-    m_zero = m_i - 1
-    y_delta = (m_zero.cast(pl.Float64) / 12.0).floor().cast(pl.Int64)
-    adj_y = y_i + y_delta
-    adj_m = m_zero - y_delta * 12 + 1
+    m_zero = _s(m_i - 1)
+    y_delta = _s((m_zero.cast(pl.Float64) / 12.0).floor().cast(pl.Int64))
+    adj_y = _s(y_i + y_delta)
+    adj_m = _s(m_zero - y_delta * 12 + 1)
 
-    valid_ym = in_bounds & (y_i >= 0) & (y_i <= 9999) & (adj_y >= 1) & (adj_y <= 9999)
+    valid_ym = _s(in_bounds & (y_i >= 0) & (y_i <= 9999) & (adj_y >= 1) & (adj_y <= 9999))
     safe_y = pl.when(valid_ym).then(adj_y).otherwise(2000).cast(pl.Int32)
     safe_m = pl.when(valid_ym).then(adj_m).otherwise(1).cast(pl.Int8)
     base_d32 = pl.date(safe_y, safe_m, pl.lit(1, dtype=pl.Int8)).cast(pl.Int32).cast(pl.Int64)
-    target_d32 = base_d32 + (d_i - 1)
-    valid_all = valid_ym & (target_d32 >= _MIN_DATE32) & (target_d32 <= _MAX_DATE32)
+    target_d32 = _s(base_d32 + (d_i - 1))
+    valid_all = _s(valid_ym & (target_d32 >= _MIN_DATE32) & (target_d32 <= _MAX_DATE32))
 
-    safe_d32 = pl.when(valid_all).then(target_d32).otherwise(0).cast(pl.Int32).cast(pl.Date)
+    safe_d32 = _s(pl.when(valid_all).then(target_d32).otherwise(0).cast(pl.Int32).cast(pl.Date))
     iso_str = pl.when(valid_all).then(safe_d32.dt.strftime("%Y-%m-%d")).otherwise(None)
     num_err = pl.when(~valid_all).then(pl.lit(ERR_NUM)).otherwise(None)
     return iso_str, num_err

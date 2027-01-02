@@ -1,4 +1,4 @@
-"""Shared Arrow/Polars type conversion, RowIndex streaming, and formula-map helpers.
+"""Shared Arrow/Polars type conversion, RowIndex streaming, and viewport page helpers.
 
 Internal shared module for `src/csv_editor/engine/` eliminating private cross-module
 imports between `csv_engine`, `overlay`, `formulas`, `operations`, `dates`, and `mojibake`.
@@ -787,47 +787,8 @@ def build_pid_membership(
 
 
 # ---------------------------------------------------------------------------
-# Formula-Map & Column Naming Helpers
+# Column Naming Helpers
 # ---------------------------------------------------------------------------
-
-
-def drop_formulas_for_columns(
-    cur_formulas: dict[str, dict[int, str]],
-    col_ids: Iterable[str],
-) -> dict[str, dict[int, str]] | None:
-    """Return a new formulas map with `col_ids` removed (CoW), or `None` if unchanged."""
-    remove_set = set(col_ids)
-    if not any(cid in cur_formulas for cid in remove_set):
-        return None
-    return {cid: fmap for cid, fmap in cur_formulas.items() if cid not in remove_set}
-
-
-def drop_formulas_for_edits(
-    cur_formulas: dict[str, dict[int, str]],
-    edits_by_col: Mapping[str, Iterable[int]],
-) -> dict[str, dict[int, str]] | None:
-    """Return a new formulas map with overwritten `(col_id, pid)` entries removed (CoW)."""
-    if not cur_formulas or not edits_by_col:
-        return None
-    out: dict[str, dict[int, str]] | None = None
-    for cid, pids in edits_by_col.items():
-        src_fmap = cur_formulas.get(cid)
-        if not src_fmap:
-            continue
-        col_copy: dict[int, str] | None = None
-        for pid in pids:
-            if pid in src_fmap:
-                if col_copy is None:
-                    col_copy = dict(src_fmap)
-                col_copy.pop(pid, None)
-        if col_copy is not None:
-            if out is None:
-                out = dict(cur_formulas)
-            if col_copy:
-                out[cid] = col_copy
-            else:
-                out.pop(cid, None)
-    return out
 
 
 def next_default_column_name(existing_names: set[str], target_1based_idx: int) -> str:
@@ -912,47 +873,9 @@ def get_cell_value_from_snapshot(
     return vals[0] if vals else None
 
 
-def fetch_page_formulas_from_snapshot(
-    snapshot: TableSnapshot,
-    formulas: Mapping[str, Mapping[int, str]],
-    temp_store: TempStore,
-    start_visual_row: int,
-    count: int,
-    col_ids: list[str] | None = None,
-) -> dict[tuple[int, str], str]:
-    """Fetch session-cached Calc formulas for a visual-row slice."""
-    start = max(0, start_visual_row)
-    if not formulas or count <= 0 or start >= snapshot.visible_rows:
-        return {}
-    allowed_cols = (
-        [c.col_id for c in snapshot.columns if c.col_id in formulas]
-        if col_ids is None
-        else [cid for cid in col_ids if cid in formulas]
-    )
-    if not allowed_cols:
-        return {}
-    actual_count = min(count, snapshot.visible_rows - start)
-    row_ids_path = active_row_ids_path(snapshot)
-    phys_ids: Sequence[int] = (
-        read_row_ids_slice(row_ids_path, start, actual_count, temp_store)
-        if row_ids_path is not None
-        else range(start, start + actual_count)
-    )
-    out: dict[tuple[int, str], str] = {}
-    for cid in allowed_cols:
-        col_fmap = formulas.get(cid)
-        if col_fmap:
-            for off, pid in enumerate(phys_ids):
-                f_str = col_fmap.get(pid)
-                if f_str is not None:
-                    out[(start + off, cid)] = f_str
-    return out
-
-
 def fetch_page_bundle_from_snapshot(
     snapshot: TableSnapshot,
     overlay: Mapping[str, Mapping[int, Any]],
-    formulas: Mapping[str, Mapping[int, str]],
     temp_store: TempStore,
     start_visual_row: int,
     count: int,
@@ -960,8 +883,8 @@ def fetch_page_bundle_from_snapshot(
     *,
     max_display_chars: int | None = None,
     truncated_out: set[tuple[int, str]] | None = None,
-) -> tuple[dict[str, list[Any]], dict[tuple[int, str], str], list[int] | None]:
-    """Fetch `(data, formulas, unfiltered_row_numbers_1based_or_None)` with a single row-ID read."""
+) -> tuple[dict[str, list[Any]], list[int] | None]:
+    """Fetch `(data, unfiltered_row_numbers_1based_or_None)` with a single row-ID read."""
     if col_ids is None:
         target_cols = snapshot.columns
     else:
@@ -969,10 +892,10 @@ def fetch_page_bundle_from_snapshot(
         target_cols = tuple(col_map[cid] for cid in col_ids if cid in col_map)
     filtered_only = is_filtered_unsorted(snapshot)
     if count <= 0 or snapshot.visible_rows <= 0:
-        return {c.col_id: [] for c in target_cols}, {}, ([] if filtered_only else None)
+        return {c.col_id: [] for c in target_cols}, ([] if filtered_only else None)
     start = max(0, start_visual_row)
     if start >= snapshot.visible_rows:
-        return {c.col_id: [] for c in target_cols}, {}, ([] if filtered_only else None)
+        return {c.col_id: [] for c in target_cols}, ([] if filtered_only else None)
     actual_count = min(count, snapshot.visible_rows - start)
     row_ids_path = active_row_ids_path(snapshot)
 
@@ -1004,21 +927,7 @@ def fetch_page_bundle_from_snapshot(
         truncated_out=truncated_out,
         visual_row_offset=start,
     )
-    out_formulas: dict[tuple[int, str], str] = {}
-    if formulas:
-        allowed_cols = (
-            [c.col_id for c in snapshot.columns if c.col_id in formulas]
-            if col_ids is None
-            else [cid for cid in col_ids if cid in formulas]
-        )
-        for cid in allowed_cols:
-            col_fmap = formulas.get(cid)
-            if col_fmap:
-                for off, pid in enumerate(phys_ids):
-                    f_str = col_fmap.get(pid)
-                    if f_str is not None:
-                        out_formulas[(start + off, cid)] = f_str
-    return data, out_formulas, row_numbers
+    return data, row_numbers
 
 
 def find_visual_row_for_unfiltered_row_from_snapshot(
@@ -1105,97 +1014,6 @@ def find_visual_row_for_unfiltered_row_from_snapshot(
         return (right_cand[0], False, right_cand[1] + 1)
     assert left_cand is not None
     return (left_cand[0], False, left_cand[1] + 1)
-
-
-def fetch_page_with_formulas_from_snapshot(
-    snapshot: TableSnapshot,
-    overlay: Mapping[str, Mapping[int, Any]],
-    formulas: Mapping[str, Mapping[int, str]],
-    temp_store: TempStore,
-    start_visual_row: int,
-    count: int,
-    col_ids: list[str] | None = None,
-    *,
-    max_display_chars: int | None = None,
-    truncated_out: set[tuple[int, str]] | None = None,
-) -> tuple[dict[str, list[Any]], dict[tuple[int, str], str]]:
-    """Fetch visual-row values and session-cached Calc formulas with a single row-ID lookup."""
-    if col_ids is None:
-        target_cols = snapshot.columns
-    else:
-        col_map = {c.col_id: c for c in snapshot.columns}
-        target_cols = tuple(col_map[cid] for cid in col_ids if cid in col_map)
-    if count <= 0 or snapshot.visible_rows <= 0:
-        return {c.col_id: [] for c in target_cols}, {}
-    start = max(0, start_visual_row)
-    if start >= snapshot.visible_rows:
-        return {c.col_id: [] for c in target_cols}, {}
-    actual_count = min(count, snapshot.visible_rows - start)
-    row_ids_path = active_row_ids_path(snapshot)
-    phys_ids: Sequence[int] = (
-        read_row_ids_slice(row_ids_path, start, actual_count, temp_store)
-        if row_ids_path is not None
-        else range(start, start + actual_count)
-    )
-    data = read_columns_for_physical_ids(
-        target_cols,
-        phys_ids,
-        temp_store,
-        overlay=overlay,
-        max_str_chars=max_display_chars,
-        truncated_out=truncated_out,
-        visual_row_offset=start,
-    )
-    out_formulas: dict[tuple[int, str], str] = {}
-    if formulas:
-        allowed_cols = (
-            [c.col_id for c in snapshot.columns if c.col_id in formulas]
-            if col_ids is None
-            else [cid for cid in col_ids if cid in formulas]
-        )
-        for cid in allowed_cols:
-            col_fmap = formulas.get(cid)
-            if col_fmap:
-                for off, pid in enumerate(phys_ids):
-                    f_str = col_fmap.get(pid)
-                    if f_str is not None:
-                        out_formulas[(start + off, cid)] = f_str
-    return data, out_formulas
-
-
-def resolve_cell_formula_pid_and_str(
-    snapshot: TableSnapshot,
-    formulas: Mapping[str, Mapping[int, str]],
-    temp_store: TempStore,
-    visual_row: int,
-    col_id: str,
-) -> tuple[int, str] | None:
-    """Resolve `(physical_row_id, formula_str)` for `(visual_row, col_id)`, or None."""
-    if visual_row < 0 or visual_row >= snapshot.visible_rows:
-        return None
-    col_fmap = formulas.get(col_id)
-    if not col_fmap:
-        return None
-    pid = resolve_visual_rows(snapshot, [visual_row], temp_store)[0]
-    formula = col_fmap.get(pid)
-    return (pid, formula) if formula else None
-
-
-def get_cell_formula_from_snapshot(
-    snapshot: TableSnapshot,
-    formulas: Mapping[str, Mapping[int, str]],
-    temp_store: TempStore,
-    visual_row: int,
-    col_id: str,
-) -> str | None:
-    """Return the session-cached Calc formula for `(visual_row, col_id)`, or None."""
-    if visual_row < 0 or visual_row >= snapshot.visible_rows:
-        return None
-    col_formulas = formulas.get(col_id)
-    if not col_formulas:
-        return None
-    pid = resolve_visual_rows(snapshot, [visual_row], temp_store)[0]
-    return col_formulas.get(pid)
 
 
 def collect_referenced_paths(snapshots: Iterable[TableSnapshot]) -> set[Path]:

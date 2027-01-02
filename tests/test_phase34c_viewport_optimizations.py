@@ -106,18 +106,14 @@ def test_table_model_cache_miss_coalesces_requests(qtbot, tmp_path: Path) -> Non
         model._fetcher.set_generation(999)
 
 
-def test_fetch_page_with_formulas_reads_row_ids_once_and_matches_split_calls(
+def test_fetch_page_bundle_reads_row_ids_once_and_matches_fetch_page(
     tmp_path: Path,
 ) -> None:
-    """Filtered+sorted table with Calc formulas reads row IDs only once in atomic fetch."""
+    """Filtered+sorted table reads row IDs only once in atomic fetch_page_bundle."""
     csv_path = _make_sample_csv(tmp_path, rows=40)
     with CsvEngine() as engine:
         snap = engine.load_csv(CsvImportConfig(path=csv_path, delimiter=";"))
         col_id_0 = snap.columns[0].col_id
-        col_id_2 = snap.columns[2].col_id
-
-        # Set a few Calc formulas in column C
-        engine.set_cells([(r, col_id_2, f"=B{r + 1}*10") for r in range(0, 30, 3)])
 
         # Apply filter + sort so view_row_ids_path is populated
         snap2 = engine.apply_filters_and_sort(
@@ -127,27 +123,27 @@ def test_fetch_page_with_formulas_reads_row_ids_once_and_matches_split_calls(
         assert snap2.view_row_ids_path is not None
 
         expected_data = engine.fetch_page(0, 20)
-        expected_formulas = engine.fetch_page_formulas(0, 20)
-        assert len(expected_formulas) > 0
 
         with patch(
             "csv_editor.engine._arrow_utils.read_row_ids_slice",
             wraps=_arrow_utils.read_row_ids_slice,
         ) as spy_slice:
-            atomic_data, atomic_formulas = engine.fetch_page_with_formulas(0, 20)
+            atomic_data, row_nums = engine.fetch_page_bundle(0, 20)
             assert spy_slice.call_count == 1
 
         assert atomic_data == expected_data
-        assert atomic_formulas == expected_formulas
+        assert row_nums is None
 
 
 def test_page_fetch_runnable_uses_atomic_fetch(qtbot, tmp_path: Path) -> None:
-    """_PageFetchRunnable calls fetch_page_with_formulas once instead of two separate fetches."""
+    """_PageFetchRunnable calls fetch_page_bundle once instead of separate fetches."""
+    from csv_editor.ui.workers import PreparedPagePayload
+
     csv_path = _make_sample_csv(tmp_path, rows=30)
     with CsvEngine() as engine:
         snap = engine.load_csv(CsvImportConfig(path=csv_path, delimiter=";"))
         col_c = snap.columns[2].col_id
-        engine.set_cells([(0, col_c, "=B1+5")])
+        engine.set_cells([(0, col_c, "42")])
 
         signals = _PageFetchSignals()
         received: list[object] = []
@@ -155,25 +151,26 @@ def test_page_fetch_runnable_uses_atomic_fetch(qtbot, tmp_path: Path) -> None:
 
         with (
             patch.object(
-                engine, "fetch_page_with_formulas", wraps=engine.fetch_page_with_formulas
+                engine, "fetch_page_bundle", wraps=engine.fetch_page_bundle
             ) as spy_atomic,
             patch.object(engine, "fetch_page", wraps=engine.fetch_page) as spy_data,
-            patch.object(
-                engine, "fetch_page_formulas", wraps=engine.fetch_page_formulas
-            ) as spy_form,
         ):
             runnable = _PageFetchRunnable(
-                engine=engine, generation=1, page_idx=0, page_size=16, signals=signals
+                engine=engine,
+                generation=1,
+                page_idx=0,
+                page_size=16,
+                signals=signals,
+                include_row_numbers=True,
             )
             runnable.run()
 
         assert spy_atomic.call_count == 1
         assert spy_data.call_count == 0
-        assert spy_form.call_count == 0
         assert len(received) == 1
-        data, formulas = received[0]  # type: ignore[misc]
-        assert formulas[(0, col_c)] == "=B1+5"
-        assert data[col_c][0] == 5
+        payload = received[0]
+        assert isinstance(payload, PreparedPagePayload)
+        assert payload.page_data[col_c][0] == 42
 
 
 def test_is_recognized_date_text_lru_cache() -> None:

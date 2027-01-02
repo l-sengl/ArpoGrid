@@ -284,7 +284,7 @@ def test_python_regex_fallback_filter_find_replace_and_cascade(
         # Also test streaming path of replace_in_selection_op via low promotion_threshold
         from csv_editor.engine.operations import replace_in_selection_op
 
-        cols_out, ov_out, stream_cnt, _cleared = replace_in_selection_op(
+        cols_out, ov_out, stream_cnt = replace_in_selection_op(
             snapshot=engine.current_snapshot,
             query=r"(?<=ABC-)ID(\d{3})",
             replacement="STR-$1",

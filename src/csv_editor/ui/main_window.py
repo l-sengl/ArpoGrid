@@ -50,7 +50,11 @@ from csv_editor.crash_log import (
 from csv_editor.crash_log import (
     install_crash_hook,
 )
-from csv_editor.engine.calc_parser import is_calc_error_value
+from csv_editor.engine._formula_wizard_helpers import (
+    format_friendly_calc_error,
+    is_probable_grid_formula,
+    normalize_grid_formula_to_row1,
+)
 from csv_editor.engine.csv_engine import CsvEngine
 from csv_editor.engine.file_lock import (
     DocumentLockManager,
@@ -73,6 +77,7 @@ from csv_editor.engine.types import (
     ConcreteLineTerminator,
     CsvExportConfig,
     CsvImportConfig,
+    ExpressionErrorPolicy,
     ExpressionMode,
     FilterCondition,
     ImportDiagnostics,
@@ -112,6 +117,7 @@ from csv_editor.ui.dialogs.column_type_dialog import ColumnTypeDialog
 from csv_editor.ui.dialogs.date_format_dialog import DateFormatDialog
 from csv_editor.ui.dialogs.export_dialog import ExportDialog
 from csv_editor.ui.dialogs.find_replace import FindReplaceDialog
+from csv_editor.ui.dialogs.formula_detected_dialog import FormulaDetectedDialog
 from csv_editor.ui.dialogs.import_wizard import ImportWizardDialog
 from csv_editor.ui.dialogs.jagged_repair_dialog import (
     CollapseOverlongDialog,
@@ -123,7 +129,7 @@ from csv_editor.ui.dialogs.mass_ops import (
     TextTransformDialog,
 )
 from csv_editor.ui.dialogs.mojibake_repair import MojibakeRepairDialog
-from csv_editor.ui.dialogs.python_calc import PythonCalcDialog
+from csv_editor.ui.dialogs.python_calc import FormulaWizardDialog, PythonCalcDialog
 from csv_editor.ui.dialogs.recipe_panel import (
     RecipePanelDialog,
     confirm_recipe_code_execution,
@@ -306,9 +312,12 @@ class MainWindow(QMainWindow):
     action_date_format: QAction
     action_collapse_overlong: QAction
     action_merge_newline_row: QAction
+    formulas_menu: QMenu
+    action_formula_wizard: QAction
+    action_formula_count_freq: QAction
+    action_formula_lookup_col: QAction
     action_enable_python_code: QAction
     action_python_calc: QAction
-    action_recalculate_formulas: QAction
     action_recipe_panel: QAction
     action_mem_auto: QAction
     action_mem_eco: QAction
@@ -331,7 +340,6 @@ class MainWindow(QMainWindow):
         parent: QWidget | None = None,
         confirm_unsaved_on_close: bool | None = None,
         config_path: Path | None = None,
-        show_formula_recalc_notice: bool | None = None,
     ) -> None:
         super().__init__(parent)
         self._engine = engine if engine is not None else CsvEngine()
@@ -359,11 +367,6 @@ class MainWindow(QMainWindow):
             if confirm_unsaved_on_close is not None
             else ("PYTEST_CURRENT_TEST" not in os.environ)
         )
-        self._show_formula_recalc_notice: bool = (
-            show_formula_recalc_notice
-            if show_formula_recalc_notice is not None
-            else ("PYTEST_CURRENT_TEST" not in os.environ)
-        )
         self._force_closing: bool = False
         self._is_closing: bool = False
         self._ui_doc_generation: int = 0
@@ -388,7 +391,6 @@ class MainWindow(QMainWindow):
         self._model.snapshot_changed.connect(self._on_snapshot_changed)
         self._model.dataChanged.connect(self._on_model_data_changed)
         self._model.page_fetch_failed.connect(self._on_page_fetch_failed)
-        self._model.formula_cell_entered.connect(self._on_formula_cell_entered)
         self._table_view = SpreadsheetTableView(
             self._engine,
             parent=self,
@@ -426,8 +428,13 @@ class MainWindow(QMainWindow):
             self._on_formula_bar_commit_and_advance
         )
         self._formula_bar.cancel_requested.connect(self._on_formula_bar_cancel)
+        self._formula_bar.open_formula_wizard_requested.connect(
+            lambda: self.open_formula_wizard()
+        )
         self._formula_bar.open_python_dialog_requested.connect(self.open_python_calc_dialog)
-        self._formula_bar.recalculate_formulas_requested.connect(self.recalculate_formulas)
+        self._table_view.set_manual_cell_commit_interceptor(
+            self._handle_manual_cell_equals_prompt
+        )
 
         central = QWidget(self)
         central_layout = QVBoxLayout(central)
@@ -502,10 +509,6 @@ class MainWindow(QMainWindow):
             self._find_dialog.set_columns(self._model.snapshot.columns)
         self._schedule_selection_stats()
         self._sync_formula_bar_from_current_cell()
-        if isinstance(snapshot, TableSnapshot):
-            _cnt, _chg, _cyc, limit_exceeded = self._engine.get_last_recalc_summary()
-            if limit_exceeded:
-                self.statusBar().showMessage(t("status.recalc_limit_hint"), 8000)
 
     def _run_model_task(
         self,
@@ -1045,10 +1048,12 @@ class MainWindow(QMainWindow):
         self.action_date_format.setEnabled(can_edit)
         self.action_collapse_overlong.setEnabled(can_edit)
         self.action_merge_newline_row.setEnabled(can_edit)
+        self.action_formula_wizard.setEnabled(can_edit and has_cols)
+        self.action_formula_count_freq.setEnabled(can_edit and has_cols)
+        self.action_formula_lookup_col.setEnabled(can_edit and has_cols)
         py_enabled = bool(self._user_config.enable_python_code_expressions)
         self.action_python_calc.setVisible(py_enabled)
         self.action_python_calc.setEnabled(py_enabled and can_edit)
-        self.action_recalculate_formulas.setEnabled(can_edit)
         self._formula_bar.setEnabled(can_edit)
         self.reset_filters_button.setVisible(has_filters)
 
@@ -1624,7 +1629,7 @@ class MainWindow(QMainWindow):
                     t("engine.importer.json_skipped_records", count=diag.skipped_record_count),
                     10000,
                 )
-            if diag.has_integrity_warnings:
+            if diag.has_integrity_warnings or diag.formula_error_cell_count > 0:
                 self._show_import_integrity_warning(cfg, diag)
             oversized_action_started = False
             if diag.has_oversized_cells and not non_csv_source:
@@ -1712,6 +1717,13 @@ class MainWindow(QMainWindow):
                     "dialogs.import_integrity_warning.suspicious_multiline",
                     count=diag.suspicious_multiline_cell_count,
                     threshold=SUSPICIOUS_MULTILINE_NEWLINE_THRESHOLD,
+                )
+            )
+        if diag.formula_error_cell_count > 0:
+            lines.append(
+                t(
+                    "dialogs.import_integrity_warning.formula_errors",
+                    count=diag.formula_error_cell_count,
                 )
             )
         if not lines:
@@ -1991,7 +2003,7 @@ class MainWindow(QMainWindow):
                     t("engine.importer.json_skipped_records", count=diag.skipped_record_count),
                     10000,
                 )
-            if diag.has_integrity_warnings:
+            if diag.has_integrity_warnings or diag.formula_error_cell_count > 0:
                 self._show_import_integrity_warning(cfg, diag)
 
         self._run_background_task(
@@ -3487,21 +3499,6 @@ class MainWindow(QMainWindow):
     ) -> None:
         if not top_left.isValid():
             return
-        if (
-            top_left == bottom_right
-            and (not roles or int(Qt.ItemDataRole.EditRole) in roles)
-        ):
-            if not self._table_view.is_header_focused():
-                cur = self._table_view.currentIndex()
-                if (
-                    cur.isValid()
-                    and cur.row() == top_left.row()
-                    and cur.column() == top_left.column()
-                ):
-                    self._report_formula_error_for_cell(
-                        top_left.row(), top_left.column(), show_status=True
-                    )
-            return
         # When a background page arrives covering the active cell, refresh the formula bar
         # unless the user is actively typing inside it.
         if (
@@ -3514,15 +3511,15 @@ class MainWindow(QMainWindow):
                 and top_left.row() <= cur.row() <= bottom_right.row()
                 and top_left.column() <= cur.column() <= bottom_right.column()
             ):
-                self._on_current_cell_changed(cur.row(), cur.column(), report_error=False)
+                self._on_current_cell_changed(cur.row(), cur.column())
 
-    def _sync_formula_bar_from_current_cell(self, report_error: bool = False) -> None:
+    def _sync_formula_bar_from_current_cell(self) -> None:
         if self._table_view.is_header_focused():
             self._on_header_cell_changed(self._table_view.header_focus_col)
             return
         cur = self._table_view.currentIndex()
         if cur.isValid():
-            self._on_current_cell_changed(cur.row(), cur.column(), report_error=report_error)
+            self._on_current_cell_changed(cur.row(), cur.column())
         else:
             self._cancel_formula_bar_fetch()
             self._formula_bar.set_cell_context(-1, -1, "")
@@ -3534,7 +3531,7 @@ class MainWindow(QMainWindow):
             if col_idx < 0:
                 cur = self._table_view.currentIndex()
                 if cur.isValid():
-                    self._on_current_cell_changed(cur.row(), cur.column(), report_error=False)
+                    self._on_current_cell_changed(cur.row(), cur.column())
                 else:
                     self._formula_bar.set_cell_context(-1, -1, "")
             return
@@ -3547,33 +3544,6 @@ class MainWindow(QMainWindow):
             address_text=t("formula_bar.header_address", col=col_letter),
             address_tooltip=t("formula_bar.header_address_tooltip", col=col_letter),
         )
-
-    def _report_formula_error_for_cell(
-        self,
-        row: int,
-        col: int,
-        show_status: bool = True,
-    ) -> None:
-        snap = self._model.snapshot
-        if snap is None or not (0 <= row < snap.visible_rows and 0 <= col < len(snap.columns)):
-            self._formula_bar.set_error_hint(None)
-            return
-        idx = self._model.index(row, col)
-        disp = self._model.data(idx, Qt.ItemDataRole.DisplayRole)
-        if not is_calc_error_value(disp):
-            self._formula_bar.set_error_hint(None)
-            return
-        col_id = snap.columns[col].col_id
-        detail = self._engine.get_cell_formula_error(row, col_id)
-        if not detail:
-            self._formula_bar.set_error_hint(None)
-            return
-        disp_row = self._model.display_row_number(row)
-        cell_addr = f"{excel_col_name(col)}{disp_row if disp_row is not None else (row + 1)}"
-        msg = t("status.formula_error", cell=cell_addr, code=disp, detail=detail)
-        self._formula_bar.set_error_hint(msg)
-        if show_status:
-            self.statusBar().showMessage(msg, 8000)
 
     def _cancel_formula_bar_fetch(self) -> None:
         if self._formula_bar_fetch_cancel is not None:
@@ -3636,9 +3606,7 @@ class MainWindow(QMainWindow):
             address_tooltip=addr_tip,
         )
 
-    def _on_current_cell_changed(
-        self, row: int, col: int, report_error: bool = False
-    ) -> None:
+    def _on_current_cell_changed(self, row: int, col: int) -> None:
         self._cancel_formula_bar_fetch()
         snap = self._model.snapshot
         if (
@@ -3675,11 +3643,7 @@ class MainWindow(QMainWindow):
         idx = self._model.index(row, col)
         val = self._model.data(idx, Qt.ItemDataRole.EditRole)
         val_str = "" if val is None else str(val)
-        if (
-            0 <= col < len(snap.columns)
-            and self._model.is_cell_truncated(row, col)
-            and not self._model.has_formula_at(row, col)
-        ):
+        if 0 <= col < len(snap.columns) and self._model.is_cell_truncated(row, col):
             col_id = snap.columns[col].col_id
             self._formula_bar.set_cell_context(
                 row,
@@ -3723,60 +3687,43 @@ class MainWindow(QMainWindow):
                 address_text=addr_text,
                 address_tooltip=addr_tip,
             )
-        self._report_formula_error_for_cell(row, col, show_status=report_error)
+        self._formula_bar.set_error_hint(None)
 
     def _on_formula_bar_cancel(self) -> None:
         self._table_view.setFocus()
         if self._table_view.is_header_focused():
             self._on_header_cell_changed(self._table_view.header_focus_col)
             return
-        cur = self._table_view.currentIndex()
-        if cur.isValid():
-            self._report_formula_error_for_cell(cur.row(), cur.column(), show_status=False)
+        self._formula_bar.set_error_hint(None)
 
-    def recalculate_formulas(self) -> None:
-        """Recalculate all active cell formulas (`F9`), async when heavy."""
-        snap = self._model.snapshot
-        if snap is None or self.is_read_only:
-            return
-        if not self._engine.has_cell_formulas():
-            self.statusBar().showMessage(t("status.recalc_none"), 4000)
-            return
-
-        def _on_done(new_snap: TableSnapshot) -> None:
-            self._model.set_snapshot(new_snap)
-            recalc_count, _changed, cycle_count, _limit = (
-                self._engine.get_last_recalc_summary()
-            )
-            if recalc_count <= 0:
-                self.statusBar().showMessage(t("status.recalc_none"), 4000)
-            elif cycle_count > 0:
-                self.statusBar().showMessage(
-                    t("status.recalc_done_cycles", count=recalc_count, cycles=cycle_count),
-                    8000,
-                )
-            else:
-                self.statusBar().showMessage(
-                    t("status.recalc_done", count=recalc_count), 5000
-                )
-            self._sync_formula_bar_from_current_cell(report_error=True)
-
-        formula_count = self._engine.active_formula_count()
-        needs_async = formula_count > 200 or (
-            snap.total_rows >= 50_000
-            and (snap.view_row_ids_path is not None or snap.base_row_ids_path is not None)
-        )
-        if needs_async:
-            self._run_background_task(
-                title=t("tasks.recalc_formulas_title"),
-                initial_message=t("tasks.recalc_formulas_init"),
-                fn=lambda cancel, progress: self._engine.recalculate_formulas(
-                    cancel=cancel, progress=progress
+    def _handle_manual_cell_equals_prompt(
+        self, row: int, col: int, new_text: str, old_text: str
+    ) -> bool:
+        """Prompt user when manually typing `=...` into a grid cell; return True to save text."""
+        if not self._user_config.prompt_formula_wizard_on_equals:
+            return True
+        if not is_probable_grid_formula(new_text, old_text):
+            return True
+        dlg = FormulaDetectedDialog(new_text, parent=self)
+        try:
+            dlg.exec()
+            choice = dlg.choice
+            dont_show = dlg.dont_show_again
+        finally:
+            _dispose_modal_dialog(dlg)
+        if dont_show:
+            self._user_config.prompt_formula_wizard_on_equals = False
+            save_user_config(self._user_config, path=self._config_path)
+        if choice == "open_wizard":
+            norm_formula = normalize_grid_formula_to_row1(new_text, row)
+            QTimer.singleShot(
+                0,
+                lambda f=norm_formula, c=col: self.open_formula_wizard(
+                    initial_expr=f, selected_col_idx=c
                 ),
-                on_finished=_on_done,
             )
-        else:
-            _on_done(self._engine.recalculate_formulas())
+            return False
+        return True
 
     def _on_formula_bar_commit(self, mode: str, text: str) -> None:
         snap = self._model.snapshot
@@ -3794,8 +3741,15 @@ class MainWindow(QMainWindow):
         cur = self._table_view.currentIndex()
         if not cur.isValid():
             return
+        old_raw = self._model.data(cur, Qt.ItemDataRole.EditRole)
+        old_text = "" if old_raw is None else str(old_raw)
+        if not self._handle_manual_cell_equals_prompt(
+            cur.row(), cur.column(), text, old_text
+        ):
+            self._on_current_cell_changed(cur.row(), cur.column())
+            return
         self._model.setData(cur, text, Qt.ItemDataRole.EditRole)
-        self._on_current_cell_changed(cur.row(), cur.column(), report_error=True)
+        self._on_current_cell_changed(cur.row(), cur.column())
 
     def _on_formula_bar_commit_and_advance(
         self, mode: str, text: str, col_delta: int
@@ -3817,8 +3771,12 @@ class MainWindow(QMainWindow):
         if not cur.isValid():
             return
         row, col = cur.row(), cur.column()
+        old_raw = self._model.data(cur, Qt.ItemDataRole.EditRole)
+        old_text = "" if old_raw is None else str(old_raw)
+        if not self._handle_manual_cell_equals_prompt(row, col, text, old_text):
+            self._on_current_cell_changed(row, col)
+            return
         self._model.setData(cur, text, Qt.ItemDataRole.EditRole)
-        self._report_formula_error_for_cell(row, col, show_status=True)
         new_col = max(0, min(self._model.columnCount() - 1, col + col_delta))
         target = self._model.index(row, new_col)
         if target.isValid():
@@ -3826,22 +3784,117 @@ class MainWindow(QMainWindow):
             self._table_view.scrollTo(target)
         self._table_view.setFocus()
 
-    def _on_formula_cell_entered(self, _row: int, _col: int, _formula: str) -> None:
-        """Show a one-time notice about manual formula recalculation (F9 / button)."""
-        if (
-            not self._show_formula_recalc_notice
-            or self._user_config.formula_manual_recalc_notice_shown
-        ):
+    def _current_selected_col_idx(self, snap: TableSnapshot) -> int:
+        cur = self._table_view.currentIndex()
+        if cur.isValid() and 0 <= cur.column() < len(snap.columns):
+            return cur.column()
+        return 0
+
+    def _execute_expression_column_async(
+        self,
+        *,
+        target_name: str,
+        overwrite_id: str | None,
+        expr_text: str,
+        mode: ExpressionMode,
+        only_vis: bool,
+        error_policy: ExpressionErrorPolicy,
+    ) -> None:
+        def _on_done(new_snap: TableSnapshot) -> None:
+            self._model.apply_snapshot(new_snap)
+            self._update_ui_state()
+            stats = self._engine.last_expression_stats
+            if stats.error_count > 0:
+                first_row_1 = (
+                    (stats.first_error_row + 1)
+                    if stats.first_error_row is not None
+                    else 1
+                )
+                detail = format_friendly_calc_error(
+                    stats.first_error_code or "", stats.first_error_detail
+                )
+                err_str = f"{stats.error_count:,}".replace(",", ".")
+                if error_policy == "null":
+                    status_msg = t(
+                        "status.column_calculated_with_null_errors",
+                        name=target_name,
+                        errors=err_str,
+                        row=first_row_1,
+                        detail=detail,
+                    )
+                else:
+                    status_msg = t(
+                        "status.column_calculated_with_code_errors",
+                        name=target_name,
+                        errors=err_str,
+                        row=first_row_1,
+                        detail=detail,
+                    )
+                self.statusBar().showMessage(status_msg, 10_000)
+            else:
+                self.statusBar().showMessage(
+                    t("status.column_calculated", name=target_name), 5000
+                )
+
+        self._run_background_task(
+            title=t("tasks.calc_col_title", name=target_name),
+            initial_message=t("tasks.calc_col_init", name=target_name),
+            fn=lambda cancel, progress: self._engine.apply_expression_column(
+                target_col_name=target_name,
+                overwrite_col_id=overwrite_id,
+                expr_text=expr_text,
+                mode=mode,
+                only_visible=only_vis,
+                cancel=cancel,
+                progress=progress,
+                error_policy=error_policy,
+            ),
+            on_finished=_on_done,
+        )
+
+    def open_formula_wizard(
+        self,
+        *,
+        initial_expr: str = "",
+        initial_preset: str | None = None,
+        selected_col_idx: int | None = None,
+    ) -> None:
+        """Open the Formula Assistant for all users (independent of Python/Polars opt-in)."""
+        snap = self._model.snapshot
+        if snap is None or not snap.columns or self.is_read_only:
             return
-        self._user_config.formula_manual_recalc_notice_shown = True
+        col_idx = (
+            selected_col_idx
+            if selected_col_idx is not None
+            else self._current_selected_col_idx(snap)
+        )
+        allow_code = bool(self._user_config.enable_python_code_expressions)
+        dlg = FormulaWizardDialog(
+            engine=self._engine,
+            columns=snap.columns,
+            has_active_filters=bool(snap.active_filters),
+            initial_mode="calc",
+            initial_expr=initial_expr,
+            parent=self,
+            allow_code_modes=allow_code,
+            selected_col_idx=col_idx,
+            initial_preset=initial_preset,
+        )
         try:
-            save_user_config(self._user_config, path=self._config_path)
-        except OSError:
-            pass
-        QMessageBox.information(
-            self,
-            t("dialogs.formula_recalc_notice.title"),
-            t("dialogs.formula_recalc_notice.msg"),
+            if dlg.exec() != FormulaWizardDialog.DialogCode.Accepted:
+                return
+            target_name, overwrite_id, expr_text, mode, only_vis = dlg.get_params()
+            error_policy = dlg.get_error_policy()
+        finally:
+            _dispose_modal_dialog(dlg)
+
+        self._execute_expression_column_async(
+            target_name=target_name,
+            overwrite_id=overwrite_id,
+            expr_text=expr_text,
+            mode=mode,
+            only_vis=only_vis,
+            error_policy=error_policy,
         )
 
     def open_python_calc_dialog(
@@ -3862,34 +3915,24 @@ class MainWindow(QMainWindow):
             initial_mode=initial_mode,
             initial_expr=initial_expr,
             parent=self,
+            allow_code_modes=True,
+            selected_col_idx=self._current_selected_col_idx(snap),
         )
         try:
             if dlg.exec() != PythonCalcDialog.DialogCode.Accepted:
                 return
             target_name, overwrite_id, expr_text, mode, only_vis = dlg.get_params()
+            error_policy = dlg.get_error_policy()
         finally:
             _dispose_modal_dialog(dlg)
 
-        def _on_done(new_snap: TableSnapshot) -> None:
-            self._model.apply_snapshot(new_snap)
-            self._update_ui_state()
-            self.statusBar().showMessage(
-                t("status.column_calculated", name=target_name), 5000
-            )
-
-        self._run_background_task(
-            title=t("tasks.calc_col_title", name=target_name),
-            initial_message=t("tasks.calc_col_init", name=target_name),
-            fn=lambda cancel, progress: self._engine.apply_expression_column(
-                target_col_name=target_name,
-                overwrite_col_id=overwrite_id,
-                expr_text=expr_text,
-                mode=mode,
-                only_visible=only_vis,
-                cancel=cancel,
-                progress=progress,
-            ),
-            on_finished=_on_done,
+        self._execute_expression_column_async(
+            target_name=target_name,
+            overwrite_id=overwrite_id,
+            expr_text=expr_text,
+            mode=mode,
+            only_vis=only_vis,
+            error_policy=error_policy,
         )
 
     def open_recipe_panel(

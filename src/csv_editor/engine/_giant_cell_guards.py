@@ -40,6 +40,13 @@ POLARS_PRESCAN_MIN_BYTES: int = 64 * BYTES_PER_MIB
 POLARS_PRESCAN_CHUNK_BYTES: int = 4 * BYTES_PER_MIB
 POLARS_PRESCAN_HEADROOM_DIVISOR: int = 12
 
+# Measured Phase 53b peak factors on clean large UTF-8 CSVs (~2.6x typed, ~3.0x all_as_text).
+# Keep Polars Multi-Core well within usable RAM headroom above the 512 MiB OS reserve and route
+# larger files seamlessly to PyArrow C++ streaming (constant O(1) memory, zero Rust OOM risk).
+POLARS_MAX_FILE_HEADROOM_RATIO_TYPED: float = 0.30
+POLARS_MAX_FILE_HEADROOM_RATIO_TEXT: float = 0.22
+POLARS_SMALL_FILE_FLOOR_BYTES: int = 16 * BYTES_PER_MIB
+
 # Measured Phase 53a peak copy factors (Delta Peak-RSS / batch or cell size).
 GANG2_IMPORT_COPY_FACTOR: float = 6.5
 SORT_PREFLIGHT_COPY_FACTOR: float = 3.5
@@ -78,6 +85,26 @@ def available_ram_headroom_bytes(available_bytes: int | None = None) -> int:
         except (psutil.Error, OSError):
             avail = 2 * 1024 * BYTES_PER_MIB
     return max(0, avail - OS_RAM_RESERVE_BYTES)
+
+
+def compute_polars_max_file_bytes(
+    *,
+    all_as_text: bool,
+    available_bytes: int | None = None,
+    small_file_floor: int = POLARS_SMALL_FILE_FLOOR_BYTES,
+) -> int:
+    """Return max CSV byte size eligible for Polars Multi-Core before switching to PyArrow.
+
+    Anchored on Phase 53b peak-RSS measurements (~2.6x typed, ~3.0x all_as_text) against
+    usable RAM headroom above the 512 MiB OS reserve.
+    """
+    headroom = available_ram_headroom_bytes(available_bytes)
+    ratio = (
+        POLARS_MAX_FILE_HEADROOM_RATIO_TEXT
+        if all_as_text
+        else POLARS_MAX_FILE_HEADROOM_RATIO_TYPED
+    )
+    return max(max(0, int(small_file_floor)), int(headroom * ratio))
 
 
 def prescan_utf8_quote_safety(
@@ -799,7 +826,6 @@ def truncate_snapshot_oversized_cells_op(
     *,
     cancel: CancelToken | None = None,
     progress: ProgressCallback = noop_progress,
-    cleared_formula_cells_out: dict[str, set[int]] | None = None,
 ) -> tuple[TableSnapshot, EditOverlay, int]:
     """Out-of-core 65k-batch truncation of all string cells exceeding `max_chars`.
 
@@ -853,8 +879,6 @@ def truncate_snapshot_oversized_cells_op(
                     total_truncated += 1
             if col_upd:
                 overlay_updates[col.col_id] = col_upd
-                if cleared_formula_cells_out is not None:
-                    cleared_formula_cells_out.setdefault(col.col_id, set()).update(col_upd.keys())
 
         # 2. Check & stream-rewrite base IPC column only if at least one live, non-overridden
         #    base cell actually exceeds max_chars.
@@ -935,10 +959,6 @@ def truncate_snapshot_oversized_cells_op(
                                 cand_pids = [p for p in cand_pids if p in live_batch]
                             if cand_pids:
                                 total_truncated += len(cand_pids)
-                                if cleared_formula_cells_out is not None:
-                                    cleared_formula_cells_out.setdefault(
-                                        col.col_id, set()
-                                    ).update(cand_pids)
                             s = s.str.slice(0, max_chars)
                 out_arr = s.to_arrow()
                 if isinstance(out_arr, pa.ChunkedArray):

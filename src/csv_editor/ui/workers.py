@@ -166,14 +166,9 @@ class _PageFetchSignals(QObject):
 
 @dataclass(frozen=True, slots=True)
 class PreparedPagePayload:
-    """Background-fetched viewport page with pre-computed heap byte estimates.
-
-    Supports legacy tuple unpacking (`data, formulas = payload` or
-    `data, formulas, row_numbers = payload`) for full backward compatibility.
-    """
+    """Background-fetched viewport page with pre-computed heap byte estimates."""
 
     page_data: dict[str, list[Any]]
-    page_formulas: dict[tuple[int, str], str] | None = None
     page_row_numbers: list[int] | None = None
     col_byte_estimates: dict[str, int] | None = None
     row_numbers_bytes: int | None = None
@@ -181,14 +176,14 @@ class PreparedPagePayload:
 
     def _as_legacy_tuple(self) -> tuple[Any, ...]:
         if self.page_row_numbers is not None:
-            return (self.page_data, self.page_formulas, self.page_row_numbers)
-        return (self.page_data, self.page_formulas)
+            return (self.page_data, self.page_row_numbers)
+        return (self.page_data,)
 
     def __iter__(self) -> Any:
         return iter(self._as_legacy_tuple())
 
     def __len__(self) -> int:
-        return 3 if self.page_row_numbers is not None else 2
+        return 2 if self.page_row_numbers is not None else 1
 
     def __getitem__(self, idx: int) -> Any:
         return self._as_legacy_tuple()[idx]
@@ -246,7 +241,7 @@ class _PageFetchRunnable(QRunnable):
             col_list = list(self._col_ids) if self._col_ids is not None else None
             truncated_set: set[tuple[int, str]] = set()
             if self._include_row_numbers:
-                page_data, page_formulas, page_row_numbers = self._engine.fetch_page_bundle(
+                page_data, page_row_numbers = self._engine.fetch_page_bundle(
                     start_row,
                     self._page_size,
                     col_ids=col_list,
@@ -254,7 +249,7 @@ class _PageFetchRunnable(QRunnable):
                     truncated_out=truncated_set,
                 )
             else:
-                page_data, page_formulas = self._engine.fetch_page_with_formulas(
+                page_data = self._engine.fetch_page(
                     start_row,
                     self._page_size,
                     col_ids=col_list,
@@ -272,7 +267,6 @@ class _PageFetchRunnable(QRunnable):
             )
             payload: object = PreparedPagePayload(
                 page_data=page_data,
-                page_formulas=page_formulas,
                 page_row_numbers=page_row_numbers,
                 col_byte_estimates=col_byte_estimates,
                 row_numbers_bytes=row_numbers_bytes,

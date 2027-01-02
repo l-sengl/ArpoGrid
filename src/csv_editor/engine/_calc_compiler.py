@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import datetime
 import math
+import threading
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -73,10 +74,32 @@ from csv_editor.engine.calc_parser import (
 from csv_editor.engine.numbers import build_parse_float_expr, parse_number_scalar
 from csv_editor.engine.overlay import EditOverlay
 from csv_editor.engine.temp_store import TempStore
-from csv_editor.engine.types import CancelToken, ColumnRef, TableSnapshot
+from csv_editor.engine.types import CancelToken, ColumnRef, TableSnapshot, excel_col_name
+from csv_editor.i18n import t
 
 _CALC_ERROR_LIST: tuple[str, ...] = tuple(sorted(CALC_ERROR_CODES))
 _INT_SAFE_LIMIT: float = float(1 << 53)
+
+# Hard AST complexity guards to prevent exponential Polars expression growth / OOM.
+_MAX_AST_NODES: int = 2_000
+_MAX_PRECOMPUTE_COLS: int = 256
+_MAX_EXPR_STR_BYTES: int = 200_000
+
+# Bounded FIFO registry of staged `__fpc_*` expressions for legacy callers that invoke
+# `eval_batch_polars_expr(compiled.expr, ...)` without forwarding `precompute=compiled.precompute`.
+_MAX_RECENT_STAGED: int = 8_192
+_RECENT_STAGED_LOCK = threading.Lock()
+_RECENT_STAGED_EXPRS: dict[str, pl.Expr] = {}
+
+
+def lookup_staged_precompute_expr(alias: str) -> pl.Expr | None:
+    """Resolve a recently staged `__fpc_*` alias for legacy callers omitting `precompute`."""
+    with _RECENT_STAGED_LOCK:
+        return _RECENT_STAGED_EXPRS.get(alias)
+
+
+class _ASTBudgetExceeded(Exception):
+    """Internal signal to abort vector compilation and fall back to scalar evaluation."""
 
 _LOGIC_FUNCS: frozenset[str] = frozenset(
     {"IF", "IFERROR", "IFS", "AND", "OR", "NOT", "ISBLANK", "ISNUMBER", "ISERROR"}
@@ -140,11 +163,198 @@ class CompiledFormula:
     precompute: tuple[pl.Expr, ...] = ()
     date_precompute: tuple[tuple[str, str, str], ...] = ()
     cond_agg_lookups: tuple[ConditionalAggLookup, ...] = ()
+    result_kind: _NodeKind = "any"
+    is_integer_expr: bool = False
 
     def close(self) -> None:
         """Deterministically release any OOC scratch files owned by conditional aggregates."""
         for lk in self.cond_agg_lookups:
             lk.close()
+
+
+_INT_RESULT_FUNCS: frozenset[str] = frozenset(
+    {
+        "COUNT",
+        "COUNTA",
+        "COUNTIF",
+        "LEN",
+        "INT",
+        "YEAR",
+        "MONTH",
+        "DAY",
+        "WEEKDAY",
+        "WEEKNUM",
+        "ISOWEEKNUM",
+        "DAYS",
+        "FIND",
+        "SEARCH",
+    }
+)
+
+
+def _format_cell_ref_label(node: CellRefNode) -> str:
+    c_prefix = "$" if node.abs_col else ""
+    r_prefix = "$" if node.abs_row else ""
+    col_str = excel_col_name(node.col_idx) if node.col_idx >= 0 else "?"
+    return f"{c_prefix}{col_str}{r_prefix}{node.row_idx + 1}"
+
+
+def _format_range_ref_label(node: RangeRefNode) -> str:
+    col1 = excel_col_name(node.start_col) if node.start_col >= 0 else "?"
+    col2 = excel_col_name(node.end_col) if node.end_col >= 0 else "?"
+    c1 = f"{'$' if node.abs_c1 else ''}{col1}"
+    c2 = f"{'$' if node.abs_c2 else ''}{col2}"
+    if node.start_row is None and node.end_row is None:
+        return f"{c1}:{c2}"
+    r1 = f"{'$' if node.abs_r1 else ''}{node.start_row + 1}" if node.start_row is not None else ""
+    r2 = f"{'$' if node.abs_r2 else ''}{node.end_row + 1}" if node.end_row is not None else ""
+    return f"{c1}{r1}:{c2}{r2}"
+
+
+def validate_column_formula_row_semantics(formula: str) -> int:
+    """Enforce strict per-row semantics for column formulas BEFORE `try_compile`.
+
+    Rejects:
+    - Cross-row relative cell references (e.g. `=A2 - A1`, `=A2 + SUM(B1:D1)`).
+    - Multi-row relative or mixed-absolute ranges (e.g. `=SUM(A1:A5)`, `=SUM(A$1:A1)`,
+      `=COUNTIF(A1:A100; A1)`).
+
+    Allows:
+    - Single-row relative cell and horizontal range references (e.g. `=A5 * 1,19`,
+      `=SUM(B1:D1)`).
+    - Whole-column (`$A:$A`, `A:A`) and fully absolute row ranges (`$A$1:$A$100`) and
+      absolute cell references (`$A$1`).
+
+    Returns the single relative 0-based row index referenced by the formula (or `0` if
+    there are no relative row references) so scalar fallback aligns without row offset.
+    Raises `ValueError` with a localized message on violation.
+    """
+    try:
+        tree = parse_calc_formula(formula)
+    except CalcError as exc:
+        raise ValueError(exc.detail or exc.code) from exc
+
+    rel_row_idx: int | None = None
+    rel_row_label: str = ""
+
+    def _walk(node: CalcNode) -> None:
+        nonlocal rel_row_idx, rel_row_label
+        if isinstance(node, CellRefNode):
+            if not node.abs_row:
+                lbl = _format_cell_ref_label(node)
+                if rel_row_idx is None:
+                    rel_row_idx = node.row_idx
+                    rel_row_label = lbl
+                elif node.row_idx != rel_row_idx:
+                    raise ValueError(
+                        t(
+                            "engine.formulas.err_cross_row_ref",
+                            ref_a=rel_row_label,
+                            ref_b=lbl,
+                        )
+                    )
+        elif isinstance(node, RangeRefNode):
+            if node.start_row is None and node.end_row is None:
+                return
+            if node.abs_r1 and node.abs_r2:
+                return
+            if (
+                node.start_row is not None
+                and node.end_row is not None
+                and not node.abs_r1
+                and not node.abs_r2
+                and node.start_row == node.end_row
+            ):
+                lbl = _format_range_ref_label(node)
+                if rel_row_idx is None:
+                    rel_row_idx = node.start_row
+                    rel_row_label = lbl
+                elif node.start_row != rel_row_idx:
+                    raise ValueError(
+                        t(
+                            "engine.formulas.err_cross_row_ref",
+                            ref_a=rel_row_label,
+                            ref_b=lbl,
+                        )
+                    )
+                return
+            raise ValueError(
+                t(
+                    "engine.formulas.err_cross_row_range",
+                    ref=_format_range_ref_label(node),
+                )
+            )
+        elif isinstance(node, UnaryOpNode):
+            _walk(node.operand)
+        elif isinstance(node, BinOpNode):
+            _walk(node.left)
+            _walk(node.right)
+        elif isinstance(node, FuncCallNode):
+            for arg in node.args:
+                _walk(arg)
+
+    _walk(tree)
+    return rel_row_idx if rel_row_idx is not None else 0
+
+
+def formula_has_range_ref(formula: str) -> bool:
+    """Return True if `formula` contains any `RangeRefNode` (e.g. `$A:$A`, `B1:D1`)."""
+    try:
+        tree = parse_calc_formula(formula)
+    except CalcError:
+        return False
+
+    def _has_range(node: CalcNode) -> bool:
+        if isinstance(node, RangeRefNode):
+            return True
+        if isinstance(node, UnaryOpNode):
+            return _has_range(node.operand)
+        if isinstance(node, BinOpNode):
+            return _has_range(node.left) or _has_range(node.right)
+        if isinstance(node, FuncCallNode):
+            return any(_has_range(a) for a in node.args)
+        return False
+
+    return _has_range(tree)
+
+
+def _ast_is_guaranteed_int_expr(
+    node: CalcNode,
+    columns: Sequence[ColumnRef],
+    func_aliases: Mapping[str, str],
+) -> bool:
+    """Return True if a numeric Calc AST always produces integer values (safe for Int64)."""
+    if isinstance(node, NumberNode):
+        return isinstance(node.value, int) and not isinstance(node.value, bool)
+    if isinstance(node, CellRefNode):
+        if 0 <= node.col_idx < len(columns):
+            return bool(columns[node.col_idx].dtype.is_integer())
+        return False
+    if isinstance(node, UnaryOpNode):
+        if node.op in ("+", "-"):
+            return _ast_is_guaranteed_int_expr(node.operand, columns, func_aliases)
+        return False
+    if isinstance(node, BinOpNode):
+        if node.op in ("+", "-", "*"):
+            return _ast_is_guaranteed_int_expr(
+                node.left, columns, func_aliases
+            ) and _ast_is_guaranteed_int_expr(node.right, columns, func_aliases)
+        return False
+    if isinstance(node, FuncCallNode):
+        canon = func_aliases.get(node.name.upper())
+        if canon in _INT_RESULT_FUNCS:
+            return True
+        if canon == "ABS" and len(node.args) == 1:
+            return _ast_is_guaranteed_int_expr(node.args[0], columns, func_aliases)
+        if canon == "IFERROR" and len(node.args) == 2:
+            return _ast_is_guaranteed_int_expr(
+                node.args[0], columns, func_aliases
+            ) and _ast_is_guaranteed_int_expr(node.args[1], columns, func_aliases)
+        if canon == "IF" and len(node.args) == 3:
+            return _ast_is_guaranteed_int_expr(
+                node.args[1], columns, func_aliases
+            ) and _ast_is_guaranteed_int_expr(node.args[2], columns, func_aliases)
+    return False
 
 
 def _round_decimal_half_up_series(s: pl.Series, digits: int) -> pl.Series:
@@ -311,6 +521,9 @@ class _CompileSession:
         # Precompute staging: each referenced string column is parsed at most once per batch
         self.precompute_exprs: list[pl.Expr] = []
         self._staged_aliases: dict[str, pl.Expr] = {}
+        self._sid: str = uuid.uuid4().hex[:6]
+        self._tmp_counter: int = 0
+        self._ast_nodes_visited: int = 0
         self.date_precompute_specs: list[tuple[str, str, str]] = []
         self._staged_date_aliases: set[str] = set()
         self.cond_agg_lookups: list[ConditionalAggLookup] = []
@@ -327,10 +540,26 @@ class _CompileSession:
         existing = self._staged_aliases.get(alias)
         if existing is not None:
             return existing
-        self.precompute_exprs.append(expr.alias(alias))
+        if len(self.precompute_exprs) >= _MAX_PRECOMPUTE_COLS:
+            raise _ASTBudgetExceeded("precompute column budget exceeded")
+        aliased = expr.alias(alias)
+        self.precompute_exprs.append(aliased)
+        with _RECENT_STAGED_LOCK:
+            _RECENT_STAGED_EXPRS[alias] = aliased
+            if len(_RECENT_STAGED_EXPRS) > _MAX_RECENT_STAGED:
+                _RECENT_STAGED_EXPRS.pop(next(iter(_RECENT_STAGED_EXPRS)))
         ref = pl.col(alias)
         self._staged_aliases[alias] = ref
         return ref
+
+    def _stage_tmp(self, expr: pl.Expr, prefix: str = "t") -> pl.Expr:
+        """Stage any composite expression into a temporary precompute column (linear AST)."""
+        if expr.meta.is_column():
+            return expr
+        if not expr.meta.root_names() and len(str(expr)) <= 64:
+            return expr
+        self._tmp_counter += 1
+        return self._stage(f"__fpc_{prefix}_{self._sid}_{self._tmp_counter}", expr)
 
     def _stage_date_expr(self, cn: _CompiledNode) -> pl.Expr:
         if cn.source_col_id is not None:
@@ -338,9 +567,18 @@ class _CompileSession:
             if alias not in self._staged_date_aliases:
                 self._staged_date_aliases.add(alias)
                 self.date_precompute_specs.append((alias, cn.source_col_id, cn.kind))
-                self._stage(alias, build_parse_calc_date_expr(pl.col(cn.source_col_id), cn.kind))
+                self._stage(
+                    alias,
+                    build_parse_calc_date_expr(
+                        pl.col(cn.source_col_id), cn.kind, stage_fn=self._stage_tmp
+                    ),
+                )
             return pl.col(alias)
-        return build_parse_calc_date_expr(cn.val, cn.kind)
+        staged_val = self._stage_tmp(cn.val, "dv")
+        return self._stage_tmp(
+            build_parse_calc_date_expr(staged_val, cn.kind, stage_fn=self._stage_tmp),
+            "dt",
+        )
 
     def _col_node(self, c_idx: int) -> _CompiledNode | None:
         if c_idx < 0 or c_idx >= len(self._snapshot.columns):
@@ -375,10 +613,11 @@ class _CompileSession:
         return _CompiledNode(val=pl.col(cid), err=cell_err, kind="any", source_col_id=cid)
 
     def _is_empty_expr(self, cn: _CompiledNode) -> pl.Expr:
+        v = self._stage_tmp(cn.val, "emp")
         if cn.kind in ("num", "bool"):
-            return cn.val.is_null()
-        s = cn.val.cast(pl.String, strict=False)
-        return cn.val.is_null() | (s == "")
+            return v.is_null()
+        s = v.cast(pl.String, strict=False)
+        return v.is_null() | (s == "")
 
     def _try_num_expr(self, cn: _CompiledNode) -> pl.Expr:
         if cn.kind == "num":
@@ -386,11 +625,15 @@ class _CompileSession:
         if cn.kind == "bool":
             return pl.lit(None, dtype=pl.Float64)
         if cn.source_col_id is not None:
+            alias = f"__fpc_num_{cn.source_col_id}"
+            if alias in self._staged_aliases:
+                return self._staged_aliases[alias]
             return self._stage(
-                f"__fpc_num_{cn.source_col_id}",
-                build_parse_float_expr(pl.col(cn.source_col_id)),
+                alias,
+                build_parse_float_expr(pl.col(cn.source_col_id), stage_fn=self._stage_tmp),
             )
-        return build_parse_float_expr(cn.val)
+        v = self._stage_tmp(cn.val, "nv")
+        return self._stage_tmp(build_parse_float_expr(v, stage_fn=self._stage_tmp), "np")
 
     def _arith_num(self, cn: _CompiledNode) -> tuple[pl.Expr, pl.Expr | None]:
         if cn.kind == "num":
@@ -410,11 +653,22 @@ class _CompileSession:
                     == 0
                 ),
             )
-            parsed = self._stage(f"__fpc_num_{cid}", build_parse_float_expr(pl.col(cid)))
+            num_alias = f"__fpc_num_{cid}"
+            parsed = (
+                self._staged_aliases[num_alias]
+                if num_alias in self._staged_aliases
+                else self._stage(
+                    num_alias,
+                    build_parse_float_expr(pl.col(cid), stage_fn=self._stage_tmp),
+                )
+            )
         else:
-            s = cn.val.cast(pl.String, strict=False)
-            is_blank = cn.val.is_null() | (s.str.strip_chars().str.len_chars() == 0)
-            parsed = build_parse_float_expr(cn.val)
+            v = self._stage_tmp(cn.val, "av")
+            s = v.cast(pl.String, strict=False)
+            is_blank = self._stage_tmp(
+                v.is_null() | (s.str.strip_chars().str.len_chars() == 0), "ab"
+            )
+            parsed = self._stage_tmp(build_parse_float_expr(v, stage_fn=self._stage_tmp), "ap")
         num = pl.when(is_blank).then(0.0).otherwise(parsed)
         bad = pl.when((~is_blank) & parsed.is_null()).then(pl.lit(ERR_VALUE)).otherwise(None)
         return num, _coalesce_errs(cn.err, bad)
@@ -432,14 +686,23 @@ class _CompileSession:
                 f"__fpc_blank_{cid}",
                 pl.col(cid).is_null() | (s.str.len_chars() == 0),
             )
-            parsed = self._stage(f"__fpc_num_{cid}", build_parse_float_expr(pl.col(cid)))
+            num_alias = f"__fpc_num_{cid}"
+            parsed = (
+                self._staged_aliases[num_alias]
+                if num_alias in self._staged_aliases
+                else self._stage(
+                    num_alias,
+                    build_parse_float_expr(pl.col(cid), stage_fn=self._stage_tmp),
+                )
+            )
         else:
-            s = cn.val.cast(pl.String, strict=False).str.strip_chars()
-            is_blank = cn.val.is_null() | (s.str.len_chars() == 0)
-            parsed = build_parse_float_expr(cn.val)
-        up = s.str.to_uppercase()
-        is_true = up.is_in(["TRUE", "WAHR"])
-        is_false = up.is_in(["FALSE", "FALSCH"])
+            v = self._stage_tmp(cn.val, "bv")
+            s = self._stage_tmp(v.cast(pl.String, strict=False).str.strip_chars(), "bs")
+            is_blank = self._stage_tmp(v.is_null() | (s.str.len_chars() == 0), "bb")
+            parsed = self._stage_tmp(build_parse_float_expr(v, stage_fn=self._stage_tmp), "bp")
+        up = self._stage_tmp(s.str.to_uppercase(), "bu")
+        is_true = self._stage_tmp(up.is_in(["TRUE", "WAHR"]), "bt")
+        is_false = self._stage_tmp(up.is_in(["FALSE", "FALSCH"]), "bf")
         bval = (
             pl.when(is_blank | is_false)
             .then(False)
@@ -460,7 +723,7 @@ class _CompileSession:
         if cn.kind == "str":
             return cn.val.cast(pl.String, strict=False).fill_null("")
         if cn.kind == "bool":
-            b = cn.val.cast(pl.Boolean, strict=False)
+            b = self._stage_tmp(cn.val.cast(pl.Boolean, strict=False), "sb")
             return (
                 pl.when(b.is_null())
                 .then(pl.lit(""))
@@ -469,7 +732,7 @@ class _CompileSession:
                 .otherwise(pl.lit("FALSE"))
             )
         if cn.kind == "num":
-            f = cn.val.cast(pl.Float64, strict=False)
+            f = self._stage_tmp(cn.val.cast(pl.Float64, strict=False), "sn")
             is_int = (
                 f.is_not_null()
                 & f.is_finite()
@@ -492,7 +755,7 @@ class _CompileSession:
         if cn.kind in ("str", "any"):
             return cn.val.cast(pl.String, strict=False)
         if cn.kind == "bool":
-            b = cn.val.cast(pl.Boolean, strict=False)
+            b = self._stage_tmp(cn.val.cast(pl.Boolean, strict=False), "bsb")
             return (
                 pl.when(b.is_null())
                 .then(None)
@@ -500,7 +763,7 @@ class _CompileSession:
                 .then(pl.lit("True"))
                 .otherwise(pl.lit("False"))
             )
-        f = cn.val.cast(pl.Float64, strict=False)
+        f = self._stage_tmp(cn.val.cast(pl.Float64, strict=False), "bsn")
         is_int = (
             f.is_not_null()
             & f.is_finite()
@@ -517,10 +780,23 @@ class _CompileSession:
             .otherwise(f.cast(pl.String, strict=False))
         )
 
-    def _unify_branch_kinds(self, kinds: set[_NodeKind]) -> _NodeKind | None:
+    def _is_pure_string_col(self, col_id: str | None) -> bool:
+        if col_id is None or self._col_dtypes.get(col_id) != pl.String:
+            return False
+        col_ov = self._overlay.get(col_id)
+        if col_ov is not None and any(
+            not isinstance(v, str) and v is not None for v in col_ov.values()
+        ):
+            return False
+        return True
+
+    def _unify_branch_kinds(self, nodes: Sequence[_CompiledNode]) -> _NodeKind | None:
+        kinds = {n.kind for n in nodes}
         if len(kinds) == 1:
             return next(iter(kinds))
-        if kinds == {"any", "str"}:
+        if kinds == {"any", "str"} and all(
+            self._is_pure_string_col(n.source_col_id) for n in nodes if n.kind == "any"
+        ):
             return "str"
         if self._allow_string_coercion:
             return "str"
@@ -552,6 +828,9 @@ class _CompileSession:
     # ------------------------------------------------------------------
 
     def compile_node(self, node: CalcNode) -> _CompiledNode | None:
+        self._ast_nodes_visited += 1
+        if self._ast_nodes_visited > _MAX_AST_NODES:
+            raise _ASTBudgetExceeded("AST node budget exceeded")
         if isinstance(node, NumberNode):
             return _CompiledNode(val=pl.lit(float(node.value)), err=None, kind="num")
         if isinstance(node, StringNode):
@@ -633,8 +912,8 @@ class _CompileSession:
         if node.op in ("=", "<>", "<", "<=", ">", ">="):
             err = _coalesce_errs(left.err, right.err)
             if left.kind == "bool" and right.kind == "bool":
-                lb = left.val.cast(pl.Boolean, strict=False)
-                rb = right.val.cast(pl.Boolean, strict=False)
+                lb = self._stage_tmp(left.val.cast(pl.Boolean, strict=False), "clb")
+                rb = self._stage_tmp(right.val.cast(pl.Boolean, strict=False), "crb")
                 both_bool = lb.is_not_null() & rb.is_not_null()
                 cmp_b = (
                     pl.when(both_bool)
@@ -646,12 +925,35 @@ class _CompileSession:
                 ln = left.val.cast(pl.Float64, strict=False).fill_null(0.0)
                 rn = right.val.cast(pl.Float64, strict=False).fill_null(0.0)
                 return _CompiledNode(val=_apply_cmp(node.op, ln, rn), err=err, kind="bool")
-            ln_raw = self._try_num_expr(left)
-            rn_raw = self._try_num_expr(right)
+            if left.kind == "str" and right.kind == "str":
+                return _CompiledNode(
+                    val=_apply_cmp(node.op, self._str_expr(left), self._str_expr(right)),
+                    err=err,
+                    kind="bool",
+                )
+            if (left.kind == "str" and right.kind == "num") or (
+                left.kind == "num" and right.kind == "str"
+            ):
+                # Calc/Excel: text and numbers are never equal; ordering is number < text.
+                if node.op == "=":
+                    cmp_lit = False
+                elif node.op == "<>":
+                    cmp_lit = True
+                elif node.op in ("<", "<="):
+                    cmp_lit = left.kind == "num"
+                else:
+                    cmp_lit = left.kind == "str"
+                return _CompiledNode(val=pl.lit(cmp_lit), err=err, kind="bool")
+            ln_raw = self._stage_tmp(self._try_num_expr(left), "cln")
+            rn_raw = self._stage_tmp(self._try_num_expr(right), "crn")
             l_blank = self._is_empty_expr(left)
             r_blank = self._is_empty_expr(right)
-            l_eff = pl.when(l_blank & rn_raw.is_not_null()).then(0.0).otherwise(ln_raw)
-            r_eff = pl.when(r_blank & ln_raw.is_not_null()).then(0.0).otherwise(rn_raw)
+            l_eff = self._stage_tmp(
+                pl.when(l_blank & rn_raw.is_not_null()).then(0.0).otherwise(ln_raw), "cle"
+            )
+            r_eff = self._stage_tmp(
+                pl.when(r_blank & ln_raw.is_not_null()).then(0.0).otherwise(rn_raw), "cre"
+            )
             both_num = l_eff.is_not_null() & r_eff.is_not_null()
             cmp_val = (
                 pl.when(both_num)
@@ -664,31 +966,35 @@ class _CompileSession:
         rn, rerr = self._arith_num(right)
         base_err = _coalesce_errs(lerr, rerr)
         if node.op == "+":
-            res = ln + rn
+            res = self._stage_tmp(ln + rn, "add")
             return _CompiledNode(
                 val=res, err=_coalesce_errs(base_err, _overflow_err(res)), kind="num"
             )
         if node.op == "-":
-            res = ln - rn
+            res = self._stage_tmp(ln - rn, "sub")
             return _CompiledNode(
                 val=res, err=_coalesce_errs(base_err, _overflow_err(res)), kind="num"
             )
         if node.op == "*":
-            res = ln * rn
+            res = self._stage_tmp(ln * rn, "mul")
             return _CompiledNode(
                 val=res, err=_coalesce_errs(base_err, _overflow_err(res)), kind="num"
             )
         if node.op == "/":
-            div_err = pl.when(rn == 0.0).then(pl.lit(ERR_DIV0)).otherwise(None)
-            res = pl.when(rn != 0.0).then(ln / rn).otherwise(None)
+            ln_s = self._stage_tmp(ln, "dln")
+            rn_s = self._stage_tmp(rn, "drn")
+            div_err = pl.when(rn_s == 0.0).then(pl.lit(ERR_DIV0)).otherwise(None)
+            res = self._stage_tmp(pl.when(rn_s != 0.0).then(ln_s / rn_s).otherwise(None), "div")
             return _CompiledNode(
                 val=res,
                 err=_coalesce_errs(base_err, div_err, _overflow_err(res)),
                 kind="num",
             )
         if node.op == "^":
-            neg_non_int = (ln < 0.0) & (rn != rn.floor())
-            zero_neg = (ln == 0.0) & (rn < 0.0)
+            ln_s = self._stage_tmp(ln, "pln")
+            rn_s = self._stage_tmp(rn, "prn")
+            neg_non_int = self._stage_tmp((ln_s < 0.0) & (rn_s != rn_s.floor()), "pni")
+            zero_neg = self._stage_tmp((ln_s == 0.0) & (rn_s < 0.0), "pzn")
             p_err = (
                 pl.when(neg_non_int)
                 .then(pl.lit(ERR_NUM))
@@ -696,7 +1002,9 @@ class _CompileSession:
                 .then(pl.lit(ERR_DIV0))
                 .otherwise(None)
             )
-            res = pl.when(neg_non_int | zero_neg).then(None).otherwise(ln.pow(rn))
+            res = self._stage_tmp(
+                pl.when(neg_non_int | zero_neg).then(None).otherwise(ln_s.pow(rn_s)), "pow"
+            )
             return _CompiledNode(
                 val=res,
                 err=_coalesce_errs(base_err, p_err, _overflow_err(res)),
@@ -745,10 +1053,12 @@ class _CompileSession:
             )
             if t_node is None or f_node is None:
                 return None
-            res_kind = self._unify_branch_kinds({t_node.kind, f_node.kind})
+            res_kind = self._unify_branch_kinds((t_node, f_node))
             if res_kind is None:
                 return None
             c_bool, c_err = self._bool_expr(c_node)
+            if t_node.err is not None or f_node.err is not None:
+                c_bool = self._stage_tmp(c_bool, "ifc")
             t_val = (
                 self._arith_num(t_node)[0]
                 if res_kind == "num"
@@ -781,10 +1091,10 @@ class _CompileSession:
                 return None
             if p_node.err is None:
                 return p_node
-            res_kind = self._unify_branch_kinds({p_node.kind, fb_node.kind})
+            res_kind = self._unify_branch_kinds((p_node, fb_node))
             if res_kind is None:
                 return None
-            has_err = p_node.err.is_not_null()
+            has_err = self._stage_tmp(p_node.err.is_not_null(), "ife")
             p_val = (
                 self._arith_num(p_node)[0]
                 if res_kind == "num"
@@ -923,7 +1233,7 @@ class _CompileSession:
                     return None
                 cb, cerr = self._bool_expr(cn_c)
                 pairs_compiled.append((cb, cerr, cn_v))
-            res_k = self._unify_branch_kinds({p[2].kind for p in pairs_compiled})
+            res_k = self._unify_branch_kinds([p[2] for p in pairs_compiled])
             if res_k is None:
                 return None
             val_out: pl.Expr = (
@@ -940,14 +1250,15 @@ class _CompileSession:
             )
             err_out: pl.Expr = pl.lit(ERR_NA, dtype=pl.String)
             for cb, cerr, cn_v in reversed(pairs_compiled):
+                cb_s = self._stage_tmp(cb, "ifsc")
                 v_e = (
                     self._arith_num(cn_v)[0]
                     if res_k == "num"
                     else (self._branch_str_expr(cn_v) if res_k == "str" else cn_v.val)
                 )
                 v_err = cn_v.err if cn_v.err is not None else pl.lit(None, dtype=pl.String)
-                val_out = pl.when(cb).then(v_e).otherwise(val_out)
-                next_err = pl.when(cb).then(v_err).otherwise(err_out)
+                val_out = pl.when(cb_s).then(v_e).otherwise(val_out)
+                next_err = pl.when(cb_s).then(v_err).otherwise(err_out)
                 if cerr is not None:
                     err_out = pl.when(cerr.is_not_null()).then(cerr).otherwise(next_err)
                 else:
@@ -977,6 +1288,7 @@ class _CompileSession:
             if a0 is None:
                 return None
             num, err = self._arith_num(a0)
+            num = self._stage_tmp(num, "rnd")
             if digits == 0:
                 rounded = num.round(0, mode="half_away_from_zero")
             elif digits > 0:
@@ -993,7 +1305,8 @@ class _CompileSession:
             else:
                 inv = 10.0 ** (-digits)
                 rounded = (num / inv).round(0, mode="half_away_from_zero") * inv
-            rounded = pl.when(rounded == 0.0).then(0.0).otherwise(rounded)
+            rounded = self._stage_tmp(rounded, "rndr")
+            rounded = self._stage_tmp(pl.when(rounded == 0.0).then(0.0).otherwise(rounded), "rndz")
             return _CompiledNode(
                 val=rounded, err=_coalesce_errs(err, _overflow_err(rounded)), kind="num"
             )
@@ -1020,12 +1333,13 @@ class _CompileSession:
             if a0 is None:
                 return None
             num, err = self._arith_num(a0)
-            ax = num.abs()
+            num = self._stage_tmp(num, "run")
+            ax = self._stage_tmp(num.abs(), "rua")
             if digits == 0:
                 mag = ax.ceil() if canon == "ROUNDUP" else ax.floor()
             elif digits > 0:
                 step = 10.0 ** (-digits)
-                r = ax.round(digits)
+                r = self._stage_tmp(ax.round(digits), "rur")
                 if canon == "ROUNDUP":
                     raw_mag = pl.when(r >= ax).then(r).otherwise((r + step).round(digits))
                 else:
@@ -1033,14 +1347,15 @@ class _CompileSession:
                 mag = pl.when(ax >= float(1 << 53)).then(ax).otherwise(raw_mag)
             else:
                 inv = 10.0 ** (-digits)
-                q = (ax / inv).round(0) * inv
+                q = self._stage_tmp((ax / inv).round(0) * inv, "ruq")
                 if canon == "ROUNDUP":
                     raw_mag = pl.when(q >= ax).then(q).otherwise(q + inv)
                 else:
                     raw_mag = pl.when(q <= ax).then(q).otherwise(q - inv)
                 mag = pl.when(ax >= inv * float(1 << 53)).then(ax).otherwise(raw_mag)
-            signed = (
-                pl.when(num == 0.0).then(0.0).when(num < 0.0).then(-mag).otherwise(mag)
+            mag = self._stage_tmp(mag, "rum")
+            signed = self._stage_tmp(
+                pl.when(num == 0.0).then(0.0).when(num < 0.0).then(-mag).otherwise(mag), "rus"
             )
             return _CompiledNode(
                 val=signed,
@@ -1066,12 +1381,15 @@ class _CompileSession:
                 return None
             ln, lerr = self._arith_num(a0)
             rn, rerr = self._arith_num(a1)
+            ln = self._stage_tmp(ln, "mln")
+            rn = self._stage_tmp(rn, "mrn")
             div0 = pl.when(rn == 0.0).then(pl.lit(ERR_DIV0)).otherwise(None)
-            raw_mod = ln - rn * (ln / rn).floor()
-            mod_val = (
+            raw_mod = self._stage_tmp(ln - rn * (ln / rn).floor(), "mrm")
+            mod_val = self._stage_tmp(
                 pl.when(rn != 0.0)
                 .then(pl.when(raw_mod == 0.0).then(0.0).otherwise(raw_mod))
-                .otherwise(None)
+                .otherwise(None),
+                "mv",
             )
             return _CompiledNode(
                 val=mod_val,
@@ -1227,7 +1545,7 @@ class _CompileSession:
             a3 = self.compile_node(node.args[3])
             if a0 is None or a3 is None:
                 return None
-            s_e = self._str_expr(a0)
+            s_e = self._stage_tmp(self._str_expr(a0), "reps")
             new_e = self._str_expr(a3)
             pos0 = pos_1 - 1
             prefix = s_e.str.slice(0, pos0)
@@ -1277,9 +1595,11 @@ class _CompileSession:
             a1 = self.compile_node(node.args[1])
             if a1 is None:
                 return None
-            s_e = self._str_expr(a1)
+            s_e = self._stage_tmp(self._str_expr(a1), "fnds")
             needle = node.args[0].value
-            valid_start = (s_e.str.len_chars().cast(pl.Int64) + 1) >= start_1
+            valid_start = self._stage_tmp(
+                (s_e.str.len_chars().cast(pl.Int64) + 1) >= start_1, "fndv"
+            )
             sub = s_e if start_1 == 1 else s_e.str.slice(start_1 - 1)
             if canon == "FIND":
                 if needle == "":
@@ -1288,11 +1608,11 @@ class _CompileSession:
                     return _CompiledNode(
                         val=pos_e, err=_coalesce_errs(a1.err, nf_err), kind="num"
                     )
-                found_0 = sub.str.find(needle, literal=True)
+                found_0 = self._stage_tmp(sub.str.find(needle, literal=True), "fnd0")
             else:
                 if has_unescaped_wildcards(needle):
                     pat = wildcard_to_regex(needle, anchor=False)
-                    found_0 = sub.str.find(pat, literal=False)
+                    found_0 = self._stage_tmp(sub.str.find(pat, literal=False), "fnd0")
                 else:
                     lit_low = unescape_calc_wildcards(needle).lower()
                     if lit_low == "":
@@ -1301,8 +1621,10 @@ class _CompileSession:
                         return _CompiledNode(
                             val=pos_e, err=_coalesce_errs(a1.err, nf_err), kind="num"
                         )
-                    found_0 = sub.str.to_lowercase().str.find(lit_low, literal=True)
-            ok = valid_start & found_0.is_not_null()
+                    found_0 = self._stage_tmp(
+                        sub.str.to_lowercase().str.find(lit_low, literal=True), "fnd0"
+                    )
+            ok = self._stage_tmp(valid_start & found_0.is_not_null(), "fndo")
             pos_e = pl.when(ok).then(found_0.cast(pl.Float64) + float(start_1)).otherwise(None)
             nf_err = pl.when(~ok).then(pl.lit(ERR_VALUE)).otherwise(None)
             return _CompiledNode(val=pos_e, err=_coalesce_errs(a1.err, nf_err), kind="num")
@@ -1328,18 +1650,22 @@ class _CompileSession:
                         return None
                     for cn in expanded:
                         se = self._str_expr(cn)
-                        tj_parts.append(
-                            pl.when(se == "").then(None).otherwise(se) if ignore_empty else se
-                        )
+                        if ignore_empty:
+                            se = self._stage_tmp(se, "tjs")
+                            tj_parts.append(pl.when(se == "").then(None).otherwise(se))
+                        else:
+                            tj_parts.append(se)
                         tj_errs.append(cn.err)
                 else:
                     comp_p = self.compile_node(arg)
                     if comp_p is None:
                         return None
                     se = self._str_expr(comp_p)
-                    tj_parts.append(
-                        pl.when(se == "").then(None).otherwise(se) if ignore_empty else se
-                    )
+                    if ignore_empty:
+                        se = self._stage_tmp(se, "tjs")
+                        tj_parts.append(pl.when(se == "").then(None).otherwise(se))
+                    else:
+                        tj_parts.append(se)
                     tj_errs.append(comp_p.err)
             return _CompiledNode(
                 val=pl.concat_str(
@@ -1445,7 +1771,8 @@ class _CompileSession:
             yn, yerr = self._arith_num(ay)
             mn, merr = self._arith_num(am)
             dn, derr = self._arith_num(ad)
-            iso_e, num_err = build_date_from_ymd_expr(yn, mn, dn)
+            iso_e, num_err = build_date_from_ymd_expr(yn, mn, dn, stage_fn=self._stage_tmp)
+            iso_e = self._stage_tmp(iso_e, "diso")
             return _CompiledNode(
                 val=iso_e,
                 err=_coalesce_errs(yerr, merr, derr, num_err),
@@ -1534,26 +1861,29 @@ class _CompileSession:
 
         if canon == "COUNTA":
             ne_exprs: list[pl.Expr] = []
-            ca_errs: list[pl.Expr | None] = []
             for arg in node.args:
                 if isinstance(arg, RangeRefNode):
                     expanded = self._expand_same_row_range(arg)
                     if expanded is None:
                         return None
                     for cn in expanded:
-                        ne_exprs.append((~self._is_empty_expr(cn)).cast(pl.Int64))
+                        is_ne = ~self._is_empty_expr(cn)
+                        if cn.err is not None:
+                            is_ne = is_ne | cn.err.is_not_null()
+                        ne_exprs.append(is_ne.cast(pl.Int64))
                 else:
                     comp_arg = self.compile_node(arg)
                     if comp_arg is None:
                         return None
-                    ne_exprs.append((~self._is_empty_expr(comp_arg)).cast(pl.Int64))
-                    if not isinstance(arg, CellRefNode):
-                        ca_errs.append(comp_arg.err)
+                    is_ne = ~self._is_empty_expr(comp_arg)
+                    if comp_arg.err is not None:
+                        is_ne = is_ne | comp_arg.err.is_not_null()
+                    ne_exprs.append(is_ne.cast(pl.Int64))
             if not ne_exprs:
                 return None
             return _CompiledNode(
                 val=pl.sum_horizontal(ne_exprs).cast(pl.Float64),
-                err=_coalesce_errs(*ca_errs),
+                err=None,
                 kind="num",
             )
 
@@ -1600,14 +1930,20 @@ class _CompileSession:
         if canon == "COUNT":
             return _CompiledNode(val=cnt_e.cast(pl.Float64), err=None, kind="num")
         if canon == "SUM":
-            sum_e = pl.sum_horizontal([e.fill_null(0.0) for e in num_exprs])
+            sum_e = self._stage_tmp(
+                pl.sum_horizontal([e.fill_null(0.0) for e in num_exprs]), "sum"
+            )
             return _CompiledNode(
                 val=sum_e, err=_coalesce_errs(agg_err, _overflow_err(sum_e)), kind="num"
             )
         if canon == "AVG":
+            cnt_s = self._stage_tmp(cnt_e, "avgc")
             sum_e = pl.sum_horizontal([e.fill_null(0.0) for e in num_exprs])
-            div0 = pl.when(cnt_e == 0).then(pl.lit(ERR_DIV0)).otherwise(None)
-            val_e = pl.when(cnt_e > 0).then(sum_e / cnt_e.cast(pl.Float64)).otherwise(None)
+            div0 = pl.when(cnt_s == 0).then(pl.lit(ERR_DIV0)).otherwise(None)
+            val_e = self._stage_tmp(
+                pl.when(cnt_s > 0).then(sum_e / cnt_s.cast(pl.Float64)).otherwise(None),
+                "avg",
+            )
             return _CompiledNode(
                 val=val_e,
                 err=_coalesce_errs(agg_err, div0, _overflow_err(val_e)),
@@ -1698,13 +2034,29 @@ class _CompileSession:
             except CalcError as exc:
                 return _err_node(exc.code, "num")
         elif not _ast_has_relative_ref(crit_arg):
+            pre_start = len(self.precompute_exprs)
             const_comp = self.compile_node(crit_arg)
             if const_comp is not None:
-                dummy = pl.DataFrame({"__d__": [0]})
+                const_pre = self.precompute_exprs[pre_start:]
+                del self.precompute_exprs[pre_start:]
+                for pe in const_pre:
+                    self._staged_aliases.pop(pe.meta.output_name(), None)
+                dummy_lf = pl.DataFrame({"__d__": [0]}).lazy()
+                stage: list[pl.Expr] = []
+                stage_names: set[str] = set()
+                for pe in const_pre:
+                    if stage and (set(pe.meta.root_names()) & stage_names):
+                        dummy_lf = dummy_lf.with_columns(stage)
+                        stage = []
+                        stage_names = set()
+                    stage.append(pe)
+                    stage_names.add(pe.meta.output_name())
+                if stage:
+                    dummy_lf = dummy_lf.with_columns(stage)
                 sel = [const_comp.val.alias("__v")]
                 if const_comp.err is not None:
                     sel.append(const_comp.err.alias("__e"))
-                row0 = dummy.lazy().select(sel).collect().row(0)
+                row0 = dummy_lf.select(sel).collect().row(0)
                 if len(row0) == 2 and row0[1] is not None:
                     return _err_node(str(row0[1]), "num")
                 const_crit_val = row0[0]
@@ -1903,6 +2255,10 @@ class FormulaCompiler:
 
         try:
             compiled = session.compile_node(tree)
+        except (_ASTBudgetExceeded, RecursionError):
+            for lk in session.cond_agg_lookups:
+                lk.close()
+            return None
         except BaseException:
             for lk in session.cond_agg_lookups:
                 lk.close()
@@ -1911,6 +2267,21 @@ class FormulaCompiler:
             for lk in session.cond_agg_lookups:
                 lk.close()
             return None
+
+        # Final AST size guard: fall back to scalar evaluation if total serialized AST exceeds cap
+        total_ast_bytes = len(str(compiled.val)) + (
+            len(str(compiled.err)) if compiled.err is not None else 0
+        )
+        for pe in session.precompute_exprs:
+            total_ast_bytes += len(str(pe))
+            if total_ast_bytes > _MAX_EXPR_STR_BYTES:
+                for lk in session.cond_agg_lookups:
+                    lk.close()
+                return None
+
+        is_int_expr = compiled.kind == "num" and _ast_is_guaranteed_int_expr(
+            tree, self._snapshot.columns, func_aliases
+        )
         return CompiledFormula(
             expr=compiled.val,
             referenced_col_ids=tuple(session.referenced),
@@ -1919,4 +2290,6 @@ class FormulaCompiler:
             precompute=tuple(session.precompute_exprs),
             date_precompute=tuple(session.date_precompute_specs),
             cond_agg_lookups=tuple(session.cond_agg_lookups),
+            result_kind=compiled.kind,
+            is_integer_expr=is_int_expr,
         )

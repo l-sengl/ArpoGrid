@@ -32,8 +32,6 @@ from csv_editor.engine._arrow_utils import (
     arrow_to_polars_type,
     cast_arrow_array_lossless,
     coerce_for_arrow,
-    drop_formulas_for_columns,
-    drop_formulas_for_edits,
     is_filtered_unsorted,
     iter_row_id_chunks,
     iter_view_row_id_and_base_idx_chunks,
@@ -3182,7 +3180,6 @@ def _common_shifted_arrow_type(
 def collapse_cells_and_shift_left_op(
     snapshot: TableSnapshot,
     cur_overlay: EditOverlay,
-    cur_formulas: dict[str, dict[int, str]],
     temp_store: TempStore,
     *,
     mode: CollapseMode,
@@ -3195,19 +3192,10 @@ def collapse_cells_and_shift_left_op(
     drop_empty_overhang_cols: bool = False,
     cancel: CancelToken | None = None,
     progress: ProgressCallback = noop_progress,
-) -> (
-    tuple[
-        TableSnapshot,
-        EditOverlay,
-        dict[str, dict[int, str]],
-        int,
-        int,
-    ]
-    | None
-):
+) -> tuple[TableSnapshot, EditOverlay, int, int] | None:
     """Weg 1A: Collapse selected cells or trim overlong rows to `target_col_count` & shift left.
 
-    Returns `(new_snapshot_tpl, new_overlay, new_formulas, modified_rows, dropped_cols)`
+    Returns `(new_snapshot_tpl, new_overlay, modified_rows, dropped_cols)`
     or `None` if no cells were modified and no empty overhang columns were removed.
     """
     n_cols = len(snapshot.columns)
@@ -3693,9 +3681,6 @@ def collapse_cells_and_shift_left_op(
             new_cols_list = [c for c in new_cols_list if c.col_id not in drop_set]
             working_overlay = working_overlay.without_columns(drop_set)
 
-        cleaned_formulas = drop_formulas_for_columns(
-            cur_formulas, set(affected_col_ids) | set(dropped_col_ids)
-        )
         desc = (
             t("engine.jagged.collapse_selection_desc", count=modified_rows)
             if mode == "selection"
@@ -3727,7 +3712,6 @@ def collapse_cells_and_shift_left_op(
         return (
             reconciled_snap,
             working_overlay,
-            cleaned_formulas if cleaned_formulas is not None else cur_formulas,
             modified_rows,
             len(dropped_col_ids),
         )
@@ -3902,15 +3886,12 @@ def merge_next_unfiltered_row_op(
     visual_row: int,
     col_idx: int,
     cur_overlay: EditOverlay,
-    cur_formulas: dict[str, dict[int, str]],
     temp_store: TempStore,
     *,
     allow_overwrite: bool = False,
     cancel: CancelToken | None = None,
     progress: ProgressCallback = noop_progress,
-) -> (
-    tuple[TableSnapshot, EditOverlay, dict[str, dict[int, str]], MergeRowPreview] | None
-):
+) -> tuple[TableSnapshot, EditOverlay, MergeRowPreview] | None:
     """Weg 1B: Merge `(visual_row, col_idx)` with the next unfiltered row in `base_row_ids`.
 
     Concatenates the successor row's first field with `\\n` onto `(visual_row, col_idx)`, copies
@@ -4034,7 +4015,6 @@ def merge_next_unfiltered_row_op(
                 if c.ipc_path is not None and c.ipc_path not in pre_p:
                     created_paths.append(c.ipc_path)
 
-        cleaned_formulas = drop_formulas_for_edits(cur_formulas, edits_by_col)
         new_snap_tpl = replace(
             snapshot,
             description=t("engine.jagged.merge_row_desc"),
@@ -4048,7 +4028,6 @@ def merge_next_unfiltered_row_op(
         return (
             new_snap_tpl,
             new_overlay,
-            cleaned_formulas if cleaned_formulas is not None else cur_formulas,
             preview,
         )
     except BaseException:
